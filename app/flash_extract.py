@@ -235,7 +235,9 @@ def check_figure(fig: object, source_loose: str) -> tuple[dict | None, str | Non
     if not quote.strip() or len(quote) > MAX_QUOTE * 2:
         return None, "没有给原文片段" if not quote.strip() else "原文片段太长"
     digits = raw.strip().replace("$", "").replace("%", "").replace(" ", "")
-    if _loose(digits) not in _loose(quote):
+    # 要整个数字对上，不能是别的数字的一截：1.25 不能从 $11.25 里「找到」，0.8 不能从 $0.89 里
+    if not re.search(r"(?<![\d.,])" + re.escape(_loose(digits)) + r"(?![\d]|[.,]\d)",
+                     _loose(quote)):
         return None, f"原文片段里没有 {raw}"
     if _loose(quote) not in source_loose:
         return None, "原文片段在新闻稿里找不到"

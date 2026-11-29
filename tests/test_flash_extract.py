@@ -349,3 +349,16 @@ def test_headline_operating_update_and_empty():
     assert fx.headline("TSLA", c, {}) == ("TSLA 经营数据", "交付量 486,532辆 · 产量 464,391辆")
     c = full_clean(rev=None, rev_ya=None, gaap=None, adj=None, gaap_ya=None, adj_ya=None)
     assert fx.headline("X", c, fx.judge(c, None))[1] == "新闻稿已出，数字没抽出来"
+
+
+@pytest.mark.parametrize("raw,ok", [
+    ("11.25", True), ("(1.23)", True), ("57,006", True),
+    ("1.25", False),     # 是 $11.25 的后一截
+    ("0.8", False),      # 是 $0.89 的前一截
+    ("006", False),      # 是 57,006 的后一截
+    ("57", False),       # 是 57,006 的前一截
+])
+def test_check_figure_needs_the_whole_number(raw, ok):
+    quote = "Revenue | $11.25 | $57,006 | $(1.23) | $0.89"
+    fig, why = fx.check_figure({"raw": raw, "scale": "units", "quote": quote}, fx._loose(quote))
+    assert (fig is not None) is ok, why
