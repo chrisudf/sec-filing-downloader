@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>今日 · Watchlist</title>
+<meta name="theme-color" content="#0b0c10">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="今日">
+<!-- use-credentials：站点在 basic auth 后面时，浏览器取 manifest 默认不带凭据，会拿到 401 -->
+<link rel="manifest" href="manifest.json" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<style>
+  :root {
+    --bg: #0b0c10; --card: #14151c; --card2: #101118; --border: #2a2b36;
+    --text: #e8e8ee; --muted: #8b8c9a; --accent: #7c7ff3; --accent-dim: #23244a;
+    --err: #f37c7c; --ok: #7cf3a8; --warn: #e0a63f;
+    --nav-h: 56px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, "PingFang SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 15px; line-height: 1.55;
+    padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 24px);
+    overscroll-behavior-y: contain;
+  }
+  button { font: inherit; color: inherit; -webkit-tap-highlight-color: transparent; }
+  [hidden] { display: none !important; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 0 16px; }
+
+  .top {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(11, 12, 16, .92); backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding-top: env(safe-area-inset-top);
+  }
+  .top .wrap { display: flex; align-items: center; gap: 10px; height: 52px; }
+  .top h1 { font-size: 18px; white-space: nowrap; }
+  .chip {
+    font-size: 11px; font-weight: 600; letter-spacing: .2px; padding: 3px 8px;
+    border-radius: 999px; background: var(--accent-dim); color: #c9caff;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
+  .spacer { flex: 1; }
+  .icon-btn {
+    background: none; border: 1px solid var(--border); border-radius: 10px;
+    width: 40px; height: 36px; font-size: 16px; cursor: pointer; flex: none;
+  }
+  .icon-btn:active { background: var(--card); }
+  .icon-btn.spin { animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .tabs { display: flex; gap: 8px; padding: 12px 0 0; }
+  .tabs button {
+    flex: 1; min-width: 0; background: var(--card2); border: 1px solid var(--border);
+    border-radius: 12px; padding: 8px 6px; cursor: pointer; text-align: center;
+  }
+  .tabs button b { display: block; font-size: 14px; }
+  .tabs button span { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .tabs button[aria-selected="true"] { border-color: var(--accent); background: var(--accent-dim); }
+  .tabs button .dot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--ok); margin-left: 5px; vertical-align: middle;
+  }
+
+  .banner {
+    border-radius: 12px; padding: 10px 14px; font-size: 13px; margin-top: 12px;
+    background: rgba(201, 133, 0, .12); color: var(--warn);
+    border: 1px solid rgba(201, 133, 0, .4);
+  }
+  .banner.err { background: rgba(243, 124, 124, .1); color: var(--err);
+                border-color: rgba(243, 124, 124, .4); }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    padding: 14px 16px; margin-top: 12px;
+  }
+  .when { color: var(--muted); font-size: 12px; }
+  .when b { color: var(--text); font-weight: 600; }
+  .sumline { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .sumline .lab {
+    font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;
+    background: var(--accent); color: #fff; flex: none;
+  }
+  .sumline.cont .lab { background: var(--border); color: var(--muted); }
+  .sumline .it {
+    font-size: 13px; padding: 3px 9px; border-radius: 8px; background: var(--card2);
+    border: 1px solid var(--border); overflow-wrap: anywhere;
+  }
+  .sumline.new .it { border-color: var(--accent); }
+  .sumline.cont .it { color: var(--muted); }
+  .quiet-note { color: var(--muted); font-size: 13px; margin-top: 8px; }
+
+  details.sec { margin-top: 12px; background: var(--card); border: 1px solid var(--border);
+                border-radius: 16px; overflow: hidden; }
+  details.sec > summary {
+    list-style: none; cursor: pointer; padding: 13px 16px; font-weight: 700; font-size: 15px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  details.sec > summary::-webkit-details-marker { display: none; }
+  details.sec > summary::after { content: "▸"; margin-left: auto; color: var(--muted);
+                                 transition: transform .15s; }
+  details.sec[open] > summary::after { transform: rotate(90deg); }
+  details.sec > .body { padding: 0 16px 14px; }
+  .md h3 { font-size: 14px; margin: 16px 0 6px; padding-top: 12px;
+           border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+  .md h3:first-child { border-top: none; padding-top: 0; margin-top: 0; }
+  .md ul { list-style: none; }
+  .md li { position: relative; padding-left: 14px; margin: 5px 0; font-size: 14px;
+           overflow-wrap: anywhere; }
+  .md li::before { content: ""; position: absolute; left: 2px; top: .68em; width: 4px;
+                   height: 4px; border-radius: 50%; background: var(--muted); }
+  .md li ul { margin-top: 3px; }
+  .md li li { font-size: 13px; color: #c6c7d2; }
+  .md p { margin: 6px 0; font-size: 14px; overflow-wrap: anywhere; }
+  .md blockquote { border-left: 3px solid var(--border); padding-left: 10px;
+                   color: var(--muted); font-size: 13px; margin: 8px 0; }
+  .md hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
+  .md b { font-weight: 700; }
+  .scroll { overflow-x: auto; margin: 8px -16px 0; padding: 0 16px;
+            -webkit-overflow-scrolling: touch; }
+  .md table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .md th, .md td { padding: 7px 9px; border-bottom: 1px solid var(--border);
+                   white-space: nowrap; text-align: left; }
+  .md th { color: var(--muted); font-weight: 600; }
+  /* 第一列（代码）横向滚动时钉住 */
+  .md th:first-child, .md td:first-child { position: sticky; left: -16px; background: var(--card);
+                                            font-weight: 700; padding-left: 16px; }
+
+  .ev { display: flex; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border);
+        cursor: pointer; }
+  .ev:last-child { border-bottom: none; }
+  .ev .ic { flex: none; width: 34px; height: 34px; border-radius: 10px; background: var(--card2);
+            border: 1px solid var(--border); display: grid; place-items: center; font-size: 15px; }
+  .ev .tx { min-width: 0; flex: 1; }
+  .ev .tt { font-weight: 600; font-size: 14px; display: flex; gap: 8px; align-items: baseline; }
+  .ev .tt time { margin-left: auto; color: var(--muted); font-weight: 400; font-size: 12px;
+                 white-space: nowrap; }
+  .ev .bd { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .ev.quiet .tt { color: var(--muted); font-weight: 500; }
+
+  /* 财报速报 */
+  .fl-status { color: var(--muted); font-size: 12px; margin-top: 12px; padding: 0 4px;
+               overflow-wrap: anywhere; }
+  .fl-status b { color: var(--text); font-weight: 600; }
+  .fl { scroll-margin-top: 70px; }
+  .fl-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .fl-head .tk { font-size: 18px; font-weight: 800; }
+  .fl-head .pd { font-size: 13px; color: var(--muted); }
+  .fl-head .lk { margin-left: auto; font-size: 12px; white-space: nowrap; }
+  .fl-head .lk a { color: var(--accent); text-decoration: none; margin-left: 10px; }
+  .vds { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .vd { font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 8px;
+        border: 1px solid var(--border); background: var(--card2); }
+  .vd.beat { color: var(--ok); border-color: rgba(124, 243, 168, .45); }
+  .vd.miss { color: var(--err); border-color: rgba(243, 124, 124, .45); }
+  .vd.none { color: var(--muted); font-weight: 500; }
+  table.nums { border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums;
+               min-width: 100%; }
+  table.nums th, table.nums td { padding: 7px 9px; border-bottom: 1px solid var(--border);
+                                 white-space: nowrap; text-align: right; }
+  table.nums th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  table.nums th:first-child, table.nums td:first-child {
+    text-align: left; position: sticky; left: -16px; background: var(--card); padding-left: 16px; }
+  table.nums td.up { color: var(--ok); }
+  table.nums td.down { color: var(--err); }
+  .fl h4 { font-size: 12px; color: var(--muted); font-weight: 600; margin: 14px 0 4px;
+           letter-spacing: .3px; }
+  .fl .kv { display: flex; gap: 10px; padding: 5px 0; font-size: 14px;
+            border-bottom: 1px solid var(--border); }
+  .fl .kv:last-child { border-bottom: none; }
+  .fl .kv span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .fl .kv span:last-child { font-variant-numeric: tabular-nums; white-space: nowrap;
+                            font-weight: 600; }
+  .fl .ai { font-size: 14px; margin-top: 4px; overflow-wrap: anywhere; }
+  .fl .note { font-size: 12px; color: var(--warn); margin-top: 6px; overflow-wrap: anywhere; }
+  .fl details { margin-top: 12px; font-size: 12px; color: var(--muted); }
+  .fl details summary { cursor: pointer; }
+  .fl details q { display: block; quotes: none; margin: 2px 0 8px; color: #c6c7d2;
+                  overflow-wrap: anywhere; font-family: ui-monospace, Menlo, monospace;
+                  font-size: 11px; }
+  .fl .st { font-size: 14px; margin-top: 8px; overflow-wrap: anywhere; }
+
+  /* 持仓风险 */
+  .vd.warn { color: var(--warn); border-color: rgba(224, 166, 63, .45); }
+  .pf small { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .pf-item { display: flex; gap: 10px; padding: 8px 0; font-size: 14px;
+             border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+  .pf-item i { flex: none; width: 8px; height: 8px; border-radius: 50%; margin-top: .5em;
+               background: var(--warn); }
+  .pf-item.red i { background: var(--err); }
+  .pf-item span { min-width: 0; }
+  .pf-item .tag { font-size: 11px; padding: 1px 6px; border-radius: 6px; margin-right: 6px;
+                  background: var(--accent); color: #fff; }
+  .pf-item:not(.new) span { color: #c6c7d2; }
+  .pf .st { margin-bottom: 10px; }
+
+  h2.sect { font-size: 13px; color: var(--muted); font-weight: 600; margin: 20px 4px 0;
+            letter-spacing: .3px; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 10px 0;
+         border-bottom: 1px solid var(--border); }
+  .row:last-child { border-bottom: none; }
+  .row .grow { flex: 1; min-width: 0; }
+  .row small { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .btn {
+    background: var(--accent); color: #fff; border: none; border-radius: 10px;
+    font-size: 14px; font-weight: 700; padding: 9px 16px; cursor: pointer; white-space: nowrap;
+  }
+  .btn.ghost { background: none; border: 1px solid var(--border); color: var(--text);
+               font-weight: 600; }
+  .btn:disabled { opacity: .5; }
+  input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent); flex: none; }
+  input[type="password"] {
+    width: 100%; background: var(--card2); border: 1px solid var(--border); border-radius: 10px;
+    color: var(--text); font-size: 16px; padding: 11px 12px; outline: none;
+  }
+  input[type="password"]:focus { border-color: var(--accent); }
+  .msg { font-size: 13px; margin-top: 10px; color: var(--muted); overflow-wrap: anywhere; }
+  .msg.err { color: var(--err); }
+  .msg.ok { color: var(--ok); }
+  .links a { color: var(--accent); text-decoration: none; }
+  .empty { text-align: center; color: var(--muted); padding: 60px 20px; font-size: 14px;
+           line-height: 1.9; }
+
+  .bottom {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+    background: rgba(11, 12, 16, .94); backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border-top: 1px solid var(--border);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .bottom .wrap { display: flex; height: var(--nav-h); padding: 0 4px; }
+  .bottom a {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 1px; color: var(--muted); text-decoration: none; font-size: 11px;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .bottom a i { font-style: normal; font-size: 18px; line-height: 1.2; }
+  .bottom a[aria-current="page"] { color: var(--accent); }
+
+  #login { position: fixed; inset: 0; z-index: 20; background: var(--bg);
+           display: grid; place-items: center; padding: 24px; }
+  #login form { width: 100%; max-width: 340px; }
+  #login h2 { font-size: 18px; margin-bottom: 14px; }
+  #login .btn { width: 100%; margin-top: 12px; padding: 12px; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1 id="title">今日</h1>
+    <span class="chip" id="stage" hidden></span>
+    <span class="spacer"></span>
+    <button class="icon-btn" id="refresh" aria-label="刷新">↻</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="banner" id="offline" hidden>连不上服务器，下面是上次打开时存下来的内容。</div>
+  <div class="banner err" id="error" hidden></div>
+
+  <section id="view-today">
+    <div class="tabs" id="tabs" role="tablist"></div>
+    <div id="today-body"></div>
+  </section>
+
+  <section id="view-flash" hidden>
+    <div class="fl-status" id="flash-status"></div>
+    <div id="flash-list"></div>
+  </section>
+
+  <section id="view-portfolio" hidden>
+    <div class="fl-status" id="portfolio-status"></div>
+    <div id="portfolio-list"></div>
+  </section>
+
+  <section id="view-events" hidden>
+    <div class="card" id="events-list"></div>
+  </section>
+
+  <section id="view-settings" hidden>
+    <h2 class="sect">通知</h2>
+    <div class="card">
+      <div class="row">
+        <div class="grow"><b id="push-title">通知</b><small id="push-sub"></small></div>
+        <button class="btn" id="push-toggle" disabled>开启</button>
+      </div>
+      <div id="push-topics"></div>
+      <div class="row" id="push-test-row" hidden>
+        <div class="grow">发一条测试通知<small>几秒内应该弹出来</small></div>
+        <button class="btn ghost" id="push-test">发送</button>
+      </div>
+      <div class="msg" id="push-msg" hidden></div>
+    </div>
+
+    <div id="install-hint" hidden>
+      <h2 class="sect">装到主屏幕</h2>
+      <div class="card"><p style="font-size:14px">iPhone 上只有从主屏幕打开的网页才能收通知：在
+        Safari 里点底部的分享按钮 → 「添加到主屏幕」，然后从主屏幕的图标打开，再回到这里开通知。</p></div>
+    </div>
+
+    <h2 class="sect">其他页面</h2>
+    <div class="card links">
+      <div class="row"><a class="grow" href="/watchlist.html">Watchlist PE 分位表</a></div>
+      <div class="row"><a class="grow" href="/dashboard.html">财务图表 / 分部 / 内部人</a></div>
+      <div class="row"><a class="grow" href="/">财报下载器</a></div>
+    </div>
+
+    <h2 class="sect">这台设备</h2>
+    <div class="card">
+      <div class="row">
+        <div class="grow">清掉离线缓存并重新加载<small>页面看着不对劲时用</small></div>
+        <button class="btn ghost" id="reset">清除</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<nav class="bottom">
+  <div class="wrap">
+    <a href="#today" data-view="today"><i>◉</i>今日</a>
+    <a href="#flash" data-view="flash"><i>$</i>财报</a>
+    <a href="#portfolio" data-view="portfolio"><i>◧</i>持仓</a>
+    <a href="#events" data-view="events"><i>≡</i>动态</a>
+    <a href="#settings" data-view="settings"><i>⚙</i>设置</a>
+  </div>
+</nav>
+
+<div id="login" hidden>
+  <form id="login-form">
+    <h2>输入口令</h2>
+    <input type="password" id="login-token" autocomplete="current-password" required>
+    <button class="btn" type="submit">进入</button>
+    <div class="msg err" id="login-msg" hidden></div>
+  </form>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

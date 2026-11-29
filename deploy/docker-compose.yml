@@ -13,15 +13,21 @@ services:
     build: ..
     restart: unless-stopped
     env_file:
-      - .env                       # SEC_EMAIL=...（gitignore，不进镜像）
+      # SEC_EMAIL=...（gitignore，不进镜像）。手机页的推送密钥 PUSH_VAPID_PRIVATE_KEY /
+      # PUSH_VAPID_SUB 和可选的 FEED_TOKEN、财报速报的 ANTHROPIC_API_KEY 和
+      # FLASH_HEARTBEAT_URL（服务器挂了靠它告警）、持仓风险提醒的 PORTFOLIO_ALERTS_URL 也写这里，
+      # 见 README「手机页」「财报速报」「持仓风险提醒」
+      - .env
     environment:
       SEC_DISABLE_VALUATION: "1"   # 估值判断层要本机 claude CLI，线上跑不了
       SEC_MAX_FILES: "10"          # zip 在内存里打，1GB 机器扛不住 60 份
       TZ: Australia/Brisbane       # pe_rank 文件名日期与本机一致
     volumes:
-      - jobs:/app/jobs             # insider / segments 磁盘缓存
+      # insider / segments 磁盘缓存；手机页的动态与推送订阅（jobs/feed/）；财报速报（jobs/flash/）
+      - jobs:/app/jobs
       - reports:/app/reports       # pe_rank 结果（watchlist 页读最近一份）
-      # 挂目录不挂文件：git pull 换掉 watchlist.toml 的 inode 后，单文件挂载会一直读旧的
+      # 挂目录不挂文件：git pull 换掉 watchlist.toml 的 inode 后，单文件挂载会一直读旧的。
+      # 手机页也从这里读扫描器的 reports/latest-*.json（只读）
       - ${WATCHLIST_DIR:-/opt/watchlist-scanner}:/watchlist-scanner:ro
     expose:
       - "8756"

@@ -41,6 +41,8 @@
                 color: var(--muted); font-size: 12px; text-decoration: none;
                 border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; }
   a.head-link:hover { color: var(--accent); border-color: var(--accent); }
+  a.head-link + a.head-link { margin-left: 0; }   /* 只有第一个顶到最右，后面的挨着排 */
+  @media (max-width: 640px) { .head { flex-wrap: wrap; } }   /* 手机上两个入口放不下：换到标题下面一行 */
   .logo { font-size: 34px; }
   label.section { display: block; color: var(--text); font-size: 14px; font-weight: 600; margin: 22px 0 8px; }
   input[type=text], input[type=email], select {
@@ -160,6 +162,7 @@
       <h1>EDGAR 财报下载器</h1>
       <div class="sub">通过 SEC EDGAR 官方数据库下载财报文件</div>
     </div>
+    <a class="head-link" href="/pwa/" title="扫描器最近的报告、财报速报、持仓风险和动态；可添加到手机主屏幕">📱 今日</a>
     <a class="head-link" href="/watchlist.html" title="watchlist 每只票当前 PE 的历史分位 + 前瞻 PE">📋 Watchlist PE</a>
   </div>
 

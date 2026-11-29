@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
@@ -12,7 +13,25 @@ from pydantic import BaseModel, Field
 
 from . import edgar
 
-app = FastAPI(title="SEC Filing Downloader", version="0.1.0")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    # 手机页的后台轮询：每分钟看一眼 watchlist-scanner 有没有新报告（见 feed_service）
+    watcher = feed_service.start_watcher()
+    # 财报速报的后台轮询：业绩 8-K 一到 EDGAR 就处理（见 flash_service）
+    flash = flash_service.start_watcher()
+    # 持仓风险：定时读持仓面板算好的结论，有新出现的就推（见 portfolio_service）
+    portfolio = portfolio_service.start_watcher()
+    try:
+        yield
+    finally:
+        await portfolio_service.stop_watcher(portfolio)
+        await flash_service.stop_watcher(flash)
+        await feed_service.stop_watcher(watcher)
+
+
+app = FastAPI(title="SEC Filing Downloader", version="0.1.0", lifespan=lifespan)
 
 
 class DownloadRequest(BaseModel):
@@ -95,6 +114,9 @@ from . import segments_service  # noqa: E402
 from . import pe_rank_service  # noqa: E402
 from . import insider_service  # noqa: E402
 from . import offering_service  # noqa: E402
+from . import feed_service  # noqa: E402
+from . import flash_service  # noqa: E402
+from . import portfolio_service  # noqa: E402
 
 if VALUATION_ENABLED:
     from . import valuation_service  # noqa: E402
@@ -104,6 +126,9 @@ app.include_router(segments_service.router)
 app.include_router(pe_rank_service.router)
 app.include_router(insider_service.router)
 app.include_router(offering_service.router)
+app.include_router(feed_service.router)
+app.include_router(flash_service.router)
+app.include_router(portfolio_service.router)
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
