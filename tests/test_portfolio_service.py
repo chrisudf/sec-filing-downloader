@@ -67,8 +67,8 @@ def poll():
     return asyncio.run(ps.poll_once())
 
 
-STOP = item("put:red:SOXL:18DEC26:80", "red", "SOXL 12/18 80P ×2 平仓价是权利金的 3.2 倍（止损线 3.0 倍）")
-WARN = item("put:amber:SOXL:18DEC26:80", "amber", "SOXL 12/18 80P ×2 平仓价是权利金的 2.1 倍（预警线 2.0 倍）")
+STOP = item("put:red:ABC:18DEC26:80", "red", "ABC 12/18 80P ×2 平仓价是权利金的 3.2 倍（止损线 3.0 倍）")
+WARN = item("put:amber:ABC:18DEC26:80", "amber", "ABC 12/18 80P ×2 平仓价是权利金的 2.1 倍（预警线 2.0 倍）")
 LINE = item("line:put", "red", "卖 put 名义 1.37x 净值（线 1.00x）")
 DROP = item("stock:LITX", "amber", "LITX 正股较成本 -34%")
 
@@ -104,11 +104,11 @@ def test_new_item_is_pushed_and_named(panel, monkeypatch):
     panel["answer"] = answer(acct("U111**11", LINE, STOP, DROP), as_of="2026-11-02")
     ev = poll()
     assert ev["quiet"] is False
-    assert ev["body"] == ("新: SOXL 12/18 80P ×2 平仓价是权利金的 3.2 倍（止损线 3.0 倍）"
+    assert ev["body"] == ("新: ABC 12/18 80P ×2 平仓价是权利金的 3.2 倍（止损线 3.0 倍）"
                           " | 延续 红×1 · 黄×1")
     assert phone.received == [{"title": "持仓风险 · 截至 11/02 收盘", "body": ev["body"],
                                "url": "/pwa/#portfolio", "tag": "risk"}]
-    assert ps.load_state()["new"] == ["U111**11|put:red:SOXL:18DEC26:80"]
+    assert ps.load_state()["new"] == ["U111**11|put:red:ABC:18DEC26:80"]
 
 
 def test_same_alarms_on_a_new_statement_day_stay_quiet(panel, monkeypatch):
@@ -129,8 +129,8 @@ def test_warning_escalating_to_stop_counts_as_new(panel):
     poll()
     panel["answer"] = answer(acct("U111**11", STOP))
     ev = poll()
-    assert ev["quiet"] is False and ev["body"].startswith("新: SOXL 12/18 80P ×2 平仓价是权利金的 3.2 倍")
-    assert ps.load_state()["gone"] == ["U111**11|put:amber:SOXL:18DEC26:80"]
+    assert ev["quiet"] is False and ev["body"].startswith("新: ABC 12/18 80P ×2 平仓价是权利金的 3.2 倍")
+    assert ps.load_state()["gone"] == ["U111**11|put:amber:ABC:18DEC26:80"]
 
 
 def test_items_clearing_is_recorded_but_not_pushed(panel, monkeypatch):
@@ -147,14 +147,14 @@ def test_items_clearing_is_recorded_but_not_pushed(panel, monkeypatch):
 
 
 def test_same_contract_in_two_accounts_are_two_alarms(panel):
-    panel["answer"] = answer(acct("U111**11", STOP, label="Cheng"), acct("U222**22", label="主账户"))
+    panel["answer"] = answer(acct("U111**11", STOP, label="个人户"), acct("U222**22", label="主账户"))
     poll()
-    panel["answer"] = answer(acct("U111**11", STOP, label="Cheng"),
+    panel["answer"] = answer(acct("U111**11", STOP, label="个人户"),
                              acct("U222**22", STOP, LINE, label="主账户"))
     ev = poll()
-    assert ps.load_state()["new"] == ["U222**22|line:put", "U222**22|put:red:SOXL:18DEC26:80"]
+    assert ps.load_state()["new"] == ["U222**22|line:put", "U222**22|put:red:ABC:18DEC26:80"]
     # 多个账户时每条前面标是哪个
-    assert ev["body"] == ("新: 主账户：SOXL 12/18 80P ×2 平仓价是权利金的 3.2 倍（止损线 3.0 倍）；"
+    assert ev["body"] == ("新: 主账户：ABC 12/18 80P ×2 平仓价是权利金的 3.2 倍（止损线 3.0 倍）；"
                           "主账户：卖 put 名义 1.37x 净值（线 1.00x） | 延续 红×1")
 
 
@@ -240,8 +240,8 @@ def test_endpoint_returns_last_answer_and_what_is_new(panel):
     data = c.get("/api/feed/portfolio").json()
     assert data["configured"] is True and data["error"] is None
     st = data["state"]
-    assert st["new"] == ["U111**11|put:red:SOXL:18DEC26:80"] and st["as_of"] == "2026-10-30"
-    assert [i["key"] for i in st["accounts"][0]["items"]] == ["line:put", "put:red:SOXL:18DEC26:80"]
+    assert st["new"] == ["U111**11|put:red:ABC:18DEC26:80"] and st["as_of"] == "2026-10-30"
+    assert [i["key"] for i in st["accounts"][0]["items"]] == ["line:put", "put:red:ABC:18DEC26:80"]
     assert "keys" not in st and data["changed_age_seconds"] >= 0
     panel["answer"] = 500
     poll()
