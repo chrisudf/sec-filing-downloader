@@ -511,6 +511,20 @@ def test_fx_note_only_for_non_usd():
         "currency": "EUR", "rate": 1.0919, "asof": "2026-11-30T07:12+00:00"}
 
 
+def test_supplement_note_only_when_filing_was_merged():
+    # HDB 型：FY2026 20-F 07-29 交、SEC 接口没收录，filing_xbrl 从申报原文补上
+    f = _facts()
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["supplement"] is None
+    f["filing_supplement"] = {"error": "ConnectionError: SEC down"}     # 补数失败：不注明
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["supplement"] is None
+    f["filing_supplement"] = {"form": "20-F", "report_date": "2026-03-31",
+                              "filed": "2026-07-29", "accession": "0001628280-26-000001",
+                              "primary_doc": "hdb.htm", "companyfacts_latest": "2025-03-31",
+                              "rows": 1221}
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["supplement"] == {
+        "form": "20-F", "report_date": "2026-03-31", "filed": "2026-07-29", "label": "Mar '26"}
+
+
 def test_error_handler_passes_code_only_when_set():
     import asyncio
     import json

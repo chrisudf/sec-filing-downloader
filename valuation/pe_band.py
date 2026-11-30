@@ -39,6 +39,11 @@ from datetime import date, timedelta
 
 import httpx
 
+try:  # 包内导入（测试）；pe_rank / foreign_band 以平级模块 import 时 valuation/ 在 sys.path 上
+    from valuation import filing_xbrl
+except ImportError:  # pragma: no cover
+    import filing_xbrl
+
 # 口径 -> 序列字段名。必须是唯一定义处：compute_band 与 main 各写一份三元表达式时，
 # 加 ntm 档只改了前者，CLI 在 --basis ntm 下把 trailing 的 PE 当成 NTM 打印出来
 # （MSFT 末点显示 39.7x，实际应为 30.2x）——分布统计走 compute_band 未受影响，
@@ -629,8 +634,12 @@ def load_inputs(ticker, email, years=5):
     ticker = ticker.upper()
     H = {"User-Agent": f"sec-filing-downloader pe_band ({email})"}
     cik = resolve_cik(ticker, H)
-    allf = httpx.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json",
-                     headers=H, timeout=90).json()["facts"]
+    resp = httpx.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json",
+                     headers=H, timeout=90).json()
+    # companyfacts 落后于最新年报时并入那份年报自带的 XBRL（SEC 从 2026-04-09 起不收录
+    # IFRS 20-F：TSM 停在 FY2024，foreign_band 的「20-F 之后 7 季年报未出」就是这么来的）
+    resp = filing_xbrl.supplement(resp, cik, H)
+    allf = resp["facts"]
     facts = allf.get("us-gaap") or allf.get("ifrs-full")
     if not facts:
         raise RuntimeError(f"{ticker}（CIK {cik}）没有 us-gaap/ifrs-full 数据")
@@ -649,7 +658,8 @@ def load_inputs(ticker, email, years=5):
     alt = allf.get("ifrs-full") if facts is allf.get("us-gaap") else allf.get("us-gaap")
     return {"cik": cik, "facts": facts, "facts_alt": alt or {}, "dei": allf.get("dei") or {},
             "hist": hist, "splits": splits, "years": years,
-            "taxonomy": "us-gaap" if allf.get("us-gaap") else "ifrs-full"}
+            "taxonomy": "us-gaap" if allf.get("us-gaap") else "ifrs-full",
+            "supplement": resp.get("_supplement")}
 
 
 def build_trailing_nolag(unfiltered_rows, main_band_last_date, prefix="pe",

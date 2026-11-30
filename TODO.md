@@ -615,12 +615,22 @@ SHEL/BP/UL/AZN/TTE/VALE 只有半年报 6-K 带 XBRL（最新季停在 Jun '25�
 - [x] 季度视图画不了（季度全空，或最新季比最新年报早 >100 天）→ 接口 404 带 `code=annual_only`，
       页面自动切到年度并说明原因，换票还原季度；断档提示对外国发行人改说「只有部分 6-K 带 XBRL」
 - [x] 非美元申报在状态行写明汇率和取数日期（恒定汇率口径，悬停有完整说明）
-- [ ] **SEC companyfacts 从 2026-04-09 起不收录 IFRS 20-F**（23 只抽查，TSM 停在 FY2024；申报本身带完整
-      Inline XBRL）→ companyfacts 落后于最新 20-F 时读申报自带的 `*_htm.xml`
-- [ ] 图表接 IFRS：SPEC_IFRS 只有 13 个科目，毛利 / 分部 / 债务组合规则按 us-gaap 写，放开后缺的系列要
-      标「缺」——放开前先和用户确认
-- [ ] Watchlist PE 的 TSM 注释「20-F 之后 7 季年报未出」是 SEC 缺口造成的误导（FY2025 20-F 4/16 就交了）
-- [ ] TD/RY 的 6-K 季度 XBRL 停在 Jan '26，疑同一缺口
+- [x] **SEC companyfacts 从 2026-04-09 起不收录 IFRS 20-F**（23 只抽查，TSM 停在 FY2024；申报本身带完整
+      Inline XBRL）→ `valuation/filing_xbrl.py`：companyfacts 最新年度期末距今 >400 天时查 submissions，
+      最新年报没收录就读它自带的 `*_htm.xml` 并入（图表 / 估值走 `fetch_facts._companyfacts`，Watchlist
+      走 `pe_band.load_inputs`）。48 只实测补上 14 只：TSM/TM/SONY/INFY/HDB/ITUB/PBR/BHP/NU/CHT/UMC/WIT/
+      ENIC/PAM，每只多 1–2 秒；其余 34 只零额外请求。`SEC_NO_FILING_XBRL=1` 关闭
+- [ ] 图表接 IFRS——放开前先和用户确认。补数后放开闸，TSM 年度图 5 年齐全的有：营收、营业利润、净利、
+      两条利润率、EPS、股数、OCF、capex、FCF、现金；缺：毛利、研发、费用、税前、所得税、回购、分红、SBC、
+      证券、总债务、利润瀑布。SPEC_IFRS 只有 13 个科目；TSM 的毛利、研发、税前、所得税、分红、回购在实例里
+      都是标准 IFRS 概念，加映射就有。债务是公司债（`NoncurrentPortionOfNoncurrentBondsIssued` 8,562 亿
+      新台币）+ 借款（`LongtermBorrowings` 398 亿），现有映射只认后者，要另写加总规则
+- [x] Watchlist PE 的 TSM 注释「20-F 之后 7 季年报未出」：补数后 TSM 11/11 年通过，最近核对 FY2025
+      （Yahoo 10.65 vs 20-F 10.51 USD），尾部 3 季；PE 与分位一个数都没变。脚注改为只写事实
+      「20-F（FY 至 …）之后的 N 季暂未核对」，并注明取自申报原文
+- [ ] ENIC：FY2025 20-F 改用美元列报（2023/2024 也重述成美元），`_detect_currency` 按年数投票仍选 CLP，
+      FY2025 进不了序列——SEC 将来收录后也一样，是列报货币切换的老问题，与补数无关
+- [ ] TD/RY 的 6-K 季度 XBRL 停在 Jan '26，疑同一缺口；`filing_xbrl` 只补年报（10-K/20-F/40-F），不补 6-K
 - [ ] TSM 是 ADR（1 ADS = 5 股）：接 IFRS 后图上的 EPS 是每普通股口径，要说出来
 - [ ] HSBC/SNY/NVS 有 ifrs-full 但营收概念不在 SPEC_IFRS 候选里（银行 / 药企用别的 tag），取数直接失败
 

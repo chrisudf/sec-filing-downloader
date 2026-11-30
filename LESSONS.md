@@ -1339,3 +1339,44 @@ patch 在 `dashboard.js` 顶层加了 `function fmtShares(n)`（万股/亿股，
 - **数字口径在哪一层定，就在每个展示它的地方写出来**：恒定汇率在 fetch_facts 定，估值报告写了，图表没写。
 - **阈值用两类真实形态夹出来**：10-Q 发行人 Q4 推导失败差约 92 天，不能误判；半年报型差 184 天，要抓到。
   100 天落在两者之间，边界用例钉住 100 / 101。
+
+## 2026-11-30 · SEC companyfacts 漏收年报：数据接口不等于申报本身
+
+### 现象
+
+- TSM 的 FY2025 20-F 4/16 就交了，companyfacts 到 11/30 仍停在 FY2024。图表、估值、Watchlist PE
+  全都把 FY2024 当成最新年报，没有任何地方报错。
+- Watchlist PE 的 TSM 脚注写「20-F 之后 7 季年报未出」，读起来像是公司没交年报。
+
+### 机制
+
+- companyfacts 是 SEC 从申报里抽出来的汇总接口，不是申报本身。2026-04-09 起交的 IFRS 20-F 它一份都没
+  收（23 只抽查，4/1 前的全在），US GAAP 的 20-F 照常收（例外 HDB）。申报本身带完整 Inline XBRL：EDGAR
+  会把 iXBRL 抽成 `{主文档}_htm.xml`，TSM 那份 10.8MB、2,774 条 ifrs-full 事实。
+- 下游只认「companyfacts 里最新的一期」，「最新」是相对它自己说的；而脚注把「年报之后的季度」直接写成了
+  「年报未出」——把数据源的缺口说成了公司的状态。
+
+### 为什么没早发现
+
+- 10-K 发行人的 companyfacts 基本当天收录，「接口落后于申报」从没碰到过；外国发行人数据本来就只有年度，
+  少一年看起来也很正常。
+- 没有任何地方把 companyfacts 和 submissions（申报目录）对一下：两个都是 SEC 的接口，默认它们一致。
+
+### 改了什么
+
+- `valuation/filing_xbrl.py`：companyfacts 最新年度期末距今 >400 天时查 submissions；最新的 10-K / 20-F /
+  40-F 没收录（accession 不在 companyfacts 里）就下载它的 `*_htm.xml`，只取无维度的 us-gaap / ifrs-full /
+  dei / srt 数值事实，按 companyfacts 的行格式并入。下游 pick 照旧「同期取 filed 最新」，结果与 SEC 将来
+  收录后一致。任何失败都原样返回 companyfacts。
+- 接在两个取数口：`fetch_facts._companyfacts`（图表、估值）和 `pe_band.load_inputs`（Watchlist PE）。
+- 图表状态行、Watchlist 脚注都注明「这一年取自申报原文 XBRL」；脚注只写「20-F（FY 至 …）之后的 N 季暂未
+  核对」，不再断言「年报未出」。
+
+### 可复用的规则
+
+- **数据源的「最新」要拿申报目录对一下。** companyfacts 说最新是 FY2024，submissions 说 FY2025 的 20-F 早交了，
+  两者一对就露馅。新鲜度判断不能只看一个接口自己。
+- **脚注只写事实，不写推断**：「之后 N 季没核对」是事实，「年报未出」是推断——数据源一缺，推断就错。
+- **补数据要能说明和官方口径一致**：这里按 companyfacts 的行格式和取值规则并入，SEC 哪天补收了，结果不变。
+- 变异测试又抓到三处「测试没测到位」：带维度的事实和合并口径同期同单位，被去重顺手挡掉，测不出维度过滤；
+  边界用例的日期方向写反；`==` 比不出 int 和 float。**造夹具时先想清楚被测分支怎样才会被执行到。**
