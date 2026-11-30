@@ -58,6 +58,13 @@ function setStatus(cls, msg, title) {
 const CUR_CN = { EUR: "欧元", TWD: "新台币", JPY: "日元", CNY: "人民币", GBP: "英镑",
                  DKK: "丹麦克朗", INR: "印度卢比", BRL: "雷亚尔", CAD: "加元", CHF: "瑞士法郎",
                  HKD: "港元", KRW: "韩元", AUD: "澳元", CLP: "智利比索", MXN: "墨西哥比索" };
+// 外国发行人的 Form 4 常申报本地挂牌的普通股（TSM：「Common Shares (2330.TW)」，NT$1,995 按汇率折成
+// $60.57），却画在 ADR 股价线（~$319）上——不换算，只提醒这不是 ADR 价（用户 2026-11-30 的要求）
+function nonAdrRow(r) {
+  const fpi = state.data && (state.data.adr_ratio || (state.data.taxonomy || "us-gaap") !== "us-gaap");
+  return !!(fpi && r.security && !/ADS|ADR|American Depositary/i.test(r.security));
+}
+
 function fxNote(d) {
   const f = d.fx;
   if (!f || !f.rate) return null;
@@ -377,6 +384,9 @@ function renderEps(d, labels) {
       if (p.seriesName === "稀释 EPS") {
         const g = yoy(inc.eps_diluted, p.dataIndex, step);
         html += `<br>${p.marker} 稀释 EPS: ${p.value == null ? "—" : "$" + p.value.toFixed(2)}${fmtYoY(g)}`;
+        // ADR：XBRL 是每普通股，补一个每 ADS 的折算，好和 Yahoo / 券商对数
+        if (p.value != null && d.adr_ratio && d.adr_ratio !== 1)
+          html += `<br>　（每普通股；1 ADS = ${d.adr_ratio} 股 → 每 ADS $${(p.value * d.adr_ratio).toFixed(2)}）`;
       } else {
         html += `<br>${p.marker} 稀释股本: ${p.value == null ? "—" : (p.value / 1e9).toFixed(2) + "B 股"}`;
       }
@@ -752,7 +762,8 @@ async function loadSegments(ticker, freq, years) {
     if (seq === state.segSeq) {
       segEmpty(e.message);
       // 瞬态失败不能说成「未披露集中度」——那是错误的肯定信号
-      concReset("集中度数据加载失败：" + e.message);
+      // 外国发行人没有 10-K/10-Q 是确定的「没有」，不是加载失败
+      concReset((/外国发行人/.test(e.message) ? "集中度：" : "集中度数据加载失败：") + e.message);
     }
   }
 }
@@ -1080,6 +1091,11 @@ function renderConcentration(c) {
   }
 }
 
+// IFRS 发行人整列没有对应科目的系列：图例直接写「缺」，否则 TSM 的现金与债务图只有现金柱、
+// 图例里的「总债务」看着像零负债（它的债主要是公司债，现有规则不认）
+const gapName = (d, name, label) =>
+  (d.gaps || []).includes(label) ? `${name}（缺：IFRS 无对应科目）` : name;
+
 // ---- 图 3：现金与债务 ----
 function renderBalance(d, labels) {
   const b = d.balance;
@@ -1088,8 +1104,8 @@ function renderBalance(d, labels) {
   opt.yAxis = usdAxis();
   opt.series = [
     bar("现金及等价物", b.cash, C.s1),
-    bar("有价证券", b.securities, C.s2),
-    bar("总债务", b.total_debt, C.s3),
+    bar(gapName(d, "有价证券", "有价证券"), b.securities, C.s2),
+    bar(gapName(d, "总债务", "总债务"), b.total_debt, C.s3),
   ];
   mount("cBalance", opt);
 }
@@ -1130,7 +1146,7 @@ function renderCashflow(d, labels) {
     negBar("资本开支", cf.capex, C.s3),
     negBar("回购", cf.buyback, C.s4),
     negBar("分红", cf.dividends, C.s5),
-    { name: "SBC(股权激励)", type: "line", data: cf.sbc,
+    { name: gapName(d, "SBC(股权激励)", "SBC"), type: "line", data: cf.sbc,
       lineStyle: { width: 2, type: "dashed", color: C.s6 },
       itemStyle: { color: C.s6 }, symbol: "circle", symbolSize: 5,
       connectNulls: false },
@@ -1272,7 +1288,9 @@ function renderInsiderChart(d) {
     for (const i of m.rows.slice(0, 8)) {
       const r = d.rows[i];
       html += `<br>${esc(r.owner)}（${esc(r.role)}）${fmtShares(r.shares)} 股`
-        + (r.price ? ` @ ${(+r.price).toFixed(2)}` : "") + ` ≈ ${fmtMoney(r.value)}`
+        + (r.price ? ` @ ${(+r.price).toFixed(2)}` : "")
+        + (nonAdrRow(r) ? ` <span style="color:${C.s7}">（${esc(r.security)}，不是 ADR 价）</span>` : "")
+        + ` ≈ ${fmtMoney(r.value)}`
         + (r.indirect && r.nature ? ` <span style="color:${C.muted}">间接: ${esc(r.nature)}</span>` : "");
     }
     if (m.rows.length > 8) html += `<br><span style="color:${C.muted}">…另 ${m.rows.length - 8} 笔见下表</span>`;
@@ -1390,6 +1408,7 @@ function renderInsiderTable(d) {
     const nat = r.nature && r.nature.length > NATURE_MAX
       ? r.nature.slice(0, NATURE_MAX).trimEnd() + "…" : r.nature;
     const notes = [];
+    if (nonAdrRow(r)) notes.push(`${r.security}：股数与价格是普通股口径，不是 ADR`);
     if (r.indirect) notes.push(nat ? `间接: ${nat}` : "间接持有");
     if (r.form === "4/A") notes.push("修正申报");
     if (r.late_days > 0) notes.push(`迟报 ${r.late_days} 个工作日`);
@@ -1528,7 +1547,14 @@ async function load() {
     // SEC companyfacts 漏收最新年报时，后端从申报原文 XBRL 补上那一年（valuation/filing_xbrl.py）
     const sup = d.supplement;
     const supText = sup ? ` · ${sup.label} 年报取自 ${sup.form} 原文 XBRL（SEC 数据接口未收录）` : "";
-    const fxText = (fx ? ` · ${fx.text}` : "") + supText;
+    // 外国发行人的 EPS / 股本是每普通股（TSM 1 ADS = 5 股：$1.99 vs Yahoo 每 ADS ≈ $10）；
+    // IFRS 发行人没有对应科目的系列整列为空，明说「缺」——总债务空着不说会被看成没负债
+    const ifrs = d.taxonomy && d.taxonomy !== "us-gaap";
+    const perText = d.adr_ratio && d.adr_ratio !== 1
+      ? ` · EPS / 股本为每普通股（1 ADS = ${d.adr_ratio} 股）`
+      : (ifrs && !d.adr_ratio ? " · EPS / 股本为每普通股" : "");
+    const gapText = (d.gaps || []).length ? ` · IFRS 口径缺：${d.gaps.join("、")}` : "";
+    const fxText = (fx ? ` · ${fx.text}` : "") + supText + perText + gapText;
     const stTitle = [fx && fx.title, sup && `SEC 的 companyfacts 接口没有收录 ${sup.filed} 交的 ` +
       `${sup.form}（期末 ${sup.report_date}），这一年的数字直接取自该申报自带的 XBRL，` +
       "口径与 SEC 收录后一致"].filter(Boolean).join("\n");

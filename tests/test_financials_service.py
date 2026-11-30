@@ -534,3 +534,58 @@ def test_error_handler_passes_code_only_when_set():
     assert json.loads(r.body) == {"detail": "x", "code": "annual_only"}
     r = asyncio.run(edgar_error_handler(None, EdgarError(404, "y")))
     assert json.loads(r.body) == {"detail": "y"}          # 老契约逐字不变
+
+
+# ---------------------------------------------------------------- 放开 IFRS（2026-11-30 用户拍板）
+def test_ifrs_issuer_no_longer_rejected(monkeypatch):
+    """原先 taxonomy != us-gaap 整页 404「财务图表暂不支持」；现在照常返回。"""
+    import asyncio
+    from app import edgar
+
+    async def info(t, e):
+        return {"cik": 1046179, "name": "TSMC"}
+    monkeypatch.setattr(edgar, "company_info", info)
+    monkeypatch.setattr(fs, "build_facts", lambda *a: {"ticker": "TSM", "taxonomy": "ifrs-full"})
+    fs._facts_cache.pop("TSMX", None)
+    facts, _ = asyncio.run(fs._facts_and_info("TSMX", "x@example.com"))
+    assert facts["taxonomy"] == "ifrs-full"
+    fs._facts_cache.pop("TSMX", None)
+
+
+def _ifrs_facts():
+    f = _fpi_facts(form="20-F", annual={"2024-12-31": 2.89e12, "2025-12-31": 3.81e12})
+    f.update(ticker="TSM", taxonomy="ifrs-full",
+             gross_profit_annual={"2024-12-31": 1.62e12, "2025-12-31": 2.28e12},
+             income_tax_annual={"2025-12-31": 3.5e11},
+             rnd_annual={"2025-12-31": 2.46e11})          # 只有一年有数：不算缺
+    return f
+
+
+def test_ifrs_gaps_and_adr_ratio():
+    r = fs._reshape(_ifrs_facts(), {"name": "T"}, "annual", 2)
+    assert r["taxonomy"] == "ifrs-full" and r["adr_ratio"] == 5
+    # 有数的（毛利）不列；整列空的列出来，总债务排第一（空着不说会被看成没负债）
+    assert r["gaps"][0] == "总债务" and "毛利" not in r["gaps"] and "研发" not in r["gaps"]
+    assert {"税前利润", "回购", "分红", "SBC"} <= set(r["gaps"])
+    # us-gaap 发行人不列缺口（行为不变）；年报是 10-K 的不给换股比（哪怕代码碰巧在表里）；
+    # 不在换股比表里的外国发行人 adr_ratio 为 None
+    us = _fpi_facts(form="10-K")
+    us["ticker"] = "TSM"
+    assert fs._reshape(us, {"name": "T"}, "annual", 2)["gaps"] == []
+    assert fs._reshape(us, {"name": "T"}, "annual", 2)["adr_ratio"] is None
+    other = _ifrs_facts()
+    other["ticker"] = "ZZZZ"
+    assert fs._reshape(other, {"name": "T"}, "annual", 2)["adr_ratio"] is None
+
+
+def test_spec_ifrs_chart_items_declared():
+    """契约：图表放开 IFRS 后靠这七项画毛利率 / 研发 / 瀑布 / 分红回购；现金流两项不推 Q4
+    （IFRS 发行人没有可靠的季度 YTD，年度 − 前三季会凭空推出 Q4）。"""
+    from valuation.fetch_facts import SPEC_IFRS
+    assert SPEC_IFRS["cogs"]["tags"] == ["CostOfSales"]
+    assert SPEC_IFRS["gross_profit"]["tags"] == ["GrossProfit"]
+    assert SPEC_IFRS["rnd"]["tags"] == ["ResearchAndDevelopmentExpense"]
+    assert SPEC_IFRS["pretax_income"]["tags"] == ["ProfitLossBeforeTax"]
+    assert SPEC_IFRS["income_tax"]["tags"] == ["IncomeTaxExpenseContinuingOperations"]
+    assert SPEC_IFRS["buyback"]["no_q4"] and SPEC_IFRS["dividends"]["no_q4"]
+    assert "total_debt" not in SPEC_IFRS and "lt_debt_noncurrent" not in SPEC_IFRS

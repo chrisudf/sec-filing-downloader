@@ -46,12 +46,9 @@ async def _facts_and_info(ticker: str, email: str) -> tuple[dict, dict]:
         except (httpx.HTTPError, json.JSONDecodeError, KeyError,
                 TypeError, ValueError) as e:
             raise edgar.EdgarError(502, f"SEC 数据请求失败：{type(e).__name__}，请稍后重试")
-        # 估值管道支持 IFRS 外国发行人（20-F），图表端不支持：科目映射能对上，
-        # 但分部/集中度解析、毛利与债务组合规则全按 us-gaap 标签写，画出来是
-        # 缺一半系列的半张图——不如明确报不支持
-        if facts.get("taxonomy") != "us-gaap":
-            raise edgar.EdgarError(
-                404, f"{ticker} 是 IFRS 口径外国发行人（20-F），财务图表暂不支持")
+        # IFRS 外国发行人（20-F）2026-11-30 起放开（用户拍板）：此前整页报「暂不支持」，
+        # 理由是规则按 us-gaap 写、只能画半张图。现在 SPEC_IFRS 补了毛利/研发/税前/
+        # 所得税/分红/回购，仍缺的系列由 _ifrs_gaps 列出、页面标「缺」，EPS 标普通股口径
         return facts, info
 
     return await get_or_fetch(_facts_cache, _fetch_locks, ticker,
@@ -337,6 +334,35 @@ def _supplement_note(facts: dict) -> dict | None:
             "label": period_label(sup["report_date"])}
 
 
+def _adr_ratio(facts: dict) -> float | None:
+    """外国发行人 1 ADS = ? 普通股（foreign_band 里人工核过 20-F 封面的那张表）。
+    XBRL 的 EPS / 股数都是每普通股：TSM FY2025 NT$65.47 折 $1.99，而 Yahoo 看到的是每 ADS
+    （×5 ≈ $10）——图上不说，一眼看着像算错。表里没有的返回 None（页面只说是普通股口径）。"""
+    if (facts.get("annual_form") or "") not in FPI_FORMS:
+        return None
+    try:
+        from valuation.foreign_band import ADR_RATIO
+    except ImportError:  # pragma: no cover
+        return None
+    return ADR_RATIO.get(facts["ticker"])
+
+
+# IFRS 发行人没有对应科目、整列为空时要在页面标「缺」的系列（2026-11-30 放开 IFRS 时
+# 用户的要求：缺的标缺，不画半个数——尤其总债务：TSM 的债主要是公司债，现有规则不认，
+# 空着不说会被看成没有负债）
+IFRS_GAP_LABELS = (("balance", "total_debt", "总债务"), ("income", "sga", "销售管理费用"),
+                   ("income", "gross_profit", "毛利"), ("income", "rnd", "研发"),
+                   ("income", "pretax_income", "税前利润"), ("cashflow", "buyback", "回购"),
+                   ("cashflow", "dividends", "分红"), ("cashflow", "sbc", "SBC"),
+                   ("balance", "securities", "有价证券"))
+
+
+def _ifrs_gaps(out: dict) -> list[str]:
+    """窗口内整列为空的关键系列（中文名）。纯函数。"""
+    return [label for grp, key, label in IFRS_GAP_LABELS
+            if not any(v is not None for v in out[grp][key])]
+
+
 def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
     if freq == "quarterly":
         why = _annual_only_reason(facts)
@@ -453,7 +479,7 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
                        "XBRL），趋势阅读需谨慎"
                        if (facts.get("annual_form") or "") in FPI_FORMS else
                        "该主体的季度申报存在断档（可能为重组后的新申报主体），趋势阅读需谨慎")
-    return {
+    out = {
         "ticker": facts["ticker"],
         "cik": facts["cik"],
         "bank_format": bool(facts.get("bank_format")),
@@ -501,7 +527,11 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
                   | {"private_equity_gain": _private_equity_gain(
                       dur("pe_upward_adj"), dur("equity_inv_gain"), dur("other_nonop"))},
         "ttm": ttm,
+        "taxonomy": facts.get("taxonomy") or "us-gaap",
+        "adr_ratio": _adr_ratio(facts),
     }
+    out["gaps"] = _ifrs_gaps(out) if out["taxonomy"] != "us-gaap" else []
+    return out
 
 
 @router.get("/api/financials/{ticker}")
