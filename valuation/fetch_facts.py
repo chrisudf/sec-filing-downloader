@@ -227,6 +227,16 @@ SPEC = {
 SPEC_IFRS = {
     "revenue": _item(["Revenue", "RevenueFromContractsWithCustomers"]),
     "op_income": _item(["ProfitLossFromOperatingActivities"]),
+    # 以下七项给财务图表（2026-11-30 放开 IFRS）：TSM 的 20-F 全用这些标准概念。
+    # 没有它们图表只能画营收和利润，毛利率（看台积电最要紧的数）整列空
+    "cogs": _item(["CostOfSales"]),
+    "gross_profit": _item(["GrossProfit"]),
+    "rnd": _item(["ResearchAndDevelopmentExpense"]),
+    "pretax_income": _item(["ProfitLossBeforeTax"]),
+    "income_tax": _item(["IncomeTaxExpenseContinuingOperations"]),
+    "buyback": _item(["PaymentsToAcquireOrRedeemEntitysShares"], no_q4=True),
+    "dividends": _item(["DividendsPaidClassifiedAsFinancingActivities", "DividendsPaid"],
+                       no_q4=True),
     "net_income": _item(["ProfitLossAttributableToOwnersOfParent", "ProfitLoss"]),
     "eps_diluted": _item(["DilutedEarningsLossPerShare"], no_q4=True),
     "cfo": _item(["CashFlowsFromUsedInOperatingActivities"], no_q4=True),

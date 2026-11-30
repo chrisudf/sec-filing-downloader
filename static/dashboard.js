@@ -377,6 +377,9 @@ function renderEps(d, labels) {
       if (p.seriesName === "稀释 EPS") {
         const g = yoy(inc.eps_diluted, p.dataIndex, step);
         html += `<br>${p.marker} 稀释 EPS: ${p.value == null ? "—" : "$" + p.value.toFixed(2)}${fmtYoY(g)}`;
+        // ADR：XBRL 是每普通股，补一个每 ADS 的折算，好和 Yahoo / 券商对数
+        if (p.value != null && d.adr_ratio && d.adr_ratio !== 1)
+          html += `<br>　（每普通股；1 ADS = ${d.adr_ratio} 股 → 每 ADS $${(p.value * d.adr_ratio).toFixed(2)}）`;
       } else {
         html += `<br>${p.marker} 稀释股本: ${p.value == null ? "—" : (p.value / 1e9).toFixed(2) + "B 股"}`;
       }
@@ -1528,7 +1531,14 @@ async function load() {
     // SEC companyfacts 漏收最新年报时，后端从申报原文 XBRL 补上那一年（valuation/filing_xbrl.py）
     const sup = d.supplement;
     const supText = sup ? ` · ${sup.label} 年报取自 ${sup.form} 原文 XBRL（SEC 数据接口未收录）` : "";
-    const fxText = (fx ? ` · ${fx.text}` : "") + supText;
+    // 外国发行人的 EPS / 股本是每普通股（TSM 1 ADS = 5 股：$1.99 vs Yahoo 每 ADS ≈ $10）；
+    // IFRS 发行人没有对应科目的系列整列为空，明说「缺」——总债务空着不说会被看成没负债
+    const ifrs = d.taxonomy && d.taxonomy !== "us-gaap";
+    const perText = d.adr_ratio && d.adr_ratio !== 1
+      ? ` · EPS / 股本为每普通股（1 ADS = ${d.adr_ratio} 股）`
+      : (ifrs && !d.adr_ratio ? " · EPS / 股本为每普通股" : "");
+    const gapText = (d.gaps || []).length ? ` · IFRS 口径缺：${d.gaps.join("、")}` : "";
+    const fxText = (fx ? ` · ${fx.text}` : "") + supText + perText + gapText;
     const stTitle = [fx && fx.title, sup && `SEC 的 companyfacts 接口没有收录 ${sup.filed} 交的 ` +
       `${sup.form}（期末 ${sup.report_date}），这一年的数字直接取自该申报自带的 XBRL，` +
       "口径与 SEC 收录后一致"].filter(Boolean).join("\n");

@@ -620,11 +620,16 @@ SHEL/BP/UL/AZN/TTE/VALE 只有半年报 6-K 带 XBRL（最新季停在 Jun '25�
       最新年报没收录就读它自带的 `*_htm.xml` 并入（图表 / 估值走 `fetch_facts._companyfacts`，Watchlist
       走 `pe_band.load_inputs`）。48 只实测补上 14 只：TSM/TM/SONY/INFY/HDB/ITUB/PBR/BHP/NU/CHT/UMC/WIT/
       ENIC/PAM，每只多 1–2 秒；其余 34 只零额外请求。`SEC_NO_FILING_XBRL=1` 关闭
-- [ ] 图表接 IFRS——放开前先和用户确认。补数后放开闸，TSM 年度图 5 年齐全的有：营收、营业利润、净利、
-      两条利润率、EPS、股数、OCF、capex、FCF、现金；缺：毛利、研发、费用、税前、所得税、回购、分红、SBC、
-      证券、总债务、利润瀑布。SPEC_IFRS 只有 13 个科目；TSM 的毛利、研发、税前、所得税、分红、回购在实例里
-      都是标准 IFRS 概念，加映射就有。债务是公司债（`NoncurrentPortionOfNoncurrentBondsIssued` 8,562 亿
-      新台币）+ 借款（`LongtermBorrowings` 398 亿），现有映射只认后者，要另写加总规则
+- [x] 图表接 IFRS（2026-11-30 用户拍板「按建议放开」）：去掉整页「暂不支持」；SPEC_IFRS 补毛利 / 营业成本 /
+      研发 / 税前 / 所得税 / 分红 / 回购；整列为空的系列在状态行列为「IFRS 口径缺」；外国发行人 EPS 标每
+      普通股，换股比在表里的（TSM 1 ADS = 5 股）悬停给每 ADS 折算。TSM 毛利率 2021–25 为 51.6/59.6/54.4/
+      56.1/59.9%。20 只 IFRS 实测利润率都合理；SONY FY2025 净亏 ¥3,269 亿是真的（终止经营 −¥1.36 兆，
+      金融分拆）。TSM 估值 FACTS 文本加不加新科目逐字相同
+- [ ] **IFRS 总债务**：TSM 是公司债（`NoncurrentPortionOfNoncurrentBondsIssued` 8,562 亿新台币）+ 借款
+      （`LongtermBorrowings` 398 亿），要写加总规则（流动 / 非流动、公司债 / 借款，租赁负债另算）
+- [ ] IFRS 的销售管理费用（TSM 用自定义标签）、SBC、有价证券仍缺
+- [ ] 20-F 净利 / EPS 是 IASB 版 IFRS，比台积电自己公布的台湾版低约 1.3%（2024：1.15838 兆 / 44.67 vs
+      1.17327 兆 / 45.25），营收、营业利润一致。图上没说，要不要标待定
 - [x] Watchlist PE 的 TSM 注释「20-F 之后 7 季年报未出」：补数后 TSM 11/11 年通过，最近核对 FY2025
       （Yahoo 10.65 vs 20-F 10.51 USD），尾部 3 季；PE 与分位一个数都没变。脚注改为只写事实
       「20-F（FY 至 …）之后的 N 季暂未核对」，并注明取自申报原文
