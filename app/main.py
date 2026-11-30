@@ -29,7 +29,10 @@ class DownloadRequest(BaseModel):
 
 @app.exception_handler(edgar.EdgarError)
 async def edgar_error_handler(_: Request, exc: edgar.EdgarError) -> JSONResponse:
-    return JSONResponse(status_code=exc.status, content={"detail": exc.msg})
+    content = {"detail": exc.msg}
+    if exc.code:
+        content["code"] = exc.code
+    return JSONResponse(status_code=exc.status, content=content)
 
 
 @app.get("/api/company/{ticker}")

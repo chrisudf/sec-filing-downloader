@@ -286,7 +286,52 @@ def _finance_lease_status(facts: dict) -> dict | None:
     return {"status": "none"}
 
 
+# 外国发行人的年报表单（CNI 把年报装在 6-K 里交）；它们的季报走 6-K，多数不带 XBRL
+FPI_FORMS = ("20-F", "40-F", "6-K")
+# 季度序列止于最新财年末之前超过一个季度 = 季度视图缺最近的期：SHEL/BP/UL/AZN 这类
+# 只有半年报 6-K 带 XBRL，最新季停在 2025-06 而年报已到 2025-12；BIDU/TM/CNI 只剩
+# 2009–2020 的零星季度。10-Q 发行人的季度序列含推导 Q4、最新季 ≥ 财年末，Q4 推导
+# 失败也只差 ~92 天，不会误判
+Q_STALE_DAYS = 100
+
+
+def _annual_only_reason(facts: dict) -> str | None:
+    """季度视图画不了、年度可以时返回原因（接口带 code=annual_only，前端据此自动
+    切到年度）；季度能画或年度也没有时返回 None，走原来的流程。纯函数。"""
+    rq = facts.get("revenue_quarterly") or {}
+    ra = facts.get("revenue_annual") or {}
+    if not ra:
+        return None
+    t, form = facts["ticker"], facts.get("annual_form") or ""
+    fpi = form in FPI_FORMS
+    who = f"{t} 是外国发行人（年报 {form}）" if fpi else t
+    if not rq:
+        return (f"{who}，季报走 6-K、没有 XBRL，SEC 只有年度数据" if fpi
+                else f"{t} 在 SEC XBRL 里只有年度营收数据，没有季度数据")
+    mq, ma = max(rq), max(ra)
+    if (date.fromisoformat(ma) - date.fromisoformat(mq)).days > Q_STALE_DAYS:
+        return (f"{who}，季度 XBRL 只到 {period_label(mq)}，比最新年报"
+                f"（{period_label(ma)}）还早" + ("（季报走 6-K，只有部分 6-K 带 XBRL）"
+                                               if fpi else ""))
+    return None
+
+
+def _fx_note(facts: dict) -> dict | None:
+    """非美元申报：fetch_facts 按取数时的现汇把所有期统一折成美元（恒定汇率），
+    图表必须说出来——同一笔 ASML FY25 营收 €32.67B，10/16 显示 $36.7B、11/30 显示
+    $35.7B，柱子的涨跌是本币口径的涨跌、不含汇率变动。美元申报返回 None。"""
+    cur = facts.get("currency") or "USD"
+    if cur == "USD":
+        return None
+    return {"currency": cur, "rate": facts.get("fx_to_usd"),
+            "asof": facts.get("fx_asof")}
+
+
 def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
+    if freq == "quarterly":
+        why = _annual_only_reason(facts)
+        if why:
+            raise edgar.EdgarError(404, why, code="annual_only")
     suffix = "_quarterly" if freq == "quarterly" else "_annual"
     rev = facts["revenue" + suffix]
     if not rev:
@@ -392,12 +437,18 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
         gaps = [(date.fromisoformat(b) - date.fromisoformat(a)).days
                 for a, b in zip(ends, ends[1:])]
         if any(g > 100 for g in gaps):
-            warning = "该主体的季度申报存在断档（可能为重组后的新申报主体），趋势阅读需谨慎"
+            # 外国发行人的断档是「只有部分 6-K 带 XBRL」（PBR 近 3 年只有 4 季），
+            # 不是重组——原因说错会把人带去查新旧 CIK
+            warning = ("该外国发行人的季度 XBRL 不连续（季报走 6-K，只有部分 6-K 带 "
+                       "XBRL），趋势阅读需谨慎"
+                       if (facts.get("annual_form") or "") in FPI_FORMS else
+                       "该主体的季度申报存在断档（可能为重组后的新申报主体），趋势阅读需谨慎")
     return {
         "ticker": facts["ticker"],
         "cik": facts["cik"],
         "bank_format": bool(facts.get("bank_format")),
         "warning": warning,
+        "fx": _fx_note(facts),
         "name": info.get("name") or "",
         "fiscalYearEnd": info.get("fiscalYearEnd") or "",
         "freq": freq,

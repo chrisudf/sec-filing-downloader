@@ -605,6 +605,25 @@ IBM 估值（base $194 vs 现价 $231）复盘时查出三处**数据层**缺口
       黄旗两边都说。封面过时这种情况目前只能靠旗提醒人工核
 - [ ] HDB：SEC 收进 FY26 XBRL（送股后追溯重述）后，raw 应接近 3、与封面一致——届时复查
 
+## 🌍 外国发行人财务图表（2026-11-30，TSM / ASML 看不了）
+
+起因：TSM 报「IFRS 口径外国发行人，暂不支持」，ASML 季度报「没有季度营收数据」。外国发行人年报交
+20-F / 40-F，季报走 6-K，6-K 多数不带 XBRL → companyfacts 只有年度数据。50 只实测：31 只季度全空；
+SHEL/BP/UL/AZN/TTE/VALE 只有半年报 6-K 带 XBRL（最新季停在 Jun '25，年报到 Dec '25）；BIDU/TM/CNI
+只剩 2009–2020 的零星季度；ARM/TD/RY 的 6-K 带季度 XBRL。
+
+- [x] 季度视图画不了（季度全空，或最新季比最新年报早 >100 天）→ 接口 404 带 `code=annual_only`，
+      页面自动切到年度并说明原因，换票还原季度；断档提示对外国发行人改说「只有部分 6-K 带 XBRL」
+- [x] 非美元申报在状态行写明汇率和取数日期（恒定汇率口径，悬停有完整说明）
+- [ ] **SEC companyfacts 从 2026-04-09 起不收录 IFRS 20-F**（23 只抽查，TSM 停在 FY2024；申报本身带完整
+      Inline XBRL）→ companyfacts 落后于最新 20-F 时读申报自带的 `*_htm.xml`
+- [ ] 图表接 IFRS：SPEC_IFRS 只有 13 个科目，毛利 / 分部 / 债务组合规则按 us-gaap 写，放开后缺的系列要
+      标「缺」——放开前先和用户确认
+- [ ] Watchlist PE 的 TSM 注释「20-F 之后 7 季年报未出」是 SEC 缺口造成的误导（FY2025 20-F 4/16 就交了）
+- [ ] TD/RY 的 6-K 季度 XBRL 停在 Jan '26，疑同一缺口
+- [ ] TSM 是 ADR（1 ADS = 5 股）：接 IFRS 后图上的 EPS 是每普通股口径，要说出来
+- [ ] HSBC/SNY/NVS 有 ifrs-full 但营收概念不在 SPEC_IFRS 候选里（银行 / 药企用别的 tag），取数直接失败
+
 ## 🕵️ 内部人交易卡片（2026-10-05，`feat/insider-card`）
 
 已上：`valuation/fetch_insider.py` + `app/insider_service.py` + 财务图表页卡片。剩余：

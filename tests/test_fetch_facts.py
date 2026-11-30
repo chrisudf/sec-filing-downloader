@@ -529,3 +529,67 @@ def test_detect_mode_broker_with_stale_components_still_financials():
              "InterestAndDividendIncomeOperating": _tag("2026-06-30"),
              "CostOfGoodsAndServicesSold": _tag("2019-12-31")}
     assert _detect_mode(facts, "us-gaap")[0] == "financials"
+
+
+# =====================================================================
+# 年报表单（2026-11-30）：图表端靠它解释外国发行人的季度视图为什么画不了
+# =====================================================================
+
+def R(*rows, unit="USD"):
+    """rows: (start, end, filed, form)。"""
+    return {"units": {unit: [{"start": s, "end": e, "val": 1, "filed": f, "form": fm}
+                             for s, e, f, fm in rows]}}
+
+
+def test_annual_form_newest_annual_row_wins():
+    from valuation.fetch_facts import annual_form
+    facts = {"Revenue": R(("2024-01-01", "2024-12-31", "2025-04-17", "20-F"),
+                          ("2025-01-01", "2025-03-31", "2025-05-01", "6-K"),    # 季度行不算
+                          ("2023-01-01", "2023-12-31", "2026-04-16", "10-K"))}  # 旧期末不算
+    assert annual_form(facts, ["Revenue"]) == "20-F"
+    # 同期末取 filed 最新；修正版去掉 /A
+    facts["Revenue"]["units"]["USD"].append(
+        {"start": "2024-01-01", "end": "2024-12-31", "val": 1, "filed": "2025-09-01",
+         "form": "40-F/A"})
+    assert annual_form(facts, ["Revenue"]) == "40-F"
+    # 跨候选 tag 比期末；CNI 型：年报装在 6-K 里
+    facts["RevenueFromContractsWithCustomers"] = R(
+        ("2025-01-01", "2025-12-31", "2026-02-04", "6-K"))
+    assert annual_form(facts, ["Revenue", "RevenueFromContractsWithCustomers"]) == "6-K"
+    assert annual_form(facts, ["Revenue"]) == "40-F"       # 不在候选里的 tag 不看
+
+
+def test_annual_form_skips_proxy_and_per_share_units():
+    from valuation.fetch_facts import annual_form
+    facts = {"Revenues": R(("2025-01-01", "2025-12-31", "2026-02-20", "10-K"),
+                           ("2025-01-01", "2025-12-31", "2026-04-10", "DEF 14A"))}
+    assert annual_form(facts, ["Revenues"]) == "10-K"      # 委托书晚交也不算
+    facts["Revenues"]["units"]["USD/shares"] = [
+        {"start": "2026-01-01", "end": "2026-12-31", "val": 1, "filed": "2027-02-01",
+         "form": "8-K"}]
+    assert annual_form(facts, ["Revenues"]) == "10-K"
+    assert annual_form({}, ["Revenues"]) == ""
+
+
+def test_build_facts_exposes_annual_form_and_fx_asof(monkeypatch):
+    """接线：图表端读这两个键（纯函数测不到 build_facts 有没有输出它们）。"""
+    import json
+    from datetime import datetime
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import yfinance
+
+    from valuation import fetch_facts as ff
+    fix = Path(__file__).resolve().parent / "fixtures"
+    enic = json.loads((fix / "enic_companyfacts_min.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr(ff, "_companyfacts", lambda *a, **k: enic)
+    monkeypatch.setattr(yfinance, "Ticker",
+                        lambda s: SimpleNamespace(fast_info={"lastPrice": 0.001}))
+    out = ff.build_facts("ENIC", "x@example.com", cik=1659939)
+    assert out["annual_form"] == "20-F" and out["currency"] == "CLP"
+    assert datetime.fromisoformat(out["fx_asof"]).tzinfo is not None
+    mcd = json.loads((fix / "mcd_companyfacts_min.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr(ff, "_companyfacts", lambda *a, **k: mcd)
+    out = ff.build_facts("MCD", "x@example.com", cik=63908)
+    assert out["annual_form"] == "10-K" and out["fx_asof"] is None

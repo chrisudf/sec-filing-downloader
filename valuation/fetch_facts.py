@@ -21,7 +21,7 @@ import os
 import sys
 import time
 import statistics
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
@@ -706,6 +706,31 @@ def _detect_currency(facts: dict, revenue_tags) -> str:
     return max(counts, key=lambda u: (counts[u], u == "USD"))
 
 
+def annual_form(facts: dict, revenue_tags) -> str:
+    """最新一期年度营收行来自哪种表单（10-K / 20-F / 40-F / 6-K…，修正版去掉 /A）。
+
+    图表端靠它解释「季度视图为什么画不了」：外国发行人年报交 20-F / 40-F（CNI 把年报
+    装在 6-K 里交），季报走 6-K，而 6-K 多数不带 XBRL → companyfacts 只有年度数据
+    （2026-11 实测 50 只：TSM/ASML 等 31 只季度全空，SHEL/BP/UL 只有零星半年报季度）。
+    同期末取 filed 最新；委托书的行不算；没有年度行返回 ""。纯函数。"""
+    best = ("", "", "")
+    for tag in revenue_tags:
+        if tag not in facts:
+            continue
+        for unit, rows in facts[tag]["units"].items():
+            if unit == "shares" or "/" in unit:
+                continue
+            for f in rows:
+                s, e, form = f.get("start"), f.get("end"), f.get("form") or ""
+                if not s or not e or _is_proxy(form):
+                    continue
+                if not 350 <= (date.fromisoformat(e) - date.fromisoformat(s)).days <= 380:
+                    continue
+                if (e, f.get("filed", "")) > best[:2]:
+                    best = (e, f.get("filed", ""), form)
+    return best[2].removesuffix("/A")
+
+
 def income_items(mode: str) -> tuple:
     """核心损益科目：缺任何一项都说明该发行人不适配当前估值框架。"""
     return ("revenue", "pretax_income", "net_income") if mode == "financials" \
@@ -926,7 +951,7 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
     mode, spec = _detect_mode(facts, taxonomy)
 
     currency = _detect_currency(facts, spec["revenue"]["tags"])
-    fx = 1.0
+    fx, fx_asof = 1.0, None
     if currency != "USD":
         import yfinance as yf
         try:
@@ -937,12 +962,17 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
             # CLI 得到可读报错，服务端由既有的 transient 分支映射 502 而非 500
             raise FactsError(f"{currency}/USD 现汇取不到"
                              f"（{type(e).__name__}: {e}）——请稍后重试", transient=True)
+        # 取汇率的时刻：图表页要写明「按哪天的汇率折算」（同一笔 FY25 营收 €32.67B，
+        # 10/16 显示 $36.7B、11/30 显示 $35.7B，页面原先不说）
+        fx_asof = datetime.now(timezone.utc).isoformat(timespec="minutes")
         print(f"{ticker} 申报货币 {currency}，按现汇 {fx:.5f} 折算美元"
               "（历史序列为恒定汇率口径）", file=sys.stderr)
     units = (currency, f"{currency}/shares", "shares")
 
     out = {"ticker": ticker, "cik": cik, "mode": mode, "taxonomy": taxonomy,
-           "currency": currency, "fx_to_usd": fx,
+           "currency": currency, "fx_to_usd": fx, "fx_asof": fx_asof,
+           "annual_form": annual_form(facts, spec["revenue"]["tags"]
+                                      + spec["revenue"]["override"]),
            # 银行报表格式（损益表第一行是 Total net revenue）：
            # 没有毛利概念，图表端据此不硬算毛利率
            "bank_format": "RevenuesNetOfInterestExpense" in facts}
