@@ -33,7 +33,12 @@ function setFreq(v) {
 }
 $("freqSeg").addEventListener("click", (e) => {
   // 守卫用输入框而不是 state.data：首次加载在途时切换也要生效（seq 会作废旧请求）
-  if (e.target.dataset.v) { setFreq(e.target.dataset.v); if ($("ticker").value.trim()) load(); }
+  // 手点频率 = 用户自己的选择，作废「自动切到年度」的记忆
+  if (e.target.dataset.v) {
+    state.autoAnnual = null;
+    setFreq(e.target.dataset.v);
+    if ($("ticker").value.trim()) load();
+  }
 });
 $("years").addEventListener("change", () => { if ($("ticker").value.trim()) load(); });
 $("go").addEventListener("click", load);
@@ -41,10 +46,33 @@ $("ticker").addEventListener("keydown", (e) => { if (e.key === "Enter") load(); 
 $("compare").addEventListener("keydown", (e) => { if (e.key === "Enter") load(); });
 $("compare").addEventListener("change", () => { if ($("ticker").value.trim()) load(); });
 
-function setStatus(cls, msg) {
+function setStatus(cls, msg, title) {
   const el = $("status");
   el.className = "status " + cls;
   el.textContent = msg;
+  el.title = title || "";
+}
+
+// 非美元申报：后端按取数时的现汇把所有期统一折成美元（恒定汇率）。不说出来的话，
+// 同一笔 ASML FY25 营收 €32.67B 今天显示 $35.7B、上个月显示 $36.7B，没人知道为什么
+const CUR_CN = { EUR: "欧元", TWD: "新台币", JPY: "日元", CNY: "人民币", GBP: "英镑",
+                 DKK: "丹麦克朗", INR: "印度卢比", BRL: "雷亚尔", CAD: "加元", CHF: "瑞士法郎",
+                 HKD: "港元", KRW: "韩元", AUD: "澳元", CLP: "智利比索", MXN: "墨西哥比索" };
+function fxNote(d) {
+  const f = d.fx;
+  if (!f || !f.rate) return null;
+  const cur = f.currency, name = CUR_CN[cur] || cur;
+  // 弱币种倒过来写：「1 USD = 32.94 TWD」比「1 TWD = 0.03036 USD」好读
+  const rate = f.rate >= 0.2 ? `1 ${cur} = ${f.rate.toPrecision(4)} USD`
+    : `1 USD = ${(1 / f.rate).toPrecision(4)} ${cur}`;
+  const day = f.asof ? new Date(f.asof).toLocaleDateString("sv-SE") : "";   // 本地 YYYY-MM-DD
+  const when = day ? `（${day}）` : "";
+  return {
+    text: `${name}申报，按 ${rate}${when}统一折算`,
+    title: `金额按取数时${when}的现汇 ${rate} 把所有期统一折成美元（恒定汇率）：柱子的涨跌是` +
+      `${name}口径的涨跌，不含汇率变动；和公司新闻稿或按当年汇率折算的美元数字不能直接比，` +
+      "汇率变了同一期的美元金额也会跟着变",
+  };
 }
 
 // ---- 数值格式 ----
@@ -1403,6 +1431,11 @@ $("insYears").addEventListener("click", (e) => {
 async function load() {
   const ticker = $("ticker").value.trim().toUpperCase();
   if (!ticker) return setStatus("err", "请输入股票代码");
+  // 「自动切到年度」只为那一只票：换成别的票时还原成季度（自动切换只会从季度切出来）
+  if (state.autoAnnual && state.autoAnnual.ticker !== ticker) {
+    state.autoAnnual = null;
+    setFreq("quarterly");
+  }
   // 序号防竞态：慢票的旧响应回来时若已有新请求，直接丢弃
   const seq = ++state.seq;
   const freq = state.freq;
@@ -1412,14 +1445,26 @@ async function load() {
   try {
     const cmpT = $("compare").value.trim().toUpperCase();
     const url = `/api/financials/${encodeURIComponent(ticker)}?freq=${freq}&years=${years}`;
+    // 对比票失败也留下原因（code/detail），季度视图叠不了外国发行人要说清楚
     const cmpP = (cmpT && cmpT !== ticker)
       ? fetch(`/api/financials/${encodeURIComponent(cmpT)}?freq=${freq}&years=${years}`)
-          .then(r => r.ok ? r.json() : null).catch(() => null)
+          .then(async (r) => r.ok ? r.json()
+            : { failed: true, ...(await r.json().catch(() => ({}))) })
+          .catch(() => null)
       : Promise.resolve(null);
     const res = await fetch(url);
     if (seq !== state.seq) return;
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
+      if (seq !== state.seq) return;
+      // 外国发行人（20-F/40-F）季报走 6-K、多数不带 XBRL：季度画不了就自动切到年度重取
+      // （facts 按票缓存 6 小时，第二次请求几乎不耗时）。原因随状态行一起显示
+      if (body.code === "annual_only" && freq === "quarterly") {
+        state.autoAnnual = { ticker, why: body.detail || "SEC 只有年度数据" };
+        setFreq("annual");
+        await load();
+        return;
+      }
       throw new Error(body.detail || `请求失败（HTTP ${res.status}）`);
     }
     const d = await res.json();
@@ -1477,13 +1522,18 @@ async function load() {
     // 营业利润推导期（发行人未申报 OperatingIncomeLoss）要说出来，不能冒充申报值
     const opDerived = (d.income.op_income_derived || []).some(Boolean)
       ? " · 营业利润为推导值（营收−成本−研发−销管）" : "";
-    const baseStatus = `${d.periods.length} 期 · ${freq === "quarterly" ? "季度" : "年度"}${opDerived}`;
-    if (d.warning) setStatus("err", `${d.periods.length} 期 · ⚠ ${d.warning}`);
-    else setStatus("ok", baseStatus);
+    const auto = state.autoAnnual && state.autoAnnual.ticker === ticker && freq === "annual"
+      ? ` · 已自动切到年度：${state.autoAnnual.why}` : "";
+    const fx = fxNote(d);
+    const fxText = fx ? ` · ${fx.text}` : "", stTitle = fx ? fx.title : "";
+    const baseStatus = `${d.periods.length} 期 · ${freq === "quarterly" ? "季度" : "年度"}` +
+      `${auto}${opDerived}${fxText}`;
+    if (d.warning) setStatus("err", `${d.periods.length} 期 · ⚠ ${d.warning}${fxText}`, stTitle);
+    else setStatus("ok", baseStatus, stTitle);
     // 对比票异步落地：主图先出，虚线后叠；失败提示写进最终状态不被覆盖
     cmpP.then((cmpD) => {
       if (seq !== state.seq) return;
-      if (cmpD) {
+      if (cmpD && !cmpD.failed) {
         state.cmp = { ticker: cmpD.ticker, data: cmpD };
         history.replaceState(null, "",
           `?ticker=${d.ticker}&freq=${freq}&years=${years}&compare=${cmpD.ticker}${keepHash()}`);
@@ -1491,9 +1541,12 @@ async function load() {
         const align = alignCompare(d.periods, cmpD.periods,
           cmpD.income.margins.net, d.freq === "annual" ? 183 : 45);
         if (!align.some(v => v != null))
-          setStatus("err", `${baseStatus} · ⚠ 对比票 ${cmpD.ticker} 财年错位超出对齐窗口`);
+          setStatus("err", `${baseStatus} · ⚠ 对比票 ${cmpD.ticker} 财年错位超出对齐窗口`, stTitle);
       } else if (cmpT && cmpT !== ticker) {
-        setStatus("err", `${baseStatus} · ⚠ 对比票 ${cmpT} 加载失败，已按单票渲染`);
+        const why = cmpD && cmpD.code === "annual_only"
+          ? "只有年度数据（季报无 XBRL），季度视图叠不上——切到「年度」可对比"
+          : "加载失败，已按单票渲染";
+        setStatus("err", `${baseStatus} · ⚠ 对比票 ${cmpT} ${why}`, stTitle);
       }
     });
   } catch (e) {
