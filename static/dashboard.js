@@ -1525,7 +1525,13 @@ async function load() {
     const auto = state.autoAnnual && state.autoAnnual.ticker === ticker && freq === "annual"
       ? ` · 已自动切到年度：${state.autoAnnual.why}` : "";
     const fx = fxNote(d);
-    const fxText = fx ? ` · ${fx.text}` : "", stTitle = fx ? fx.title : "";
+    // SEC companyfacts 漏收最新年报时，后端从申报原文 XBRL 补上那一年（valuation/filing_xbrl.py）
+    const sup = d.supplement;
+    const supText = sup ? ` · ${sup.label} 年报取自 ${sup.form} 原文 XBRL（SEC 数据接口未收录）` : "";
+    const fxText = (fx ? ` · ${fx.text}` : "") + supText;
+    const stTitle = [fx && fx.title, sup && `SEC 的 companyfacts 接口没有收录 ${sup.filed} 交的 ` +
+      `${sup.form}（期末 ${sup.report_date}），这一年的数字直接取自该申报自带的 XBRL，` +
+      "口径与 SEC 收录后一致"].filter(Boolean).join("\n");
     const baseStatus = `${d.periods.length} 期 · ${freq === "quarterly" ? "季度" : "年度"}` +
       `${auto}${opDerived}${fxText}`;
     if (d.warning) setStatus("err", `${d.periods.length} 期 · ⚠ ${d.warning}${fxText}`, stTitle);

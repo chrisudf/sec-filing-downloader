@@ -25,6 +25,11 @@ from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
+try:  # 包内导入（app / 测试）；脚本直跑时 valuation/ 本身在 sys.path 上
+    from valuation import filing_xbrl
+except ImportError:  # pragma: no cover
+    import filing_xbrl
+
 
 # 科目注册表：每个科目一行内聚声明——tags=候选标签（合并时同期取 filed
 # 最新）、i=资产负债表时点、y=现金流累计口径（季度靠 YTD 差分）、
@@ -554,7 +559,9 @@ def _newest_end(facts: dict, tag: str) -> str:
 
 
 def _companyfacts(ticker: str, cik: int, headers: dict) -> dict:
-    """缺可用税则时重试一次排除偶发坏响应，再由调用方区分真实原因报错。"""
+    """缺可用税则时重试一次排除偶发坏响应，再由调用方区分真实原因报错。
+    companyfacts 落后于最新年报时并入那份年报自带的 XBRL（见 filing_xbrl：SEC 从
+    2026-04-09 起不收录 IFRS 20-F，TSM 停在 FY2024）。测试替换整个函数，不会联网补数。"""
     resp: dict = {}
     for attempt in range(2):
         r = httpx.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json",
@@ -569,7 +576,7 @@ def _companyfacts(ticker: str, cik: int, headers: dict) -> dict:
             break
         if attempt == 0:
             time.sleep(2)
-    return resp
+    return filing_xbrl.supplement(resp, cik, headers)
 
 
 # 信托/基金类实体名 token：GLD（SPDR GOLD TRUST）实测——商品信托无损益表 XBRL，
@@ -947,6 +954,14 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
     if cik is None:
         cik = resolve_cik(ticker, headers)
     resp = _companyfacts(ticker, cik, headers)
+    sup = resp.get("_supplement")
+    if sup and sup.get("accession"):
+        print(f"{ticker}: companyfacts 最新年度期末 {sup['companyfacts_latest']}，落后于 "
+              f"{sup['form']}（期末 {sup['report_date']}，{sup['filed']} 交）——已并入该申报"
+              f"自带的 XBRL {sup['rows']} 行", file=sys.stderr)
+    elif sup:
+        print(f"警告: {ticker} 读最新年报 XBRL 失败（{sup.get('error')}），按 companyfacts "
+              "原样取数", file=sys.stderr)
     facts, taxonomy = _pick_taxonomy(resp, ticker, cik)
     mode, spec = _detect_mode(facts, taxonomy)
 
@@ -973,6 +988,8 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
            "currency": currency, "fx_to_usd": fx, "fx_asof": fx_asof,
            "annual_form": annual_form(facts, spec["revenue"]["tags"]
                                       + spec["revenue"]["override"]),
+           # 补了哪份年报的 XBRL（filing_xbrl.supplement）：图表据此注明「这一年取自申报原文」
+           "filing_supplement": sup,
            # 银行报表格式（损益表第一行是 Total net revenue）：
            # 没有毛利概念，图表端据此不硬算毛利率
            "bank_format": "RevenuesNetOfInterestExpense" in facts}

@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TSM FY2025 20-F (0001628280-26-025362, filed 2026-04-16) tsm-20251231_htm.xml trimmed: a few facts + their contexts/units. Test fixture for valuation/filing_xbrl.py -->
+<xbrl xmlns="http://www.xbrl.org/2003/instance" xmlns:dei="http://xbrl.sec.gov/dei/2025" xmlns:ifrs-full="https://xbrl.ifrs.org/taxonomy/2025-03-27/ifrs-full" xmlns:tsm="http://www.tsmc.com/20251231" xmlns:xbrldi="http://xbrl.org/2006/xbrldi" xml:lang="en-US">
+  <context id="c-1">
+    <entity>
+      <identifier scheme="http://www.sec.gov/CIK">0001046179</identifier>
+    </entity>
+    <period>
+      <startDate>2025-01-01</startDate>
+      <endDate>2025-12-31</endDate>
+    </period>
+  </context>
+  <context id="c-3">
+    <entity>
+      <identifier scheme="http://www.sec.gov/CIK">0001046179</identifier>
+    </entity>
+    <period>
+      <instant>2025-12-31</instant>
+    </period>
+  </context>
+  <context id="c-4">
+    <entity>
+      <identifier scheme="http://www.sec.gov/CIK">0001046179</identifier>
+    </entity>
+    <period>
+      <instant>2024-12-31</instant>
+    </period>
+  </context>
+  <context id="c-6">
+    <entity>
+      <identifier scheme="http://www.sec.gov/CIK">0001046179</identifier>
+    </entity>
+    <period>
+      <startDate>2024-01-01</startDate>
+      <endDate>2024-12-31</endDate>
+    </period>
+  </context>
+  <context id="c-694">
+    <entity>
+      <identifier scheme="http://www.sec.gov/CIK">0001046179</identifier>
+      <segment>
+        <xbrldi:explicitMember dimension="ifrs-full:ProductsAndServicesAxis">tsm:WaferMember</xbrldi:explicitMember>
+      </segment>
+    </entity>
+    <period>
+      <startDate>2025-01-01</startDate>
+      <endDate>2025-12-31</endDate>
+    </period>
+  </context>
+  <unit id="shares">
+    <measure>shares</measure>
+  </unit>
+  <unit id="twd">
+    <measure>iso4217:TWD</measure>
+  </unit>
+  <unit id="usd">
+    <measure>iso4217:USD</measure>
+  </unit>
+  <unit id="twdPerShare">
+    <divide>
+      <unitNumerator>
+        <measure>iso4217:TWD</measure>
+      </unitNumerator>
+      <unitDenominator>
+        <measure>shares</measure>
+      </unitDenominator>
+    </divide>
+  </unit>
+  <dei:DocumentFiscalPeriodFocus contextRef="c-1" id="f-40">FY</dei:DocumentFiscalPeriodFocus>
+  <dei:DocumentFiscalYearFocus contextRef="c-1" id="f-42">2025</dei:DocumentFiscalYearFocus>
+  <dei:DocumentType contextRef="c-1" id="f-1">20-F</dei:DocumentType>
+  <ifrs-full:CashAndCashEquivalents contextRef="c-3" decimals="-5" id="f-63" unitRef="twd">2767856400000</ifrs-full:CashAndCashEquivalents>
+  <tsm:CurrentDerivativeFinancialAssetsHeldForHedging contextRef="c-4" decimals="-5" id="f-74" unitRef="twd">11000000.0</tsm:CurrentDerivativeFinancialAssetsHeldForHedging>
+  <ifrs-full:RevenueFromContractsWithCustomers contextRef="c-6" decimals="-5" id="f-231" unitRef="twd">2894307700000</ifrs-full:RevenueFromContractsWithCustomers>
+  <ifrs-full:RevenueFromContractsWithCustomers contextRef="c-1" decimals="-5" id="f-232" unitRef="twd">3809054300000</ifrs-full:RevenueFromContractsWithCustomers>
+  <ifrs-full:RevenueFromContractsWithCustomers contextRef="c-1" decimals="-5" id="f-233" unitRef="usd">121423500000</ifrs-full:RevenueFromContractsWithCustomers>
+  <ifrs-full:ProfitLossAttributableToOwnersOfParent contextRef="c-1" decimals="-5" id="f-360" unitRef="twd">1697604000000</ifrs-full:ProfitLossAttributableToOwnersOfParent>
+  <ifrs-full:DilutedEarningsLossPerShare contextRef="c-1" decimals="2" id="f-388" unitRef="twdPerShare">65.47</ifrs-full:DilutedEarningsLossPerShare>
+  <ifrs-full:RevenueFromContractsWithCustomers contextRef="c-694" decimals="-5" id="f-2471" unitRef="twd">3272553500000</ifrs-full:RevenueFromContractsWithCustomers>
+  <ifrs-full:AdjustedWeightedAverageShares contextRef="c-1" decimals="-5" id="f-2863" unitRef="shares">25930600000</ifrs-full:AdjustedWeightedAverageShares>
+</xbrl>

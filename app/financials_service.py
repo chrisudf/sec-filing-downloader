@@ -327,6 +327,16 @@ def _fx_note(facts: dict) -> dict | None:
             "asof": facts.get("fx_asof")}
 
 
+def _supplement_note(facts: dict) -> dict | None:
+    """companyfacts 漏收最新年报、由 filing_xbrl 从申报原文 XBRL 补上的：图表要说出来
+    （HDB 的 FY2026 20-F 07-29 交、SEC 接口到 11/30 仍没有）。没补返回 None。纯函数。"""
+    sup = facts.get("filing_supplement") or {}
+    if not sup.get("accession"):
+        return None
+    return {"form": sup["form"], "report_date": sup["report_date"], "filed": sup["filed"],
+            "label": period_label(sup["report_date"])}
+
+
 def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
     if freq == "quarterly":
         why = _annual_only_reason(facts)
@@ -449,6 +459,7 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
         "bank_format": bool(facts.get("bank_format")),
         "warning": warning,
         "fx": _fx_note(facts),
+        "supplement": _supplement_note(facts),
         "name": info.get("name") or "",
         "fiscalYearEnd": info.get("fiscalYearEnd") or "",
         "freq": freq,
