@@ -176,6 +176,10 @@ $env:SEC_EMAIL = "you@example.com"                       # 或环境变量（仅
 - 技术面、价值区、财报 / 除息、8-K 与增发、内部人：watchlist-scanner 最近一份开盘/尾盘报告的
   JSON（`latest-open/close.json`，取较新的；本机只有 `-manual` 时退到它并标"手动"），价值区取自
   `watchlist.toml`。目录默认同级 `../watchlist-scanner`，`SCANNER_DIR` 可改
+- 筹码峰：同一份 scanner 报告里的 `tech.vp`（3 / 6 / 12 个月成交量分布，scanner 的
+  `volprofile.py` 算），卡片画三列小直方图：价值区内实色、POC 加深、◀ = 收盘所在档；
+  旧报告没有这个字段就不显示这一行。只描述成交集中在哪——scanner 的回测（watchlist 2011–26 日线）
+  显示密集区不挡跌也不挡涨，所以卡片不写支撑 / 阻力，也别拿它选行权价
 - 持仓：ibkr-portfolio 的持仓快照 `U*.json`（两户合计），配 `IBKR_DIR` 才读；本机开发默认
   `../ibkr-portfolio/uploads`。线上站点在 Caddy basic_auth 后面（与 IBKR 面板同一层）
 

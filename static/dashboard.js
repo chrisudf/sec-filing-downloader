@@ -867,6 +867,7 @@ function renderTickerCard(d) {
       const i = s.insider;
       box.appendChild(tRow("内部人", [`近 ${i.window_days} 天公开市场买入 ${i.n_buyers} 人 ${i.n} 笔 ≈ ${fmtUSD(i.value)}，均价 ${tNum(i.avg_price, 2)}${i.cluster ? " · 多人买入" : ""}`], when));
     }
+    if (s.vp) box.appendChild(tRow("筹码峰", [renderVP(s.vp)], "成交集中在哪（日线估算）；回测无支撑/阻力效果，别拿来选行权价"));
     if ((s.notes || []).length) box.appendChild(tRow("提示", s.notes.slice(0, 3).map((n) => tEl("span", n, "tev"))));
   } else if (s && s.missing) {
     box.appendChild(tRow("scanner", [s.missing], when));
@@ -889,6 +890,48 @@ function renderTickerCard(d) {
     box.appendChild(tRow("持仓", ["没有（未配置持仓快照目录 IBKR_DIR）"]));
   }
   box.style.display = "";
+}
+
+// 3/6/12 个月成交量分布：三列横向小直方图，高价在上。价值区内的档实色、POC 加深、
+// 收盘所在档右侧标 ◀。数字全部来自 scanner (volprofile.py)，这里不另算。
+// 只描述成交集中在哪：scanner 的回测 (watchlist 2011–26) 显示密集区不挡跌也不挡涨，
+// 所以文案里不写支撑 / 阻力。
+const VP_POS = { above: "上方", inside: "区内", below: "下方" };
+function renderVP(vp) {
+  const wrap = tEl("div", null, "vpwrap");
+  for (const w of ["3M", "6M", "12M"]) {
+    const p = vp[w];
+    if (!p) continue;
+    const col = tEl("div", null, "vpcol");
+    col.appendChild(tEl("div", `${w}${p.partial ? "*" : ""} · POC ${tNum(p.poc, 2)}`, "vph"));
+    col.appendChild(tEl("div", `价值区 ${tNum(p.val, 2)}–${tNum(p.vah, 2)}，收盘在${VP_POS[p.position] || "—"}`, "vps"));
+    const n = p.shares.length, step = (p.high - p.low) / n;
+    const mx = Math.max(...p.shares);
+    // POC 档按 scanner 给的 poc 价反推，不用 shares 里取最大：shares 已四舍五入到 5 位，
+    // 并列时 indexOf 会挑到更低的档
+    const row = (x) => Math.min(n - 1, Math.max(0, Math.floor((x - p.low) / step)));
+    const poc = row(p.poc);
+    const at = row(p.close);
+    col.appendChild(tEl("div", tNum(p.high, 2), "vpax"));
+    const bars = tEl("div", null, "vpbars");
+    for (let i = n - 1; i >= 0; i--) {
+      const mid = p.low + step * (i + 0.5);
+      const row = tEl("div", null, "vprow");
+      const bar = tEl("div", null, "vpbar" + (i === poc ? " poc" : mid >= p.val && mid <= p.vah ? " va" : ""));
+      bar.style.width = `${(p.shares[i] / mx) * 100}%`;
+      row.appendChild(bar);
+      if (i === at) row.appendChild(tEl("span", "◀", "vpnow"));
+      bars.appendChild(row);
+    }
+    col.appendChild(bars);
+    col.appendChild(tEl("div", tNum(p.low, 2), "vpax"));
+    const z = [];
+    if (p.dense_below) z.push(`下方密集区 ${tNum(p.dense_below.lo, 2)}–${tNum(p.dense_below.hi, 2)}`);
+    if (p.dense_above) z.push(`上方密集区 ${tNum(p.dense_above.lo, 2)}–${tNum(p.dense_above.hi, 2)}`);
+    if (z.length) col.appendChild(tEl("div", z.join(" · "), "vps"));
+    wrap.appendChild(col);
+  }
+  return wrap;
 }
 
 async function loadTickerCard(ticker) {

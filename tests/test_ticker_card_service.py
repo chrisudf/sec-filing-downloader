@@ -156,3 +156,22 @@ def test_bad_option_expiry_is_isolated(tmp_path):
         encoding="utf-8")
     # 以前是生成器留到 try 外面 sorted 才求值 → 500; 现在归为持仓读取错误
     assert "读取失败" in tc.holdings_block("ABC", str(tmp_path))["error"]
+
+
+def test_scanner_block_passes_volume_profile(tmp_path):
+    p = {"bars": 63, "partial": False, "start": "2026-09-02", "end": "2026-12-01",
+         "low": 90.0, "high": 120.0, "poc": 101.5, "val": 95.0, "vah": 108.0,
+         "position": "inside", "close": 110.0, "dense_below": {"lo": 100.0, "hi": 103.0},
+         "dense_above": None, "shares": [0.1] * 10, "zones": [{"kind": "thick"}]}
+    _scanner(tmp_path, tech={"close": 110.0, "as_of": "2026-12-01",
+                             "vp": {"3M": p, "6M": p, "bogus": p, "12M": {"shares": []}}})
+    vp = tc.scanner_block("ABC", tmp_path)["vp"]
+    assert set(vp) == {"3M", "6M"}               # 不认识的窗口 / 空分布不传
+    assert vp["3M"]["poc"] == 101.5 and len(vp["3M"]["shares"]) == 10
+    assert "zones" not in vp["3M"]               # 前端用不到的不传
+    assert vp["3M"]["dense_below"] == {"lo": 100.0, "hi": 103.0}
+
+
+def test_scanner_block_without_volume_profile(tmp_path):
+    _scanner(tmp_path)                           # 旧报告没有 tech.vp
+    assert tc.scanner_block("ABC", tmp_path)["vp"] is None
