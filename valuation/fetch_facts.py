@@ -21,9 +21,14 @@ import os
 import sys
 import time
 import statistics
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
+
+try:  # 包内导入（app / 测试）；脚本直跑时 valuation/ 本身在 sys.path 上
+    from valuation import filing_xbrl
+except ImportError:  # pragma: no cover
+    import filing_xbrl
 
 
 # 科目注册表：每个科目一行内聚声明——tags=候选标签（合并时同期取 filed
@@ -222,6 +227,16 @@ SPEC = {
 SPEC_IFRS = {
     "revenue": _item(["Revenue", "RevenueFromContractsWithCustomers"]),
     "op_income": _item(["ProfitLossFromOperatingActivities"]),
+    # 以下七项给财务图表（2026-11-30 放开 IFRS）：TSM 的 20-F 全用这些标准概念。
+    # 没有它们图表只能画营收和利润，毛利率（看台积电最要紧的数）整列空
+    "cogs": _item(["CostOfSales"]),
+    "gross_profit": _item(["GrossProfit"]),
+    "rnd": _item(["ResearchAndDevelopmentExpense"]),
+    "pretax_income": _item(["ProfitLossBeforeTax"]),
+    "income_tax": _item(["IncomeTaxExpenseContinuingOperations"]),
+    "buyback": _item(["PaymentsToAcquireOrRedeemEntitysShares"], no_q4=True),
+    "dividends": _item(["DividendsPaidClassifiedAsFinancingActivities", "DividendsPaid"],
+                       no_q4=True),
     "net_income": _item(["ProfitLossAttributableToOwnersOfParent", "ProfitLoss"]),
     "eps_diluted": _item(["DilutedEarningsLossPerShare"], no_q4=True),
     "cfo": _item(["CashFlowsFromUsedInOperatingActivities"], no_q4=True),
@@ -554,7 +569,9 @@ def _newest_end(facts: dict, tag: str) -> str:
 
 
 def _companyfacts(ticker: str, cik: int, headers: dict) -> dict:
-    """缺可用税则时重试一次排除偶发坏响应，再由调用方区分真实原因报错。"""
+    """缺可用税则时重试一次排除偶发坏响应，再由调用方区分真实原因报错。
+    companyfacts 落后于最新年报时并入那份年报自带的 XBRL（见 filing_xbrl：SEC 从
+    2026-04-09 起不收录 IFRS 20-F，TSM 停在 FY2024）。测试替换整个函数，不会联网补数。"""
     resp: dict = {}
     for attempt in range(2):
         r = httpx.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json",
@@ -569,7 +586,7 @@ def _companyfacts(ticker: str, cik: int, headers: dict) -> dict:
             break
         if attempt == 0:
             time.sleep(2)
-    return resp
+    return filing_xbrl.supplement(resp, cik, headers)
 
 
 # 信托/基金类实体名 token：GLD（SPDR GOLD TRUST）实测——商品信托无损益表 XBRL，
@@ -704,6 +721,31 @@ def _detect_currency(facts: dict, revenue_tags) -> str:
         return "USD"
     # 期数最多者胜；打平优先 USD（部分 20-F 附带便利折算的 USD 列）
     return max(counts, key=lambda u: (counts[u], u == "USD"))
+
+
+def annual_form(facts: dict, revenue_tags) -> str:
+    """最新一期年度营收行来自哪种表单（10-K / 20-F / 40-F / 6-K…，修正版去掉 /A）。
+
+    图表端靠它解释「季度视图为什么画不了」：外国发行人年报交 20-F / 40-F（CNI 把年报
+    装在 6-K 里交），季报走 6-K，而 6-K 多数不带 XBRL → companyfacts 只有年度数据
+    （2026-11 实测 50 只：TSM/ASML 等 31 只季度全空，SHEL/BP/UL 只有零星半年报季度）。
+    同期末取 filed 最新；委托书的行不算；没有年度行返回 ""。纯函数。"""
+    best = ("", "", "")
+    for tag in revenue_tags:
+        if tag not in facts:
+            continue
+        for unit, rows in facts[tag]["units"].items():
+            if unit == "shares" or "/" in unit:
+                continue
+            for f in rows:
+                s, e, form = f.get("start"), f.get("end"), f.get("form") or ""
+                if not s or not e or _is_proxy(form):
+                    continue
+                if not 350 <= (date.fromisoformat(e) - date.fromisoformat(s)).days <= 380:
+                    continue
+                if (e, f.get("filed", "")) > best[:2]:
+                    best = (e, f.get("filed", ""), form)
+    return best[2].removesuffix("/A")
 
 
 def income_items(mode: str) -> tuple:
@@ -922,11 +964,19 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
     if cik is None:
         cik = resolve_cik(ticker, headers)
     resp = _companyfacts(ticker, cik, headers)
+    sup = resp.get("_supplement")
+    if sup and sup.get("accession"):
+        print(f"{ticker}: companyfacts 最新年度期末 {sup['companyfacts_latest']}，落后于 "
+              f"{sup['form']}（期末 {sup['report_date']}，{sup['filed']} 交）——已并入该申报"
+              f"自带的 XBRL {sup['rows']} 行", file=sys.stderr)
+    elif sup:
+        print(f"警告: {ticker} 读最新年报 XBRL 失败（{sup.get('error')}），按 companyfacts "
+              "原样取数", file=sys.stderr)
     facts, taxonomy = _pick_taxonomy(resp, ticker, cik)
     mode, spec = _detect_mode(facts, taxonomy)
 
     currency = _detect_currency(facts, spec["revenue"]["tags"])
-    fx = 1.0
+    fx, fx_asof = 1.0, None
     if currency != "USD":
         import yfinance as yf
         try:
@@ -937,12 +987,19 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
             # CLI 得到可读报错，服务端由既有的 transient 分支映射 502 而非 500
             raise FactsError(f"{currency}/USD 现汇取不到"
                              f"（{type(e).__name__}: {e}）——请稍后重试", transient=True)
+        # 取汇率的时刻：图表页要写明「按哪天的汇率折算」（同一笔 FY25 营收 €32.67B，
+        # 10/16 显示 $36.7B、11/30 显示 $35.7B，页面原先不说）
+        fx_asof = datetime.now(timezone.utc).isoformat(timespec="minutes")
         print(f"{ticker} 申报货币 {currency}，按现汇 {fx:.5f} 折算美元"
               "（历史序列为恒定汇率口径）", file=sys.stderr)
     units = (currency, f"{currency}/shares", "shares")
 
     out = {"ticker": ticker, "cik": cik, "mode": mode, "taxonomy": taxonomy,
-           "currency": currency, "fx_to_usd": fx,
+           "currency": currency, "fx_to_usd": fx, "fx_asof": fx_asof,
+           "annual_form": annual_form(facts, spec["revenue"]["tags"]
+                                      + spec["revenue"]["override"]),
+           # 补了哪份年报的 XBRL（filing_xbrl.supplement）：图表据此注明「这一年取自申报原文」
+           "filing_supplement": sup,
            # 银行报表格式（损益表第一行是 Total net revenue）：
            # 没有毛利概念，图表端据此不硬算毛利率
            "bank_format": "RevenuesNetOfInterestExpense" in facts}

@@ -142,7 +142,14 @@ def test_source_note():
     m = {"xcheck": {"ccy": "TWD", "ratio": 5, "ratio_inferred": False, "tail": 1,
                     "years": checks, "n_ok": 4, "n": 4}}
     s = fb.source_note(m)
-    assert "4/4" in s and "1 ADR = 5 股" in s and "1 季年报未出" in s
+    fy = max(c["fy_end"] for c in checks)
+    assert "4/4" in s and "1 ADR = 5 股" in s and f"20-F（FY 至 {fy}）之后的 1 季暂未核对" in s
+    # 不再断言「年报未出」：SEC 漏收年报时 TSM 曾显示「7 季年报未出」，FY2025 20-F 早已交
+    assert "年报未出" not in s and "申报原文" not in s
+    m["xcheck"]["supplement"] = {"form": "20-F", "report_date": "2025-12-31",
+                                 "filed": "2026-04-16"}
+    assert ("FY 至 2025-12-31 的 20-F（2026-04-16 交）SEC 数据接口未收录，取自申报原文 XBRL"
+            in fb.source_note(m))
 
 
 # ASML 型：Yahoo 近年给本币（欧元）EPS、早年给美元；20-F 欧元、1 ADR = 1 股

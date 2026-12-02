@@ -48,9 +48,12 @@ _ticker_cache: dict = {"map": None, "ts": 0.0}
 class EdgarError(Exception):
     """带 HTTP 状态码的业务异常，直接透传给前端展示。"""
 
-    def __init__(self, status: int, msg: str):
+    def __init__(self, status: int, msg: str, code: str | None = None):
         self.status = status
         self.msg = msg
+        # 机器可读的原因，前端据此降级而不是只能把 msg 原样展示
+        # （annual_only：季度视图画不了、年度可以 → 图表页自动切到年度）
+        self.code = code
         super().__init__(msg)
 
 

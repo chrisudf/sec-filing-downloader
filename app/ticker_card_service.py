@@ -1,0 +1,281 @@
+# -*- coding: utf-8 -*-
+"""单票页顶部的"一只票一页"卡片：把散在四处的信息按票拼成一张。
+
+GET /api/ticker_card/{ticker}
+
+  - 估值：watchlist PE 分位批量表（reports/pe_rank 最近一份）里这只票那一行
+  - scanner：watchlist-scanner 最近一份开盘/尾盘报告的 JSON（状态、价值区、财报 /
+    除息、近 7 天 8-K 与增发、内部人汇总），价值区取自 watchlist.toml
+  - 持仓：ibkr-portfolio 的持仓快照（U*.json，两户合计），只在配了 IBKR_DIR 时读
+
+只读文件、不联网，每一块都带自己的数据日期；缺一块就标"没有"，不影响别的块。
+顶上一行"状态"由模板拼出来（同一个数只取自一个来源，不另算）——Howl 那种同一个
+PE 两页两个数、结论停在几周前的毛病，靠这两条避免。
+
+部署：容器里 /watchlist-scanner 已只读挂载（compose）；持仓目录另挂到 /ibkr。
+本机开发时两者默认就是同级目录 ../watchlist-scanner 和 ../ibkr-portfolio/uploads。
+"""
+from __future__ import annotations
+
+import glob
+import json
+import math
+import os
+import tomllib
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import APIRouter
+
+from . import pe_rank_service
+from .common import validate_ticker
+
+ROOT = Path(__file__).resolve().parent.parent
+SCANNER_DIR = Path(os.environ.get("SCANNER_DIR") or ROOT.parent / "watchlist-scanner")
+_DEV_IBKR = ROOT.parent / "ibkr-portfolio" / "uploads"
+IBKR_DIR = os.environ.get("IBKR_DIR") or (str(_DEV_IBKR) if _DEV_IBKR.is_dir() else "")
+
+router = APIRouter()
+
+# 与 watchlist-scanner 的 STATE_LABEL 同一套叫法
+STATE_LABEL = {
+    "UPTREND": "趋势上方", "PULLBACK": "回调中(20日线下)",
+    "NEAR_ZONE": "接近价值区", "LEFT_ZONE": "价值区内(左侧)",
+    "CONFIRMED": "右侧确认", "TREND": "右侧持仓(跟踪20日线)",
+    "NO_DATA": "数据不足",
+}
+TIER_MARK = {"urgent": "🔴", "important": "🟠", "headline": "⚪"}
+
+
+def _read_json(p: Path) -> dict | None:
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _js_round(x: float) -> int:
+    """与 JavaScript Math.round 同口径 (x.5 一律进位)。Python round 是银行家舍入,
+    34.5 会得 34, 而 Watchlist 页显示 P35。"""
+    return math.floor(x + 0.5)
+
+
+def _pct(r: float | None) -> str:
+    """pe_rank 的 r10/r5/r3 已经是 0-100 的分位 (同 watchlist.js 的 P${Math.round(v)})。"""
+    return f"P{_js_round(r)}" if r is not None else "—"
+
+
+# --------------------------------------------------------------------------
+# 估值 (PE 批量表)
+# --------------------------------------------------------------------------
+
+def valuation_block(ticker: str, out_dir: Path | None = None) -> dict | None:
+    f = pe_rank_service.latest_file(out_dir)
+    d = _read_json(f) if f else None
+    if not d:
+        return None
+    row = next((r for r in d.get("rows", []) if r.get("ticker") == ticker), None)
+    if row is None:
+        return {"asof": d.get("asof"), "missing": "不在 watchlist PE 表里"}
+    if row.get("skip"):
+        return {"asof": d.get("asof"), "missing": row["skip"]}
+    g = row.get("gaap") or {}
+    # 有一次性项时表里整组换成还原口径 (watchlist.js: ot ? ot.clean[k] : gaap[k])。
+    # 还原后转亏 (pe 为 None) 或还原分布缺失时就是空, 不能退回 GAAP 的数
+    one = g.get("onetime")
+    fwd = row.get("fwd") or {}
+    if one:
+        clean = one.get("clean") or {}
+        ttm_pe, r10, r3 = one.get("pe"), clean.get("r10"), clean.get("r3")
+    else:
+        ttm_pe, r10, r3 = g.get("pe"), g.get("r10"), g.get("r3")
+    return {
+        "asof": d.get("asof"), "px_date": row.get("px_date"), "close": row.get("close"),
+        "ttm_pe": ttm_pe,
+        "ttm_clean": bool(one),
+        "ttm_loss": bool(one) and ttm_pe is None,
+        "r10": r10, "r3": r3,
+        "fy1_pe": fwd.get("fy1_pe"), "fy2_pe": fwd.get("fy2_pe"),
+        "fy2_lo": fwd.get("fy2_pe_lo"), "fy2_hi": fwd.get("fy2_pe_hi"),
+        "fy_labels": row.get("fy_labels"),
+        "rev": row.get("rev"),
+        "notes": row.get("notes") or [],
+    }
+
+
+# --------------------------------------------------------------------------
+# scanner (最近一份开盘/尾盘报告)
+# --------------------------------------------------------------------------
+
+def _latest_scan(scanner_dir: Path) -> dict | None:
+    """latest-open / latest-close 里较新的那份。正式扫描优先; 一份都没有时 (本机开发)
+    才退到 -manual, 并标 manual=True。"""
+    for suffix in ("", "-manual"):
+        best = None
+        for mode in ("close", "open"):
+            d = _read_json(scanner_dir / "reports" / f"latest-{mode}{suffix}.json")
+            if d and (best is None or d.get("generated_et", "") > best.get("generated_et", "")):
+                best = d
+        if best:
+            return {**best, "manual": bool(suffix)}
+    return None
+
+
+def _zone(scanner_dir: Path, ticker: str) -> list | None:
+    try:
+        cfg = tomllib.loads((scanner_dir / "watchlist.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    t = {k.upper(): v for k, v in cfg.get("tickers", {}).items()}.get(ticker) or {}
+    return t.get("value_zone")
+
+
+def scanner_block(ticker: str, scanner_dir: Path | None = None) -> dict | None:
+    sdir = scanner_dir or SCANNER_DIR
+    d = _latest_scan(sdir)
+    if not d:
+        return None
+    r = next((x for x in d.get("results", []) if x.get("symbol") == ticker), None)
+    if r is None:
+        return {"generated_et": d.get("generated_et"), "mode": d.get("mode"),
+                "missing": "不在 scanner 的 watchlist 里"}
+    tech = r.get("tech") or {}
+    k8 = r.get("8k") or {}
+    ins = (r.get("insider") or {}).get("summary") or {}
+    return {
+        "generated_et": d.get("generated_et"), "mode": d.get("mode"),
+        "manual": d.get("manual", False),
+        "state": r.get("state"), "state_label": STATE_LABEL.get(r.get("state"), r.get("state")),
+        "state_since": r.get("state_since"),
+        "close": tech.get("close"), "as_of": tech.get("as_of"),
+        "change_pct": tech.get("change_pct"), "vs_sma20_pct": tech.get("vs_sma20_pct"),
+        "vs_sma200_pct": tech.get("vs_sma200_pct"),
+        "from_52w_high_pct": tech.get("from_52w_high_pct"),
+        "zone": _zone(sdir, ticker), "zone_dist_pct": r.get("zone_dist_pct"),
+        "below_floor": bool(r.get("below_floor")),
+        "earnings": r.get("earnings") or None, "exdiv": r.get("exdiv"),
+        "events": [{"tier": e.get("tier"), "mark": TIER_MARK.get(e.get("tier"), ""),
+                    "form": e.get("form"), "filed": e.get("filed"),
+                    "labels": " · ".join(f"{i} {n}".strip() for i, n, _l in e.get("labels", [])),
+                    "snippet": e.get("snippet"), "url": e.get("url")}
+                   for e in k8.get("events", [])],
+        "events_error": k8.get("error"),
+        "insider": ({"n": ins.get("n"), "n_buyers": ins.get("n_buyers"),
+                     "value": ins.get("value"), "avg_price": ins.get("avg_price"),
+                     "cluster": ins.get("cluster"), "window_days": ins.get("window_days")}
+                    if ins.get("n") else None),
+        "notes": r.get("notes") or [],
+        "has_ticket": bool(r.get("csp") or r.get("leap") or r.get("spread")),
+        "vp": _vp(tech.get("vp")),
+    }
+
+
+VP_KEYS = ("bars", "partial", "start", "end", "low", "high", "poc", "val", "vah",
+           "position", "close", "dense_below", "dense_above", "shares")
+
+
+def _vp(vp) -> dict | None:
+    """scanner 的 3/6/12 个月成交量分布 (volprofile.py) 原样转给前端画小直方图;
+    旧报告没有这个字段就是 None, 卡片不画这一行。"""
+    if not isinstance(vp, dict):
+        return None
+    out = {w: {k: p.get(k) for k in VP_KEYS} for w, p in vp.items()
+           if w in ("3M", "6M", "12M") and isinstance(p, dict) and p.get("shares")}
+    return out or None
+
+
+# --------------------------------------------------------------------------
+# 持仓 (ibkr-portfolio 快照)
+# --------------------------------------------------------------------------
+
+def holdings_block(ticker: str, ibkr_dir: str | None = None) -> dict | None:
+    """两户合计的正股和这只票的期权; 没配目录 = None (页面显示"没有, 未配置")。"""
+    folder = IBKR_DIR if ibkr_dir is None else ibkr_dir
+    if not folder:
+        return None
+    files = sorted(glob.glob(os.path.join(folder, "U*.json")))
+    if not files:
+        return {"error": "持仓快照目录里没有 U*.json"}
+    shares, cost, opts = 0.0, 0.0, {}
+    try:
+        for f in files:
+            d = json.loads(Path(f).read_text(encoding="utf-8"))
+            for s in d.get("stocks") or []:
+                if s.get("symbol") == ticker:
+                    shares += float(s.get("quantity") or 0)
+                    cost += float(s.get("cost_basis") or 0)
+            for o in d.get("options") or []:
+                if o.get("underlying") == ticker:
+                    k = (o["expiry"], float(o["strike"]), o["right"])
+                    opts[k] = opts.get(k, 0.0) + float(o["quantity"])
+        asof = datetime.fromtimestamp(max(os.path.getmtime(f) for f in files))
+        # 到期日转换也在 try 里: 生成器若留到外面 sorted 才求值, 一个坏日期就是 500
+        options = sorted(
+            [{"expiry": datetime.strptime(e, "%d%b%y").date().isoformat(), "strike": k,
+              "right": r, "qty": q} for (e, k, r), q in opts.items() if q],
+            key=lambda o: (o["expiry"], o["strike"]))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return {"error": f"持仓快照读取失败: {type(e).__name__}"}
+    return {"asof": asof.strftime("%Y-%m-%d %H:%M"), "shares": shares or None,
+            "avg_cost": (cost / shares) if shares else None, "options": options}
+
+
+# --------------------------------------------------------------------------
+# 顶上一行
+# --------------------------------------------------------------------------
+
+def status_line(v: dict | None, s: dict | None, h: dict | None) -> str:
+    """模板拼一行: 估值 · 价值区 · 状态 · 财报 / 除息 · 持仓。缺的块不出。"""
+    bits = []
+    if v and not v.get("missing"):
+        if v.get("fy2_pe"):
+            bits.append(f"下财年 PE {v['fy2_pe']:.1f}x")
+        if v.get("ttm_pe"):
+            bits.append(f"TTM {v['ttm_pe']:.1f}x（10 年 {_pct(v.get('r10'))}）")
+    if s and not s.get("missing"):
+        z = s.get("zone")
+        zone_said = False
+        if z and s.get("zone_dist_pct") is not None:
+            dist = s["zone_dist_pct"]       # 相对价值区上沿
+            if s.get("below_floor") and s.get("close"):
+                bits.append(f"破价值区下沿 {(s['close'] / z[0] - 1) * 100:.0f}%")
+            elif dist > 0:
+                bits.append(f"价值区上方 +{dist:.0f}%")
+            else:
+                bits.append("价值区内")
+            zone_said = True
+        # 价值区那一项已经说了位置, 状态是"接近 / 价值区内"时不再重复
+        if s.get("state_label") and not (zone_said and s.get("state") in ("LEFT_ZONE", "NEAR_ZONE")):
+            bits.append(s["state_label"])
+        if s.get("earnings"):
+            bits.append(f"财报 {s['earnings'][5:]}")
+        if s.get("exdiv"):
+            bits.append(f"除息 {s['exdiv'][5:]}")
+    if h and not h.get("error"):
+        if h.get("shares"):
+            bits.append(f"持股 {h['shares']:g}")
+        puts = sum(-o["qty"] for o in h["options"] if o["right"] == "P" and o["qty"] < 0)
+        calls = sum(-o["qty"] for o in h["options"] if o["right"] == "C" and o["qty"] < 0)
+        if puts:
+            bits.append(f"卖 put {puts:g} 张")
+        if calls:
+            bits.append(f"卖 call {calls:g} 张")
+        for right, name in (("C", "买 call"), ("P", "买 put")):
+            n = sum(o["qty"] for o in h["options"] if o["right"] == right and o["qty"] > 0)
+            if n:
+                bits.append(f"{name} {n:g} 张")
+    return " · ".join(bits)
+
+
+def build_card(ticker: str, *, pe_dir: Path | None = None, scanner_dir: Path | None = None,
+               ibkr_dir: str | None = None) -> dict:
+    v = valuation_block(ticker, pe_dir)
+    s = scanner_block(ticker, scanner_dir)
+    h = holdings_block(ticker, ibkr_dir)
+    return {"ticker": ticker, "status": status_line(v, s, h),
+            "valuation": v, "scanner": s, "holdings": h}
+
+
+@router.get("/api/ticker_card/{ticker}")
+async def ticker_card(ticker: str):
+    return build_card(validate_ticker(ticker))

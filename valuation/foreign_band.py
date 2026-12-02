@@ -15,7 +15,7 @@
     偏差小的那个假设 |偏差| ≤ XCHECK_TOL 才算过，并把这年的季度记成该币种；
     对不上、凑不齐 4 季的年份整年剔。
   - 本币季度换美元用**当日**汇率（收盘价是当日美元，分子分母同一天的汇率）；美元季度原样。
-  - 最新一份 20-F 之后的季度（年报未出）无从核对，沿用最近一个可核对年份的币种，且该年
+  - 最新一份 20-F 之后的季度无从核对，沿用最近一个可核对年份的币种，且该年
     通过才放行；最近一年就对不上 -> 整组不出（宁缺毋滥）。
   - 防前视：公告日（美东）当天不算已知，次一交易日起才进 TTM（TSM 常在美东凌晨 / 前一晚
     公告，保守一天）。近零剔除、250 天门槛、10y/5y 各自窗口与 pe_band 一致。
@@ -248,7 +248,7 @@ def crosscheck(quarters, annual, fx, ratio, ccy):
 
 def accepted_quarters(quarters, checks):
     """核对通过的财年里的季度 + 最新 20-F 之后的季度（沿用最近可核对年份的币种，且该年通过
-    才放）。-> ({公告日: 币种}, 年报未出的季度数) 或 (None, 原因)。纯函数。"""
+    才放）。-> ({公告日: 币种}, 最新 20-F 之后的季度数) 或 (None, 原因)。纯函数。"""
     checked = [c for c in checks if c["yahoo"] is not None]
     if not checked:
         return None, "没有一年凑齐 4 季可与 20-F 核对"
@@ -494,11 +494,15 @@ def foreign_reading(t, inputs, tk, last_px_date, stale_days=7, min_days=250):
         msg = str(e).splitlines()[0][:100] if str(e) else type(e).__name__
         return {"err": f"{t} Yahoo 季度兜底失败：{msg}"}
     m["src"] = "yahoo"
+    sup = inputs.get("supplement") or {}
     m["xcheck"] = {"ccy": ccy, "ratio": ratio, "ratio_inferred": inferred, "tail": tail,
                    "years": checks[-6:], "n_ok": sum(c["ok"] for c in checks),
                    "n": len(checks), "units": sorted({c["unit"] for c in checks if c["ok"]}),
                    "splits": splits,
-                   "stmt": recon}
+                   "stmt": recon,
+                   # 最新 20-F 是否取自申报原文（companyfacts 漏收，filing_xbrl 补的）
+                   "supplement": ({k: sup[k] for k in ("form", "report_date", "filed")}
+                                  if sup.get("accession") else None)}
     # 一致预期（earnings_estimate / eps_trend）与公告值同属 Yahoo 分析师口径、币种相同（ASML
     # 季度预期 10.76 vs 实际 12.93 都是欧元；TSM 4.52 vs 4.60 都是每 ADR 美元）：最新一季的币种
     # 就是前瞻 PE 分母的币种。pe_rank 用它把一致预期折成美元，不然美元收盘 ÷ 欧元 EPS
@@ -527,7 +531,15 @@ def source_note(m):
         s += (f"；最近核对 FY 至 {last['fy_end']}：Yahoo {last['yahoo']:.2f} vs 20-F "
               f"{last['sec']:.2f} {last.get('unit') or ''}").rstrip()
     if x["tail"]:
-        s += f"；20-F 之后 {x['tail']} 季年报未出、暂未核对"
+        # 只写事实（手上最新 20-F 是哪年、之后几季没核对），不断言「年报未出」：SEC 接口漏收
+        # 年报时（2026-04-09 起的 IFRS 20-F），旧写法让 TSM 显示「7 季年报未出」，而 FY2025
+        # 20-F 4/16 就交了。带上年份，补数失败时读者也看得出手上的年报旧了
+        fy = max((c["fy_end"] for c in x.get("years") or []), default=None)
+        s += f"；20-F{f'（FY 至 {fy}）' if fy else ''}之后的 {x['tail']} 季暂未核对"
+    sup = x.get("supplement")
+    if sup:
+        s += (f"；FY 至 {sup['report_date']} 的 {sup['form']}（{sup['filed']} 交）SEC 数据接口"
+              "未收录，取自申报原文 XBRL")
     st = x.get("stmt") or {}
     if st.get("skipped"):
         s += f"；{st['skipped']}"

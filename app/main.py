@@ -48,7 +48,10 @@ class DownloadRequest(BaseModel):
 
 @app.exception_handler(edgar.EdgarError)
 async def edgar_error_handler(_: Request, exc: edgar.EdgarError) -> JSONResponse:
-    return JSONResponse(status_code=exc.status, content={"detail": exc.msg})
+    content = {"detail": exc.msg}
+    if exc.code:
+        content["code"] = exc.code
+    return JSONResponse(status_code=exc.status, content=content)
 
 
 @app.get("/api/company/{ticker}")
@@ -117,6 +120,7 @@ from . import offering_service  # noqa: E402
 from . import feed_service  # noqa: E402
 from . import flash_service  # noqa: E402
 from . import portfolio_service  # noqa: E402
+from . import ticker_card_service  # noqa: E402
 
 if VALUATION_ENABLED:
     from . import valuation_service  # noqa: E402
@@ -129,6 +133,7 @@ app.include_router(offering_service.router)
 app.include_router(feed_service.router)
 app.include_router(flash_service.router)
 app.include_router(portfolio_service.router)
+app.include_router(ticker_card_service.router)
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")

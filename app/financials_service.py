@@ -46,12 +46,9 @@ async def _facts_and_info(ticker: str, email: str) -> tuple[dict, dict]:
         except (httpx.HTTPError, json.JSONDecodeError, KeyError,
                 TypeError, ValueError) as e:
             raise edgar.EdgarError(502, f"SEC 数据请求失败：{type(e).__name__}，请稍后重试")
-        # 估值管道支持 IFRS 外国发行人（20-F），图表端不支持：科目映射能对上，
-        # 但分部/集中度解析、毛利与债务组合规则全按 us-gaap 标签写，画出来是
-        # 缺一半系列的半张图——不如明确报不支持
-        if facts.get("taxonomy") != "us-gaap":
-            raise edgar.EdgarError(
-                404, f"{ticker} 是 IFRS 口径外国发行人（20-F），财务图表暂不支持")
+        # IFRS 外国发行人（20-F）2026-11-30 起放开（用户拍板）：此前整页报「暂不支持」，
+        # 理由是规则按 us-gaap 写、只能画半张图。现在 SPEC_IFRS 补了毛利/研发/税前/
+        # 所得税/分红/回购，仍缺的系列由 _ifrs_gaps 列出、页面标「缺」，EPS 标普通股口径
         return facts, info
 
     return await get_or_fetch(_facts_cache, _fetch_locks, ticker,
@@ -286,7 +283,91 @@ def _finance_lease_status(facts: dict) -> dict | None:
     return {"status": "none"}
 
 
+# 外国发行人的年报表单（CNI 把年报装在 6-K 里交）；它们的季报走 6-K，多数不带 XBRL
+FPI_FORMS = ("20-F", "40-F", "6-K")
+# 季度序列止于最新财年末之前超过一个季度 = 季度视图缺最近的期：SHEL/BP/UL/AZN 这类
+# 只有半年报 6-K 带 XBRL，最新季停在 2025-06 而年报已到 2025-12；BIDU/TM/CNI 只剩
+# 2009–2020 的零星季度。10-Q 发行人的季度序列含推导 Q4、最新季 ≥ 财年末，Q4 推导
+# 失败也只差 ~92 天，不会误判
+Q_STALE_DAYS = 100
+
+
+def _annual_only_reason(facts: dict) -> str | None:
+    """季度视图画不了、年度可以时返回原因（接口带 code=annual_only，前端据此自动
+    切到年度）；季度能画或年度也没有时返回 None，走原来的流程。纯函数。"""
+    rq = facts.get("revenue_quarterly") or {}
+    ra = facts.get("revenue_annual") or {}
+    if not ra:
+        return None
+    t, form = facts["ticker"], facts.get("annual_form") or ""
+    fpi = form in FPI_FORMS
+    who = f"{t} 是外国发行人（年报 {form}）" if fpi else t
+    if not rq:
+        return (f"{who}，季报走 6-K、没有 XBRL，SEC 只有年度数据" if fpi
+                else f"{t} 在 SEC XBRL 里只有年度营收数据，没有季度数据")
+    mq, ma = max(rq), max(ra)
+    if (date.fromisoformat(ma) - date.fromisoformat(mq)).days > Q_STALE_DAYS:
+        return (f"{who}，季度 XBRL 只到 {period_label(mq)}，比最新年报"
+                f"（{period_label(ma)}）还早" + ("（季报走 6-K，只有部分 6-K 带 XBRL）"
+                                               if fpi else ""))
+    return None
+
+
+def _fx_note(facts: dict) -> dict | None:
+    """非美元申报：fetch_facts 按取数时的现汇把所有期统一折成美元（恒定汇率），
+    图表必须说出来——同一笔 ASML FY25 营收 €32.67B，10/16 显示 $36.7B、11/30 显示
+    $35.7B，柱子的涨跌是本币口径的涨跌、不含汇率变动。美元申报返回 None。"""
+    cur = facts.get("currency") or "USD"
+    if cur == "USD":
+        return None
+    return {"currency": cur, "rate": facts.get("fx_to_usd"),
+            "asof": facts.get("fx_asof")}
+
+
+def _supplement_note(facts: dict) -> dict | None:
+    """companyfacts 漏收最新年报、由 filing_xbrl 从申报原文 XBRL 补上的：图表要说出来
+    （HDB 的 FY2026 20-F 07-29 交、SEC 接口到 11/30 仍没有）。没补返回 None。纯函数。"""
+    sup = facts.get("filing_supplement") or {}
+    if not sup.get("accession"):
+        return None
+    return {"form": sup["form"], "report_date": sup["report_date"], "filed": sup["filed"],
+            "label": period_label(sup["report_date"])}
+
+
+def _adr_ratio(facts: dict) -> float | None:
+    """外国发行人 1 ADS = ? 普通股（foreign_band 里人工核过 20-F 封面的那张表）。
+    XBRL 的 EPS / 股数都是每普通股：TSM FY2025 NT$65.47 折 $1.99，而 Yahoo 看到的是每 ADS
+    （×5 ≈ $10）——图上不说，一眼看着像算错。表里没有的返回 None（页面只说是普通股口径）。"""
+    if (facts.get("annual_form") or "") not in FPI_FORMS:
+        return None
+    try:
+        from valuation.foreign_band import ADR_RATIO
+    except ImportError:  # pragma: no cover
+        return None
+    return ADR_RATIO.get(facts["ticker"])
+
+
+# IFRS 发行人没有对应科目、整列为空时要在页面标「缺」的系列（2026-11-30 放开 IFRS 时
+# 用户的要求：缺的标缺，不画半个数——尤其总债务：TSM 的债主要是公司债，现有规则不认，
+# 空着不说会被看成没有负债）
+IFRS_GAP_LABELS = (("balance", "total_debt", "总债务"), ("income", "sga", "销售管理费用"),
+                   ("income", "gross_profit", "毛利"), ("income", "rnd", "研发"),
+                   ("income", "pretax_income", "税前利润"), ("cashflow", "buyback", "回购"),
+                   ("cashflow", "dividends", "分红"), ("cashflow", "sbc", "SBC"),
+                   ("balance", "securities", "有价证券"))
+
+
+def _ifrs_gaps(out: dict) -> list[str]:
+    """窗口内整列为空的关键系列（中文名）。纯函数。"""
+    return [label for grp, key, label in IFRS_GAP_LABELS
+            if not any(v is not None for v in out[grp][key])]
+
+
 def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
+    if freq == "quarterly":
+        why = _annual_only_reason(facts)
+        if why:
+            raise edgar.EdgarError(404, why, code="annual_only")
     suffix = "_quarterly" if freq == "quarterly" else "_annual"
     rev = facts["revenue" + suffix]
     if not rev:
@@ -392,12 +473,19 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
         gaps = [(date.fromisoformat(b) - date.fromisoformat(a)).days
                 for a, b in zip(ends, ends[1:])]
         if any(g > 100 for g in gaps):
-            warning = "该主体的季度申报存在断档（可能为重组后的新申报主体），趋势阅读需谨慎"
-    return {
+            # 外国发行人的断档是「只有部分 6-K 带 XBRL」（PBR 近 3 年只有 4 季），
+            # 不是重组——原因说错会把人带去查新旧 CIK
+            warning = ("该外国发行人的季度 XBRL 不连续（季报走 6-K，只有部分 6-K 带 "
+                       "XBRL），趋势阅读需谨慎"
+                       if (facts.get("annual_form") or "") in FPI_FORMS else
+                       "该主体的季度申报存在断档（可能为重组后的新申报主体），趋势阅读需谨慎")
+    out = {
         "ticker": facts["ticker"],
         "cik": facts["cik"],
         "bank_format": bool(facts.get("bank_format")),
         "warning": warning,
+        "fx": _fx_note(facts),
+        "supplement": _supplement_note(facts),
         "name": info.get("name") or "",
         "fiscalYearEnd": info.get("fiscalYearEnd") or "",
         "freq": freq,
@@ -439,7 +527,11 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
                   | {"private_equity_gain": _private_equity_gain(
                       dur("pe_upward_adj"), dur("equity_inv_gain"), dur("other_nonop"))},
         "ttm": ttm,
+        "taxonomy": facts.get("taxonomy") or "us-gaap",
+        "adr_ratio": _adr_ratio(facts),
     }
+    out["gaps"] = _ifrs_gaps(out) if out["taxonomy"] != "us-gaap" else []
+    return out
 
 
 @router.get("/api/financials/{ticker}")

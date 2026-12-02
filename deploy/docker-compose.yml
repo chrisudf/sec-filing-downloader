@@ -22,6 +22,7 @@ services:
       SEC_DISABLE_VALUATION: "1"   # 估值判断层要本机 claude CLI，线上跑不了
       SEC_MAX_FILES: "10"          # zip 在内存里打，1GB 机器扛不住 60 份
       TZ: Australia/Brisbane       # pe_rank 文件名日期与本机一致
+      IBKR_DIR: /ibkr              # 单票概况卡的持仓块（ticker_card_service），见下方挂载
     volumes:
       # insider / segments 磁盘缓存；手机页的动态与推送订阅（jobs/feed/）；财报速报（jobs/flash/）
       - jobs:/app/jobs
@@ -29,6 +30,9 @@ services:
       # 挂目录不挂文件：git pull 换掉 watchlist.toml 的 inode 后，单文件挂载会一直读旧的。
       # 手机页也从这里读扫描器的 reports/latest-*.json（只读）
       - ${WATCHLIST_DIR:-/opt/watchlist-scanner}:/watchlist-scanner:ro
+      # ibkr-portfolio 的持仓快照（U*.json）。站点在 Caddy basic_auth 后面，与 IBKR 面板同一层；
+      # 只读。目录不存在时 docker 会建个空目录，概况卡只是不出持仓块
+      - ${IBKR_DATA_DIR:-/var/lib/docker/volumes/deploy_app_data/_data}:/ibkr:ro
     expose:
       - "8756"
     # 超了只杀这个容器，不让内核 OOM 去挑 IBKR 面板

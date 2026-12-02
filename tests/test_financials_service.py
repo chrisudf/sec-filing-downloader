@@ -421,3 +421,171 @@ def test_shared_param_contract():
     # 两个端点的 freq/years 口径必须永远一致（同一常量）
     assert FREQ_PATTERN == "^(quarterly|annual)$"
     assert fs.FREQ_PATTERN is ss.FREQ_PATTERN
+
+
+# ---------------------------------------------------------------- 外国发行人：季度画不了 → 自动切年度
+# 2026-11-30 实测 50 只：TSM/ASML 等 31 只季度全空（季报走 6-K、不带 XBRL）；
+# SHEL/BP/UL/AZN/TTE/VALE 只有半年报 6-K 带 XBRL，最新季停在 Jun '25 而年报到了 Dec '25；
+# BIDU/TM/CNI 只剩 2009–2020 的零星季度。原先季度视图要么 404「没有季度营收数据」，
+# 要么画一张缺最近几期、还提示「可能为重组后的新主体」的图
+def _fpi_facts(form="20-F", quarterly=None, annual=None):
+    f = _facts()
+    f["annual_form"] = form
+    f["revenue_quarterly"] = {} if quarterly is None else quarterly
+    f["revenue_annual"] = annual if annual is not None else {
+        "2023-12-31": 27.6e9, "2024-12-31": 28.3e9, "2025-12-31": 32.7e9}
+    f["net_income_annual"] = {k: v * 0.3 for k, v in f["revenue_annual"].items()}
+    return f
+
+
+def test_annual_only_empty_quarterly_fpi():
+    with pytest.raises(EdgarError) as e:
+        fs._reshape(_fpi_facts(), {"name": "T"}, "quarterly", 3)
+    assert e.value.status == 404 and e.value.code == "annual_only"
+    assert "外国发行人（年报 20-F）" in e.value.msg and "6-K" in e.value.msg
+    # 年度视图照常出图（前端就是切到这里）
+    r = fs._reshape(_fpi_facts(), {"name": "T"}, "annual", 3)
+    assert [p["end"] for p in r["periods"]] == ["2023-12-31", "2024-12-31", "2025-12-31"]
+
+
+def test_annual_only_stale_quarterly_semiannual_filer():
+    q = {"2024-06-30": 1e9, "2024-12-31": 1e9, "2025-03-31": 1e9, "2025-06-30": 1e9}
+    with pytest.raises(EdgarError) as e:
+        fs._reshape(_fpi_facts(quarterly=q), {"name": "T"}, "quarterly", 3)
+    assert e.value.code == "annual_only"
+    assert "Jun '25" in e.value.msg and "Dec '25" in e.value.msg
+
+
+@pytest.mark.parametrize("a_end, hit", [("2026-09-30", False),    # Q4 推导失败：差 92 天
+                                        ("2026-10-08", False),    # 差 100 天：不算
+                                        ("2026-10-09", True)])    # 差 101 天：季度缺最近的期
+def test_annual_only_stale_boundary_spares_10q_filers(a_end, hit):
+    f = _facts()                       # 季度到 2026-06-30
+    f["annual_form"] = "10-K"
+    f["revenue_annual"] = {a_end: 10e9}
+    assert (fs._annual_only_reason(f) is not None) is hit
+    if not hit:
+        assert len(fs._reshape(f, {"name": "T"}, "quarterly", 3)["periods"]) == 5
+
+
+@pytest.mark.parametrize("form", ["20-F", "40-F", "6-K"])   # CNI 把年报装在 6-K 里交
+def test_annual_only_fpi_forms(form):
+    assert f"外国发行人（年报 {form}）" in fs._annual_only_reason(_fpi_facts(form=form))
+
+
+def test_annual_only_non_fpi_message():
+    for form in ("10-K", ""):
+        msg = fs._annual_only_reason(_fpi_facts(form=form))
+        assert "外国发行人" not in msg and "只有年度营收数据" in msg
+
+
+def test_no_data_at_all_keeps_old_404():
+    # 年度也没有：不是「切年度」能解决的，保持原报错、不带 code（前端不会去切）
+    with pytest.raises(EdgarError) as e:
+        fs._reshape(_fpi_facts(annual={}), {"name": "T"}, "quarterly", 3)
+    assert e.value.status == 404 and e.value.code is None
+    assert "没有季度营收数据" in e.value.msg
+
+
+def test_gap_warning_names_6k_for_fpi():
+    # PBR 型：年报停在 FY2024（SEC 缺口），季度比年度新但不连续——原因是 6-K，不是重组
+    f = _facts()
+    f["revenue_quarterly"] = {"2025-06-30": 1e9, "2026-06-30": 2e9}
+    f["net_income_quarterly"] = dict(f["revenue_quarterly"])
+    f["cfo_quarterly"], f["capex_quarterly"] = {}, {}
+    f["revenue_annual"] = {"2024-12-31": 5e9}
+    f["annual_form"] = "20-F"
+    w = fs._reshape(f, {"name": "T"}, "quarterly", 3)["warning"]
+    assert "6-K" in w and "重组" not in w
+    f["annual_form"] = "10-K"
+    assert "重组" in fs._reshape(f, {"name": "T"}, "quarterly", 3)["warning"]
+
+
+def test_fx_note_only_for_non_usd():
+    f = _facts()
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["fx"] is None   # 缺字段 = 美元
+    f.update(currency="USD", fx_to_usd=1.0, fx_asof=None)
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["fx"] is None
+    f.update(currency="EUR", fx_to_usd=1.0919, fx_asof="2026-11-30T07:12+00:00")
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["fx"] == {
+        "currency": "EUR", "rate": 1.0919, "asof": "2026-11-30T07:12+00:00"}
+
+
+def test_supplement_note_only_when_filing_was_merged():
+    # HDB 型：FY2026 20-F 07-29 交、SEC 接口没收录，filing_xbrl 从申报原文补上
+    f = _facts()
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["supplement"] is None
+    f["filing_supplement"] = {"error": "ConnectionError: SEC down"}     # 补数失败：不注明
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["supplement"] is None
+    f["filing_supplement"] = {"form": "20-F", "report_date": "2026-03-31",
+                              "filed": "2026-07-29", "accession": "0001628280-26-000001",
+                              "primary_doc": "hdb.htm", "companyfacts_latest": "2025-03-31",
+                              "rows": 1221}
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["supplement"] == {
+        "form": "20-F", "report_date": "2026-03-31", "filed": "2026-07-29", "label": "Mar '26"}
+
+
+def test_error_handler_passes_code_only_when_set():
+    import asyncio
+    import json
+    from app.main import edgar_error_handler
+    r = asyncio.run(edgar_error_handler(None, EdgarError(404, "x", code="annual_only")))
+    assert r.status_code == 404
+    assert json.loads(r.body) == {"detail": "x", "code": "annual_only"}
+    r = asyncio.run(edgar_error_handler(None, EdgarError(404, "y")))
+    assert json.loads(r.body) == {"detail": "y"}          # 老契约逐字不变
+
+
+# ---------------------------------------------------------------- 放开 IFRS（2026-11-30 用户拍板）
+def test_ifrs_issuer_no_longer_rejected(monkeypatch):
+    """原先 taxonomy != us-gaap 整页 404「财务图表暂不支持」；现在照常返回。"""
+    import asyncio
+    from app import edgar
+
+    async def info(t, e):
+        return {"cik": 1046179, "name": "TSMC"}
+    monkeypatch.setattr(edgar, "company_info", info)
+    monkeypatch.setattr(fs, "build_facts", lambda *a: {"ticker": "TSM", "taxonomy": "ifrs-full"})
+    fs._facts_cache.pop("TSMX", None)
+    facts, _ = asyncio.run(fs._facts_and_info("TSMX", "x@example.com"))
+    assert facts["taxonomy"] == "ifrs-full"
+    fs._facts_cache.pop("TSMX", None)
+
+
+def _ifrs_facts():
+    f = _fpi_facts(form="20-F", annual={"2024-12-31": 2.89e12, "2025-12-31": 3.81e12})
+    f.update(ticker="TSM", taxonomy="ifrs-full",
+             gross_profit_annual={"2024-12-31": 1.62e12, "2025-12-31": 2.28e12},
+             income_tax_annual={"2025-12-31": 3.5e11},
+             rnd_annual={"2025-12-31": 2.46e11})          # 只有一年有数：不算缺
+    return f
+
+
+def test_ifrs_gaps_and_adr_ratio():
+    r = fs._reshape(_ifrs_facts(), {"name": "T"}, "annual", 2)
+    assert r["taxonomy"] == "ifrs-full" and r["adr_ratio"] == 5
+    # 有数的（毛利）不列；整列空的列出来，总债务排第一（空着不说会被看成没负债）
+    assert r["gaps"][0] == "总债务" and "毛利" not in r["gaps"] and "研发" not in r["gaps"]
+    assert {"税前利润", "回购", "分红", "SBC"} <= set(r["gaps"])
+    # us-gaap 发行人不列缺口（行为不变）；年报是 10-K 的不给换股比（哪怕代码碰巧在表里）；
+    # 不在换股比表里的外国发行人 adr_ratio 为 None
+    us = _fpi_facts(form="10-K")
+    us["ticker"] = "TSM"
+    assert fs._reshape(us, {"name": "T"}, "annual", 2)["gaps"] == []
+    assert fs._reshape(us, {"name": "T"}, "annual", 2)["adr_ratio"] is None
+    other = _ifrs_facts()
+    other["ticker"] = "ZZZZ"
+    assert fs._reshape(other, {"name": "T"}, "annual", 2)["adr_ratio"] is None
+
+
+def test_spec_ifrs_chart_items_declared():
+    """契约：图表放开 IFRS 后靠这七项画毛利率 / 研发 / 瀑布 / 分红回购；现金流两项不推 Q4
+    （IFRS 发行人没有可靠的季度 YTD，年度 − 前三季会凭空推出 Q4）。"""
+    from valuation.fetch_facts import SPEC_IFRS
+    assert SPEC_IFRS["cogs"]["tags"] == ["CostOfSales"]
+    assert SPEC_IFRS["gross_profit"]["tags"] == ["GrossProfit"]
+    assert SPEC_IFRS["rnd"]["tags"] == ["ResearchAndDevelopmentExpense"]
+    assert SPEC_IFRS["pretax_income"]["tags"] == ["ProfitLossBeforeTax"]
+    assert SPEC_IFRS["income_tax"]["tags"] == ["IncomeTaxExpenseContinuingOperations"]
+    assert SPEC_IFRS["buyback"]["no_q4"] and SPEC_IFRS["dividends"]["no_q4"]
+    assert "total_debt" not in SPEC_IFRS and "lt_debt_noncurrent" not in SPEC_IFRS

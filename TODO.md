@@ -514,7 +514,7 @@ IBM 估值（base $194 vs 现价 $231）复盘时查出三处**数据层**缺口
       †/⚠ 悬停给原因；盘中刷新先确认；结果超过 8 天标黄（定时任务没跑）（2026-09-25）
 - [x] 每周定时：`scripts/pe_rank_weekly.ps1` 注册 Windows 任务，周六 08:00 布里斯班 =
       美东周五收盘后；conhost --headless 不弹窗、StartWhenAvailable 补跑（2026-09-25）
-- [ ] dashboard 单票页加一张小卡片，直接显示该票在批量表里的那一行（复用同一份 json）
+- [x] dashboard 单票页加一张小卡片，直接显示该票在批量表里的那一行（复用同一份 json）——2026-11-29 做成概况卡（`/api/ticker_card`），另拼了 scanner 状态和持仓
 - [ ] 方案 B：并进 droplet 上的 watchlist-scanner，结果进扫描邮件（需把 pe_band 带过去）
 - [x] GAAP TTM 一次性项还原口径（2026-10-02，见 LESSONS.md）：营业外 / 税率取自身 12 季常态，
       偏离 >10% 整组换还原口径（≈PE + ⚠、分位斜纹），历史逐窗同口径还原（`clean_band`）
@@ -604,6 +604,40 @@ IBM 估值（base $194 vs 现价 $231）复盘时查出三处**数据层**缺口
 - [ ] MFG 封面自己写错（1 ADS = 2 股，东京股价折算 0.198）：现在落在断层档、数值跟市场、
       黄旗两边都说。封面过时这种情况目前只能靠旗提醒人工核
 - [ ] HDB：SEC 收进 FY26 XBRL（送股后追溯重述）后，raw 应接近 3、与封面一致——届时复查
+
+## 🌍 外国发行人财务图表（2026-11-30，TSM / ASML 看不了）
+
+起因：TSM 报「IFRS 口径外国发行人，暂不支持」，ASML 季度报「没有季度营收数据」。外国发行人年报交
+20-F / 40-F，季报走 6-K，6-K 多数不带 XBRL → companyfacts 只有年度数据。50 只实测：31 只季度全空；
+SHEL/BP/UL/AZN/TTE/VALE 只有半年报 6-K 带 XBRL（最新季停在 Jun '25，年报到 Dec '25）；BIDU/TM/CNI
+只剩 2009–2020 的零星季度；ARM/TD/RY 的 6-K 带季度 XBRL。
+
+- [x] 季度视图画不了（季度全空，或最新季比最新年报早 >100 天）→ 接口 404 带 `code=annual_only`，
+      页面自动切到年度并说明原因，换票还原季度；断档提示对外国发行人改说「只有部分 6-K 带 XBRL」
+- [x] 非美元申报在状态行写明汇率和取数日期（恒定汇率口径，悬停有完整说明）
+- [x] **SEC companyfacts 从 2026-04-09 起不收录 IFRS 20-F**（23 只抽查，TSM 停在 FY2024；申报本身带完整
+      Inline XBRL）→ `valuation/filing_xbrl.py`：companyfacts 最新年度期末距今 >400 天时查 submissions，
+      最新年报没收录就读它自带的 `*_htm.xml` 并入（图表 / 估值走 `fetch_facts._companyfacts`，Watchlist
+      走 `pe_band.load_inputs`）。48 只实测补上 14 只：TSM/TM/SONY/INFY/HDB/ITUB/PBR/BHP/NU/CHT/UMC/WIT/
+      ENIC/PAM，每只多 1–2 秒；其余 34 只零额外请求。`SEC_NO_FILING_XBRL=1` 关闭
+- [x] 图表接 IFRS（2026-11-30 用户拍板「按建议放开」）：去掉整页「暂不支持」；SPEC_IFRS 补毛利 / 营业成本 /
+      研发 / 税前 / 所得税 / 分红 / 回购；整列为空的系列在状态行列为「IFRS 口径缺」；外国发行人 EPS 标每
+      普通股，换股比在表里的（TSM 1 ADS = 5 股）悬停给每 ADS 折算。TSM 毛利率 2021–25 为 51.6/59.6/54.4/
+      56.1/59.9%。20 只 IFRS 实测利润率都合理；SONY FY2025 净亏 ¥3,269 亿是真的（终止经营 −¥1.36 兆，
+      金融分拆）。TSM 估值 FACTS 文本加不加新科目逐字相同
+- [ ] **IFRS 总债务**：TSM 是公司债（`NoncurrentPortionOfNoncurrentBondsIssued` 8,562 亿新台币）+ 借款
+      （`LongtermBorrowings` 398 亿），要写加总规则（流动 / 非流动、公司债 / 借款，租赁负债另算）
+- [ ] IFRS 的销售管理费用（TSM 用自定义标签）、SBC、有价证券仍缺
+- [ ] 20-F 净利 / EPS 是 IASB 版 IFRS，比台积电自己公布的台湾版低约 1.3%（2024：1.15838 兆 / 44.67 vs
+      1.17327 兆 / 45.25），营收、营业利润一致。图上没说，要不要标待定
+- [x] Watchlist PE 的 TSM 注释「20-F 之后 7 季年报未出」：补数后 TSM 11/11 年通过，最近核对 FY2025
+      （Yahoo 10.65 vs 20-F 10.51 USD），尾部 3 季；PE 与分位一个数都没变。脚注改为只写事实
+      「20-F（FY 至 …）之后的 N 季暂未核对」，并注明取自申报原文
+- [ ] ENIC：FY2025 20-F 改用美元列报（2023/2024 也重述成美元），`_detect_currency` 按年数投票仍选 CLP，
+      FY2025 进不了序列——SEC 将来收录后也一样，是列报货币切换的老问题，与补数无关
+- [ ] TD/RY 的 6-K 季度 XBRL 停在 Jan '26，疑同一缺口；`filing_xbrl` 只补年报（10-K/20-F/40-F），不补 6-K
+- [ ] TSM 是 ADR（1 ADS = 5 股）：接 IFRS 后图上的 EPS 是每普通股口径，要说出来
+- [ ] HSBC/SNY/NVS 有 ifrs-full 但营收概念不在 SPEC_IFRS 候选里（银行 / 药企用别的 tag），取数直接失败
 
 ## 🕵️ 内部人交易卡片（2026-10-05，`feat/insider-card`）
 

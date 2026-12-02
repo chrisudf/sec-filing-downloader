@@ -172,6 +172,26 @@ $env:SEC_EMAIL = "you@example.com"                       # 或环境变量（仅
 （同日同类合成一个点）、`summary`（各类笔数/人数/金额、最近一次买入、30 天内是否多人买入）、
 `warning`（取不到股价 / 本次有申报没拉到）。
 
+### `GET /api/ticker_card/{ticker}`
+
+单票页顶部的概况卡（`app/ticker_card_service.py`，2026-11-29）：一行状态 + 估值 / 技术面 / 状态 /
+日程 / 近 7 天 SEC 申报 / 内部人 / 持仓。只读本机文件、不联网，每块带自己的数据日期，缺一块
+只标"没有"：
+
+- 估值：`reports/pe_rank/` 最近一份里这只票那一行（有一次性项时用还原口径，同表）
+- 技术面、价值区、财报 / 除息、8-K 与增发、内部人：watchlist-scanner 最近一份开盘/尾盘报告的
+  JSON（`latest-open/close.json`，取较新的；本机只有 `-manual` 时退到它并标"手动"），价值区取自
+  `watchlist.toml`。目录默认同级 `../watchlist-scanner`，`SCANNER_DIR` 可改
+- 筹码峰：同一份 scanner 报告里的 `tech.vp`（3 / 6 / 12 个月成交量分布，scanner 的
+  `volprofile.py` 算），卡片画三列小直方图：价值区内实色、POC 加深、◀ = 收盘所在档；
+  旧报告没有这个字段就不显示这一行。只描述成交集中在哪——scanner 的回测（watchlist 2011–26 日线）
+  显示密集区不挡跌也不挡涨，所以卡片不写支撑 / 阻力，也别拿它选行权价
+- 持仓：ibkr-portfolio 的持仓快照 `U*.json`（两户合计），配 `IBKR_DIR` 才读；本机开发默认
+  `../ibkr-portfolio/uploads`。线上站点在 Caddy basic_auth 后面（与 IBKR 面板同一层）
+
+顶上一行由模板拼（同一个数只取一个来源）：如 `下财年 PE 21.0x · TTM 28.0x（10 年 P35） ·
+价值区上方 +10% · 趋势上方 · 财报 12-10 · 除息 12-01`，有持仓时接着列股数和期权张数。
+
 ### `POST /api/download`
 
 ```json
@@ -561,6 +581,8 @@ Caddyfile 加一个站点块（`reverse_proxy sec-downloader:8756`，basic_auth 
 
 更新：`git pull && docker compose up -d --build`。
 
+
+概况卡的持仓块要读 ibkr-portfolio 的持仓快照：compose 把 `${IBKR_DATA_DIR:-/var/lib/docker/volumes/deploy_app_data/_data}` 只读挂到 `/ibkr`（`IBKR_DIR=/ibkr`）。路径不对时概况卡照出，只是没有持仓块。
 ## 📄 License
 
 MIT

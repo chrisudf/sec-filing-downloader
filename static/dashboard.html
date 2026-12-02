@@ -74,6 +74,26 @@
   .status.ok { color: var(--ok); }
   .coname { color: var(--muted); font-size: 13px; }
   .coname b { color: var(--text); }
+  /* 一只票一页: 顶部概况卡 (app/ticker_card_service.py) */
+  .tcard .tstatus { font-size: 15px; font-weight: 600; line-height: 1.6; margin: 2px 0 10px; }
+  .tcard .trow { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 10px;
+                 padding: 7px 0; border-top: 1px solid var(--border); font-size: 13px; line-height: 1.65; }
+  .tcard .tk { color: var(--muted); }
+  .tcard .src { color: var(--muted); font-size: 12px; margin-left: 6px; }
+  .tcard .tev { display: block; }
+  .tcard .tev a { color: inherit; }
+  .tcard b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .tcard .vpwrap { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 2px; }
+  .tcard .vph { font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .tcard .vps, .tcard .vpax { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .tcard .vpbars { display: flex; flex-direction: column; gap: 1px; margin: 2px 0; }
+  .tcard .vprow { display: flex; align-items: center; height: 4px; }
+  .tcard .vpbar { height: 100%; background: var(--border); border-radius: 1px; }
+  .tcard .vpbar.va { background: var(--s1); opacity: .55; }
+  .tcard .vpbar.poc { background: var(--s1); opacity: 1; }
+  .tcard .vpnow { font-size: 9px; line-height: 4px; margin-left: 3px; color: var(--text); }
+  @media (max-width: 560px) { .tcard .trow { grid-template-columns: minmax(0, 1fr); gap: 2px; } }
+  @media (max-width: 560px) { .tcard .vpwrap { grid-template-columns: minmax(0, 1fr); } }
   .offer-line { color: var(--muted); font-size: 13px; line-height: 1.7; padding: 0 4px; }
   .offer-line b { color: var(--text); font-variant-numeric: tabular-nums; }
   .offer-line a { color: inherit; }
@@ -196,6 +216,7 @@
     数据来自 SEC EDGAR XBRL，季度现金流由累计数差分还原
   </div>
   <div class="grid" id="charts" style="display:none">
+    <div class="chart-card tcard" id="tickerCard" style="display:none"></div>
     <div class="offer-line" id="offerLine" style="display:none"></div>
     <div class="chart-card">
       <div class="chart-head">
