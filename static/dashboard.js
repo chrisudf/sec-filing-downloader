@@ -7,7 +7,7 @@ const C = { s1: css("--s1"), s2: css("--s2"), s3: css("--s3"), s4: css("--s4"),
 
 const state = { freq: "quarterly", data: null, charts: {}, seq: 0, segSeq: 0,
                 segMode: "abs", segData: null, insSeq: 0, insData: null, insYears: 1,
-                offSeq: 0 };
+                offSeq: 0, cardSeq: 0 };
 const esc = (s) => String(s).replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -771,6 +771,144 @@ async function loadSegments(ticker, freq, years) {
 // ---- 顶部一行：最近一次定价增发（424B 封面） ----
 // 只展示事实，不把发行价画成关键价位：10-19 全样本回测显示它既不是压力位也不托底，
 // 稳定的只有增发后整体跑输（分档与数字见 app/offering_service.py 文档）。EDGAR 数据一律走 textContent。
+// ---- 一只票一页：顶部概况卡 (/api/ticker_card) ----
+// PE 分位表 + watchlist-scanner 最近一份报告 + ibkr 持仓快照，各块带自己的数据日期。
+// SEC 申报摘要等外部文本一律 textContent，不进 innerHTML。
+function tEl(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function tRow(label, parts, src) {
+  const row = tEl("div", null, "trow");
+  row.appendChild(tEl("div", label, "tk"));
+  const v = tEl("div");
+  for (const p of parts) v.appendChild(typeof p === "string" ? document.createTextNode(p) : p);
+  if (src) v.appendChild(tEl("span", src, "src"));
+  row.appendChild(v);
+  return row;
+}
+
+const tNum = (v, d = 1) => (v == null ? "—" : Number(v).toFixed(d));
+const tSign = (v) => (v == null ? "—" : `${v > 0 ? "+" : ""}${Number(v).toFixed(1)}%`);
+
+function renderTickerCard(d) {
+  const box = $("tickerCard");
+  box.textContent = "";
+  const head = tEl("div", null, "chart-head");
+  const h = tEl("div");
+  h.appendChild(tEl("h2", `${d.ticker} 概况`));
+  h.appendChild(tEl("div", "估值取自 Watchlist PE 表，技术面 / 申报取自 watchlist-scanner 最近一份报告，持仓取自 ibkr-portfolio 快照；每行标数据日期", "sub"));
+  head.appendChild(h);
+  box.appendChild(head);
+  // 顶上一行为空不一定是"不在 watchlist"：PE 文件或 scanner 报告暂时缺失时也会空。
+  // 只有后端明确说了不在表里 / 不在 scanner 里，才这么提示
+  const notListed = (d.valuation && d.valuation.missing) || (d.scanner && d.scanner.missing);
+  box.appendChild(tEl("div", d.status || (notListed
+    ? "（这只票不在 watchlist 里，下面只有能取到的部分）"
+    : "（顶上一行拼不出来：估值或 scanner 数据暂时没有，下面只有能取到的部分）"), "tstatus"));
+
+  const v = d.valuation;
+  if (v && !v.missing) {
+    const fy = v.fy_labels || [];
+    const parts = [];
+    if (v.ttm_pe != null) {
+      parts.push(tEl("b", `TTM ${tNum(v.ttm_pe)}x`));
+      parts.push(`（10 年 P${v.r10 == null ? "—" : Math.round(v.r10)} / 3 年 P${v.r3 == null ? "—" : Math.round(v.r3)}${v.ttm_clean ? "，扣一次性项" : ""}）`);
+    }
+    else if (v.ttm_loss) parts.push(tEl("b", "TTM 扣一次性项后亏损"));
+    if (v.fy1_pe != null) parts.push(` · 本财年 ${tNum(v.fy1_pe)}x`);
+    if (v.fy2_pe != null) {
+      parts.push(" · ");
+      parts.push(tEl("b", `下财年 ${tNum(v.fy2_pe)}x`));
+      if (v.fy2_lo != null && v.fy2_hi != null) parts.push(`（区间 ${tNum(v.fy2_lo)}–${tNum(v.fy2_hi)}x${fy[1] ? "，" + fy[1] : ""}）`);
+    }
+    if (v.rev && (v.rev.up30 || v.rev.down30)) parts.push(` · 30 天预期上调 ${v.rev.up30 || 0} / 下调 ${v.rev.down30 || 0}`);
+    box.appendChild(tRow("估值", parts, `PE 表 ${v.asof || ""}，收盘 ${v.px_date || ""}`));
+  } else if (v && v.missing) {
+    box.appendChild(tRow("估值", [v.missing], v.asof ? `PE 表 ${v.asof}` : ""));
+  } else {
+    box.appendChild(tRow("估值", ["没有（找不到 Watchlist PE 结果文件）"]));
+  }
+
+  const s = d.scanner;
+  const when = s && s.generated_et ? `scanner ${s.mode === "open" ? "开盘" : "尾盘"} ${s.generated_et.slice(0, 16).replace("T", " ")} ET${s.manual ? "（手动）" : ""}` : "";
+  if (s && !s.missing) {
+    const tech = [tEl("b", `收 ${tNum(s.close, 2)}`), `（${tSign(s.change_pct)}，${s.as_of || ""}）`,
+      ` · 20日线 ${tSign(s.vs_sma20_pct)} · 200日线 ${tSign(s.vs_sma200_pct)} · 距 52 周高 ${tSign(s.from_52w_high_pct)}`];
+    box.appendChild(tRow("技术面", tech, when));
+    const zone = [tEl("b", s.state_label || "—")];
+    if (s.state_since) zone.push(`（自 ${s.state_since}）`);
+    if (s.zone) zone.push(` · 价值区 ${s.zone[0]}–${s.zone[1]}`);
+    if (s.zone && s.zone_dist_pct != null) zone.push(s.below_floor ? "，已破下沿" : (s.zone_dist_pct > 0 ? `，在上沿上方 ${tSign(s.zone_dist_pct)}` : "，在区内"));
+    if (s.has_ticket) zone.push(" · 报告里有期权票");
+    // 状态 / 日程 / 申报 / 内部人都来自同一份 scanner 报告，每行都标报告时间
+    box.appendChild(tRow("状态", zone, when));
+    box.appendChild(tRow("日程", [`财报 ${s.earnings || "未公布 / 没取到"} · 除息 ${s.exdiv || "未公布"}`], when));
+    const evs = [];
+    if (s.events_error) evs.push(tEl("span", `取数失败：${s.events_error}`, "tev"));
+    for (const e of s.events || []) {
+      const line = tEl("span", null, "tev");
+      line.appendChild(document.createTextNode(`${e.mark} ${e.form} ${(e.filed || "").slice(5)}：${e.labels}`));
+      if (e.snippet) line.appendChild(document.createTextNode(` — ${e.snippet}`));
+      if (e.url && /^https:\/\/www\.sec\.gov\//.test(e.url)) {
+        line.appendChild(document.createTextNode(" "));
+        const a = tEl("a", "原文");
+        a.href = e.url; a.target = "_blank"; a.rel = "noopener";
+        line.appendChild(a);
+      }
+      evs.push(line);
+    }
+    if (!evs.length) evs.push("近 7 天没有要列的 8-K / 增发");
+    box.appendChild(tRow("SEC 申报", evs, `近 7 天 · ${when}`));
+    if (s.insider) {
+      const i = s.insider;
+      box.appendChild(tRow("内部人", [`近 ${i.window_days} 天公开市场买入 ${i.n_buyers} 人 ${i.n} 笔 ≈ ${fmtUSD(i.value)}，均价 ${tNum(i.avg_price, 2)}${i.cluster ? " · 多人买入" : ""}`], when));
+    }
+    if ((s.notes || []).length) box.appendChild(tRow("提示", s.notes.slice(0, 3).map((n) => tEl("span", n, "tev"))));
+  } else if (s && s.missing) {
+    box.appendChild(tRow("scanner", [s.missing], when));
+  } else {
+    box.appendChild(tRow("scanner", ["没有（找不到 latest-open / latest-close 报告）"]));
+  }
+
+  const hd = d.holdings;
+  if (hd && hd.error) {
+    box.appendChild(tRow("持仓", [hd.error]));
+  } else if (hd) {
+    const parts = [];
+    if (hd.shares) parts.push(tEl("b", `正股 ${hd.shares}`), `（均价 ${tNum(hd.avg_cost, 2)}）`);
+    for (const o of hd.options) {
+      parts.push(tEl("span", `${o.qty < 0 ? "卖" : "买"} ${o.expiry} ${o.strike}${o.right} ×${Math.abs(o.qty)}`, "tev"));
+    }
+    if (!parts.length) parts.push("没有持仓");
+    box.appendChild(tRow("持仓", parts, `两户合计，快照 ${hd.asof}`));
+  } else {
+    box.appendChild(tRow("持仓", ["没有（未配置持仓快照目录 IBKR_DIR）"]));
+  }
+  box.style.display = "";
+}
+
+async function loadTickerCard(ticker) {
+  const seq = ++state.cardSeq;
+  const box = $("tickerCard");
+  box.style.display = "none";
+  try {
+    const res = await fetch(`/api/ticker_card/${encodeURIComponent(ticker)}`);
+    if (seq !== state.cardSeq) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = await res.json();
+    if (seq !== state.cardSeq) return;
+    renderTickerCard(d);
+  } catch (e) {
+    if (seq !== state.cardSeq) return;
+    box.textContent = "概况卡加载失败：" + e.message;
+    box.style.display = "";
+  }
+}
+
 async function loadOffering(ticker) {
   const seq = ++state.offSeq;
   const box = $("offerLine");
@@ -1523,6 +1661,7 @@ async function load() {
     loadSegments(d.ticker, freq, years);  // 独立异步，不阻塞主图状态
     loadInsider(d.ticker);                // 同上；不随季度/年度与年数切换
     loadOffering(d.ticker);               // 同上：一行增发信息，失败只影响这一行
+    loadTickerCard(d.ticker);             // 同上：顶部概况卡，只读本机文件
     // 瀑布图期数下拉：默认最新一期
     const sel = $("wfPeriod");
     sel.innerHTML = "";

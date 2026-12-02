@@ -1,0 +1,158 @@
+# -*- coding: utf-8 -*-
+"""一只票一页的概况卡：三个来源各自读文件、缺一块不影响别的块、顶上一行的模板。
+
+全部用假文件 (票名 / 持仓都是编的)，不碰真实的 reports / 持仓快照。
+"""
+import asyncio
+import json
+
+from app import ticker_card_service as tc
+
+PE = {"asof": "2026-11-27", "rows": [
+    {"ticker": "QQQ", "kind": "index", "skip": "ETF/指数：SEC 没有 EPS"},
+    {"ticker": "ABC", "close": 100.0, "px_date": "2026-11-25",
+     "gaap": {"pe": 30.0, "r10": 40.0, "r3": 20.0,
+              "onetime": {"pe": 28.0, "clean": {"r10": 35.0, "r3": 18.0}}},
+     "fwd": {"fy1_pe": 25.0, "fy2_pe": 21.0, "fy2_pe_lo": 18.0, "fy2_pe_hi": 24.0},
+     "rev": {"up30": 3, "down30": 1}, "fy_labels": ["FY2026", "FY2027"]}]}
+
+
+def _scanner(tmp, generated="2026-11-27T16:00:00-05:00", mode="close", suffix="", **row):
+    (tmp / "reports").mkdir(exist_ok=True)
+    r = {"symbol": "ABC", "state": "UPTREND", "state_since": "2026-11-20",
+         "tech": {"close": 110.0, "as_of": "2026-11-27", "change_pct": 1.2},
+         "zone_dist_pct": 10.0, "below_floor": False, "earnings": "2026-12-10",
+         "exdiv": "2026-12-01", "notes": [], "csp": None, "leap": None,
+         "8k": {"events": [{"tier": "important", "form": "424B5", "filed": "2026-11-26",
+                            "labels": [["", "ATM 新额度 (按市价陆续卖)", "important"]],
+                            "snippet": "上限 $1B", "url": "https://www.sec.gov/x.htm"}]},
+         "insider": {"summary": {"n": 3, "n_buyers": 2, "value": 1e6, "avg_price": 95.0,
+                                 "cluster": True, "window_days": 180}}}
+    r.update(row)
+    (tmp / "reports" / f"latest-{mode}{suffix}.json").write_text(
+        json.dumps({"mode": mode, "generated_et": generated, "results": [r]}), encoding="utf-8")
+    (tmp / "watchlist.toml").write_text('[tickers.ABC]\nvalue_zone = [90.0, 100.0]\n',
+                                        encoding="utf-8")
+
+
+def _holdings(tmp):
+    d = tmp / "ibkr"
+    d.mkdir()
+    (d / "U1.json").write_text(json.dumps({
+        "stocks": [{"symbol": "ABC", "quantity": 10, "cost_basis": 950.0}],
+        "options": [{"underlying": "ABC", "expiry": "18DEC26", "strike": 90.0, "right": "P",
+                     "quantity": -2}]}), encoding="utf-8")
+    (d / "U2.json").write_text(json.dumps({
+        "stocks": [{"symbol": "ABC", "quantity": 5, "cost_basis": 500.0}],
+        "options": [{"underlying": "ABC", "expiry": "21JAN28", "strike": 120.0, "right": "C",
+                     "quantity": 1},
+                    {"underlying": "XYZ", "expiry": "18DEC26", "strike": 5.0, "right": "P",
+                     "quantity": -1}]}), encoding="utf-8")
+    return str(d)
+
+
+def _pe_dir(tmp):
+    d = tmp / "pe"
+    d.mkdir()
+    (d / "pe_rank_2026-11-27.json").write_text(json.dumps(PE), encoding="utf-8")
+    return d
+
+
+def test_full_card(tmp_path):
+    _scanner(tmp_path)
+    c = tc.build_card("ABC", pe_dir=_pe_dir(tmp_path), scanner_dir=tmp_path,
+                      ibkr_dir=_holdings(tmp_path))
+    # 有一次性项: 跟 PE 表一样用还原口径; 分位已是 0-100
+    assert c["valuation"]["ttm_pe"] == 28.0 and c["valuation"]["r10"] == 35.0
+    assert c["status"] == ("下财年 PE 21.0x · TTM 28.0x（10 年 P35） · 价值区上方 +10% · "
+                           "趋势上方 · 财报 12-10 · 除息 12-01 · 持股 15 · 卖 put 2 张 · 买 call 1 张")
+    s = c["scanner"]
+    assert s["zone"] == [90.0, 100.0] and s["manual"] is False
+    assert s["events"][0]["labels"] == "ATM 新额度 (按市价陆续卖)"
+    assert s["events"][0]["mark"] == "🟠"
+    h = c["holdings"]
+    assert h["shares"] == 15 and abs(h["avg_cost"] - 1450 / 15) < 1e-9   # 两户合计
+    assert [(o["expiry"], o["right"], o["qty"]) for o in h["options"]] == [
+        ("2026-12-18", "P", -2), ("2028-01-21", "C", 1)]                    # 别的票不混进来
+
+
+def test_below_floor_and_zone_state_not_repeated(tmp_path):
+    _scanner(tmp_path, state="LEFT_ZONE", zone_dist_pct=-15.0, below_floor=True,
+             tech={"close": 85.0}, earnings="", exdiv=None)
+    c = tc.build_card("ABC", pe_dir=tmp_path / "nope", scanner_dir=tmp_path, ibkr_dir="")
+    assert c["status"] == "破价值区下沿 -6%"
+    assert c["valuation"] is None and c["holdings"] is None
+
+
+def test_newer_of_open_close_and_manual_only_as_fallback(tmp_path):
+    _scanner(tmp_path, generated="2026-11-28T09:45:00-05:00", mode="open", state="PULLBACK")
+    _scanner(tmp_path, generated="2026-11-27T16:00:00-05:00", mode="close")
+    s = tc.scanner_block("ABC", tmp_path)
+    assert (s["mode"], s["state"]) == ("open", "PULLBACK")
+    # 只有手动跑的 (本机开发): 退到 -manual 并标出来
+    for p in (tmp_path / "reports").glob("latest-*.json"):
+        p.unlink()
+    _scanner(tmp_path, suffix="-manual")
+    assert tc.scanner_block("ABC", tmp_path)["manual"] is True
+
+
+def test_missing_ticker_and_skipped_row(tmp_path):
+    _scanner(tmp_path)
+    pe = _pe_dir(tmp_path)
+    c = tc.build_card("ZZZ", pe_dir=pe, scanner_dir=tmp_path, ibkr_dir="")
+    assert c["valuation"]["missing"] == "不在 watchlist PE 表里"
+    assert c["scanner"]["missing"] == "不在 scanner 的 watchlist 里"
+    assert c["status"] == ""
+    assert tc.valuation_block("QQQ", pe)["missing"].startswith("ETF/指数")
+
+
+def test_holdings_errors(tmp_path):
+    assert tc.holdings_block("ABC", "") is None
+    assert "没有 U*.json" in tc.holdings_block("ABC", str(tmp_path))["error"]
+    (tmp_path / "U1.json").write_text("{bad", encoding="utf-8")
+    assert "读取失败" in tc.holdings_block("ABC", str(tmp_path))["error"]
+
+
+def test_endpoint_validates_ticker(monkeypatch, tmp_path):
+    monkeypatch.setattr(tc, "SCANNER_DIR", tmp_path)
+    monkeypatch.setattr(tc, "IBKR_DIR", "")
+    out = asyncio.run(tc.ticker_card("abc"))
+    assert out["ticker"] == "ABC"
+
+
+def test_pct_rounds_like_js():
+    # Python round(34.5) == 34 (银行家舍入); Watchlist 页的 Math.round 给 35
+    assert tc._pct(34.5) == "P35"
+    assert tc._pct(35.5) == "P36"
+    assert tc._pct(34.49) == "P34"
+    assert tc._pct(None) == "—"
+
+
+def _pe_rows(tmp, gaap):
+    d = tmp / "pe2"
+    d.mkdir()
+    (d / "pe_rank_2026-11-28.json").write_text(json.dumps(
+        {"asof": "2026-11-28", "rows": [{"ticker": "ABC", "close": 100.0, "gaap": gaap}]}),
+        encoding="utf-8")
+    return d
+
+
+def test_onetime_never_falls_back_to_gaap(tmp_path):
+    # 还原后转亏: pe 为 None → 不能拿 GAAP 30x 顶上; 还原分布缺失 → 分位为空
+    v = tc.valuation_block("ABC", _pe_rows(tmp_path, {
+        "pe": 30.0, "r10": 40.0, "r3": 20.0, "onetime": {"pe": None, "clean": {}}}))
+    assert v["ttm_pe"] is None and v["ttm_loss"] and v["ttm_clean"]
+    assert v["r10"] is None and v["r3"] is None
+
+
+def test_no_onetime_uses_gaap(tmp_path):
+    v = tc.valuation_block("ABC", _pe_rows(tmp_path, {"pe": 30.0, "r10": 40.0, "r3": 20.0}))
+    assert (v["ttm_pe"], v["r10"], v["r3"], v["ttm_clean"], v["ttm_loss"]) == (30.0, 40.0, 20.0, False, False)
+
+
+def test_bad_option_expiry_is_isolated(tmp_path):
+    (tmp_path / "U1.json").write_text(json.dumps({"options": [
+        {"underlying": "ABC", "expiry": "2026-12-18", "strike": 90.0, "right": "P", "quantity": -1}]}),
+        encoding="utf-8")
+    # 以前是生成器留到 try 外面 sorted 才求值 → 500; 现在归为持仓读取错误
+    assert "读取失败" in tc.holdings_block("ABC", str(tmp_path))["error"]

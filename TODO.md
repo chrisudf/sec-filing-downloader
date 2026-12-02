@@ -514,7 +514,7 @@ IBM 估值（base $194 vs 现价 $231）复盘时查出三处**数据层**缺口
       †/⚠ 悬停给原因；盘中刷新先确认；结果超过 8 天标黄（定时任务没跑）（2026-09-25）
 - [x] 每周定时：`scripts/pe_rank_weekly.ps1` 注册 Windows 任务，周六 08:00 布里斯班 =
       美东周五收盘后；conhost --headless 不弹窗、StartWhenAvailable 补跑（2026-09-25）
-- [ ] dashboard 单票页加一张小卡片，直接显示该票在批量表里的那一行（复用同一份 json）
+- [x] dashboard 单票页加一张小卡片，直接显示该票在批量表里的那一行（复用同一份 json）——2026-11-29 做成概况卡（`/api/ticker_card`），另拼了 scanner 状态和持仓
 - [ ] 方案 B：并进 droplet 上的 watchlist-scanner，结果进扫描邮件（需把 pe_band 带过去）
 - [x] GAAP TTM 一次性项还原口径（2026-10-02，见 LESSONS.md）：营业外 / 税率取自身 12 季常态，
       偏离 >10% 整组换还原口径（≈PE + ⚠、分位斜纹），历史逐窗同口径还原（`clean_band`）
