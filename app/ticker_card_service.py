@@ -171,7 +171,7 @@ def scanner_block(ticker: str, scanner_dir: Path | None = None) -> dict | None:
 
 
 VP_KEYS = ("bars", "partial", "start", "end", "low", "high", "poc", "val", "vah",
-           "position", "close", "support", "resistance", "shares")
+           "position", "close", "dense_below", "dense_above", "shares")
 
 
 def _vp(vp) -> dict | None:
