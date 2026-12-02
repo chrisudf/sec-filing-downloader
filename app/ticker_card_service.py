@@ -166,7 +166,22 @@ def scanner_block(ticker: str, scanner_dir: Path | None = None) -> dict | None:
                     if ins.get("n") else None),
         "notes": r.get("notes") or [],
         "has_ticket": bool(r.get("csp") or r.get("leap") or r.get("spread")),
+        "vp": _vp(tech.get("vp")),
     }
+
+
+VP_KEYS = ("bars", "partial", "start", "end", "low", "high", "poc", "val", "vah",
+           "position", "close", "support", "resistance", "shares")
+
+
+def _vp(vp) -> dict | None:
+    """scanner 的 3/6/12 个月成交量分布 (volprofile.py) 原样转给前端画小直方图;
+    旧报告没有这个字段就是 None, 卡片不画这一行。"""
+    if not isinstance(vp, dict):
+        return None
+    out = {w: {k: p.get(k) for k in VP_KEYS} for w, p in vp.items()
+           if w in ("3M", "6M", "12M") and isinstance(p, dict) and p.get("shares")}
+    return out or None
 
 
 # --------------------------------------------------------------------------
