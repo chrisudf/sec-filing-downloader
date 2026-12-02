@@ -491,8 +491,9 @@ async def push_config():
 async def subscribe(req: SubscribeRequest):
     endpoint = check_endpoint(req.subscription.endpoint)
     try:
-        ok = (len(webpush.b64u_dec(req.subscription.keys.p256dh)) == 65
-              and len(webpush.b64u_dec(req.subscription.keys.auth)) == 16)
+        webpush.check_subscription_keys(webpush.b64u_dec(req.subscription.keys.p256dh),
+                                        webpush.b64u_dec(req.subscription.keys.auth))
+        ok = True
     except ValueError:
         ok = False
     if not ok:

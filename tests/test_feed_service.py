@@ -392,6 +392,17 @@ def test_subscribe_rejects_non_push_hosts(feed, client, endpoint):
     assert r.status_code == 400 and fs.load_subs() == []
 
 
+@pytest.mark.parametrize("p256dh", [
+    webpush.b64u(b"\x04" + b"\x01" * 64),          # 长度对，不在曲线上
+    webpush.b64u(b"\x02" + b"\x01" * 64),          # 不是未压缩格式
+])
+def test_subscribe_rejects_invalid_p256_point(feed, client, p256dh):
+    sub = Phone().subscription()
+    sub["keys"]["p256dh"] = p256dh
+    r = client.post("/api/push/subscribe", json={"subscription": sub}, headers=HDR)
+    assert r.status_code == 400 and fs.load_subs() == []
+
+
 def test_subscribe_accepts_the_real_push_services(feed, client):
     for host in ("web.push.apple.com", "fcm.googleapis.com",
                  "updates.push.services.mozilla.com", "wns2-by3p.notify.windows.com"):

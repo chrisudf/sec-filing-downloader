@@ -48,6 +48,21 @@ def _public_bytes(key: ec.EllipticCurvePublicKey) -> bytes:
                             serialization.PublicFormat.UncompressedPoint)
 
 
+def check_subscription_keys(p256dh: bytes, auth: bytes) -> ec.EllipticCurvePublicKey:
+    """浏览器订阅的两把钥匙：p256dh 必须是曲线上的未压缩 P-256 点，auth 16 字节。
+
+    只看长度不够：65 字节、0x04 开头但不在曲线上的点，存下来以后每次推送都会失败。
+    """
+    if len(p256dh) != 65 or p256dh[0] != 4:
+        raise ValueError("p256dh 不是 65 字节的未压缩 P-256 公钥")
+    if len(auth) != 16:
+        raise ValueError("auth 不是 16 字节")
+    try:
+        return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), p256dh)
+    except ValueError:
+        raise ValueError("p256dh 不在 P-256 曲线上") from None
+
+
 def encrypt(plaintext: bytes, p256dh: bytes, auth: bytes, *,
             as_private: ec.EllipticCurvePrivateKey | None = None,
             salt: bytes | None = None) -> bytes:
@@ -58,13 +73,9 @@ def encrypt(plaintext: bytes, p256dh: bytes, auth: bytes, *,
     """
     if len(plaintext) > MAX_PLAINTEXT:
         raise ValueError(f"推送内容 {len(plaintext)} 字节，超过 {MAX_PLAINTEXT}")
-    if len(p256dh) != 65 or p256dh[0] != 4:
-        raise ValueError("p256dh 不是 65 字节的未压缩 P-256 公钥")
-    if len(auth) != 16:
-        raise ValueError("auth 不是 16 字节")
+    ua_public = check_subscription_keys(p256dh, auth)
     as_private = as_private or ec.generate_private_key(ec.SECP256R1())
     salt = salt or os.urandom(16)
-    ua_public = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), p256dh)
     as_public = _public_bytes(as_private.public_key())
 
     ecdh_secret = as_private.exchange(ec.ECDH(), ua_public)
@@ -83,7 +94,8 @@ def load_private_key(text: str) -> ec.EllipticCurvePrivateKey:
     text = text.strip()
     if "BEGIN" in text:
         key = serialization.load_pem_private_key(text.replace("\\n", "\n").encode(), None)
-        if not isinstance(key, ec.EllipticCurvePrivateKey):
+        if not (isinstance(key, ec.EllipticCurvePrivateKey)
+                and isinstance(key.curve, ec.SECP256R1)):
             raise ValueError("VAPID 私钥必须是 P-256 椭圆曲线密钥")
         return key
     raw = b64u_dec(text)

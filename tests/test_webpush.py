@@ -81,6 +81,7 @@ def test_roundtrip_fresh_keys_and_chinese_payload():
     (b"\x04" + b"\x01" * 63, b"x" * 16),        # 短了一个字节
     (b"\x02" + b"\x01" * 64, b"x" * 16),        # 压缩格式
     (b"\x04" + b"\x01" * 64, b"x" * 15),
+    (b"\x04" + b"\x01" * 64, b"x" * 16),        # 长度对，但不在曲线上
 ])
 def test_bad_subscription_keys_rejected(p256dh, auth):
     with pytest.raises(ValueError):
@@ -138,3 +139,9 @@ def test_private_key_formats():
         serialization.NoEncryption()).decode()
     with pytest.raises(ValueError):
         webpush.load_private_key(rsa_pem)
+    # 别的曲线（P-384）也不行：签名分量 48 字节，塞不进 VAPID 的 32 字节
+    p384_pem = ec.generate_private_key(ec.SECP384R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode()
+    with pytest.raises(ValueError):
+        webpush.load_private_key(p384_pem)
