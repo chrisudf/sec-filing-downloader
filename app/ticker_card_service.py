@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import tomllib
 from datetime import datetime
@@ -53,9 +54,15 @@ def _read_json(p: Path) -> dict | None:
         return None
 
 
+def _js_round(x: float) -> int:
+    """与 JavaScript Math.round 同口径 (x.5 一律进位)。Python round 是银行家舍入,
+    34.5 会得 34, 而 Watchlist 页显示 P35。"""
+    return math.floor(x + 0.5)
+
+
 def _pct(r: float | None) -> str:
     """pe_rank 的 r10/r5/r3 已经是 0-100 的分位 (同 watchlist.js 的 P${Math.round(v)})。"""
-    return f"P{round(r)}" if r is not None else "—"
+    return f"P{_js_round(r)}" if r is not None else "—"
 
 
 # --------------------------------------------------------------------------
@@ -73,15 +80,21 @@ def valuation_block(ticker: str, out_dir: Path | None = None) -> dict | None:
     if row.get("skip"):
         return {"asof": d.get("asof"), "missing": row["skip"]}
     g = row.get("gaap") or {}
-    # 有一次性项时表里用的是还原口径 —— 这里跟表一致
-    one = g.get("onetime") or {}
-    clean = one.get("clean") or {}
+    # 有一次性项时表里整组换成还原口径 (watchlist.js: ot ? ot.clean[k] : gaap[k])。
+    # 还原后转亏 (pe 为 None) 或还原分布缺失时就是空, 不能退回 GAAP 的数
+    one = g.get("onetime")
     fwd = row.get("fwd") or {}
+    if one:
+        clean = one.get("clean") or {}
+        ttm_pe, r10, r3 = one.get("pe"), clean.get("r10"), clean.get("r3")
+    else:
+        ttm_pe, r10, r3 = g.get("pe"), g.get("r10"), g.get("r3")
     return {
         "asof": d.get("asof"), "px_date": row.get("px_date"), "close": row.get("close"),
-        "ttm_pe": one.get("pe") or g.get("pe"),
-        "ttm_clean": bool(one.get("pe")),
-        "r10": clean.get("r10", g.get("r10")), "r3": clean.get("r3", g.get("r3")),
+        "ttm_pe": ttm_pe,
+        "ttm_clean": bool(one),
+        "ttm_loss": bool(one) and ttm_pe is None,
+        "r10": r10, "r3": r3,
         "fy1_pe": fwd.get("fy1_pe"), "fy2_pe": fwd.get("fy2_pe"),
         "fy2_lo": fwd.get("fy2_pe_lo"), "fy2_hi": fwd.get("fy2_pe_hi"),
         "fy_labels": row.get("fy_labels"),
@@ -161,7 +174,7 @@ def scanner_block(ticker: str, scanner_dir: Path | None = None) -> dict | None:
 # --------------------------------------------------------------------------
 
 def holdings_block(ticker: str, ibkr_dir: str | None = None) -> dict | None:
-    """两户合计的正股和这只票的期权; 没配目录 = None (页面不出这一块)。"""
+    """两户合计的正股和这只票的期权; 没配目录 = None (页面显示"没有, 未配置")。"""
     folder = IBKR_DIR if ibkr_dir is None else ibkr_dir
     if not folder:
         return None
@@ -181,12 +194,13 @@ def holdings_block(ticker: str, ibkr_dir: str | None = None) -> dict | None:
                     k = (o["expiry"], float(o["strike"]), o["right"])
                     opts[k] = opts.get(k, 0.0) + float(o["quantity"])
         asof = datetime.fromtimestamp(max(os.path.getmtime(f) for f in files))
+        # 到期日转换也在 try 里: 生成器若留到外面 sorted 才求值, 一个坏日期就是 500
+        options = sorted(
+            [{"expiry": datetime.strptime(e, "%d%b%y").date().isoformat(), "strike": k,
+              "right": r, "qty": q} for (e, k, r), q in opts.items() if q],
+            key=lambda o: (o["expiry"], o["strike"]))
     except (OSError, ValueError, KeyError, TypeError) as e:
         return {"error": f"持仓快照读取失败: {type(e).__name__}"}
-    options = sorted(
-        ({"expiry": datetime.strptime(e, "%d%b%y").date().isoformat(), "strike": k,
-          "right": r, "qty": q} for (e, k, r), q in opts.items() if q),
-        key=lambda o: (o["expiry"], o["strike"]))
     return {"asof": asof.strftime("%Y-%m-%d %H:%M"), "shares": shares or None,
             "avg_cost": (cost / shares) if shares else None, "options": options}
 

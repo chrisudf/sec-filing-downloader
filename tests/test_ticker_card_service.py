@@ -118,3 +118,41 @@ def test_endpoint_validates_ticker(monkeypatch, tmp_path):
     monkeypatch.setattr(tc, "IBKR_DIR", "")
     out = asyncio.run(tc.ticker_card("abc"))
     assert out["ticker"] == "ABC"
+
+
+def test_pct_rounds_like_js():
+    # Python round(34.5) == 34 (银行家舍入); Watchlist 页的 Math.round 给 35
+    assert tc._pct(34.5) == "P35"
+    assert tc._pct(35.5) == "P36"
+    assert tc._pct(34.49) == "P34"
+    assert tc._pct(None) == "—"
+
+
+def _pe_rows(tmp, gaap):
+    d = tmp / "pe2"
+    d.mkdir()
+    (d / "pe_rank_2026-11-28.json").write_text(json.dumps(
+        {"asof": "2026-11-28", "rows": [{"ticker": "ABC", "close": 100.0, "gaap": gaap}]}),
+        encoding="utf-8")
+    return d
+
+
+def test_onetime_never_falls_back_to_gaap(tmp_path):
+    # 还原后转亏: pe 为 None → 不能拿 GAAP 30x 顶上; 还原分布缺失 → 分位为空
+    v = tc.valuation_block("ABC", _pe_rows(tmp_path, {
+        "pe": 30.0, "r10": 40.0, "r3": 20.0, "onetime": {"pe": None, "clean": {}}}))
+    assert v["ttm_pe"] is None and v["ttm_loss"] and v["ttm_clean"]
+    assert v["r10"] is None and v["r3"] is None
+
+
+def test_no_onetime_uses_gaap(tmp_path):
+    v = tc.valuation_block("ABC", _pe_rows(tmp_path, {"pe": 30.0, "r10": 40.0, "r3": 20.0}))
+    assert (v["ttm_pe"], v["r10"], v["r3"], v["ttm_clean"], v["ttm_loss"]) == (30.0, 40.0, 20.0, False, False)
+
+
+def test_bad_option_expiry_is_isolated(tmp_path):
+    (tmp_path / "U1.json").write_text(json.dumps({"options": [
+        {"underlying": "ABC", "expiry": "2026-12-18", "strike": 90.0, "right": "P", "quantity": -1}]}),
+        encoding="utf-8")
+    # 以前是生成器留到 try 外面 sorted 才求值 → 500; 现在归为持仓读取错误
+    assert "读取失败" in tc.holdings_block("ABC", str(tmp_path))["error"]

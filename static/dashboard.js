@@ -764,7 +764,12 @@ function renderTickerCard(d) {
   h.appendChild(tEl("div", "估值取自 Watchlist PE 表，技术面 / 申报取自 watchlist-scanner 最近一份报告，持仓取自 ibkr-portfolio 快照；每行标数据日期", "sub"));
   head.appendChild(h);
   box.appendChild(head);
-  box.appendChild(tEl("div", d.status || "（这只票不在 watchlist 里，下面只有能取到的部分）", "tstatus"));
+  // 顶上一行为空不一定是"不在 watchlist"：PE 文件或 scanner 报告暂时缺失时也会空。
+  // 只有后端明确说了不在表里 / 不在 scanner 里，才这么提示
+  const notListed = (d.valuation && d.valuation.missing) || (d.scanner && d.scanner.missing);
+  box.appendChild(tEl("div", d.status || (notListed
+    ? "（这只票不在 watchlist 里，下面只有能取到的部分）"
+    : "（顶上一行拼不出来：估值或 scanner 数据暂时没有，下面只有能取到的部分）"), "tstatus"));
 
   const v = d.valuation;
   if (v && !v.missing) {
@@ -774,6 +779,7 @@ function renderTickerCard(d) {
       parts.push(tEl("b", `TTM ${tNum(v.ttm_pe)}x`));
       parts.push(`（10 年 P${v.r10 == null ? "—" : Math.round(v.r10)} / 3 年 P${v.r3 == null ? "—" : Math.round(v.r3)}${v.ttm_clean ? "，扣一次性项" : ""}）`);
     }
+    else if (v.ttm_loss) parts.push(tEl("b", "TTM 扣一次性项后亏损"));
     if (v.fy1_pe != null) parts.push(` · 本财年 ${tNum(v.fy1_pe)}x`);
     if (v.fy2_pe != null) {
       parts.push(" · ");
@@ -784,6 +790,8 @@ function renderTickerCard(d) {
     box.appendChild(tRow("估值", parts, `PE 表 ${v.asof || ""}，收盘 ${v.px_date || ""}`));
   } else if (v && v.missing) {
     box.appendChild(tRow("估值", [v.missing], v.asof ? `PE 表 ${v.asof}` : ""));
+  } else {
+    box.appendChild(tRow("估值", ["没有（找不到 Watchlist PE 结果文件）"]));
   }
 
   const s = d.scanner;
@@ -797,8 +805,9 @@ function renderTickerCard(d) {
     if (s.zone) zone.push(` · 价值区 ${s.zone[0]}–${s.zone[1]}`);
     if (s.zone && s.zone_dist_pct != null) zone.push(s.below_floor ? "，已破下沿" : (s.zone_dist_pct > 0 ? `，在上沿上方 ${tSign(s.zone_dist_pct)}` : "，在区内"));
     if (s.has_ticket) zone.push(" · 报告里有期权票");
-    box.appendChild(tRow("状态", zone));
-    box.appendChild(tRow("日程", [`财报 ${s.earnings || "未公布 / 没取到"} · 除息 ${s.exdiv || "未公布"}`]));
+    // 状态 / 日程 / 申报 / 内部人都来自同一份 scanner 报告，每行都标报告时间
+    box.appendChild(tRow("状态", zone, when));
+    box.appendChild(tRow("日程", [`财报 ${s.earnings || "未公布 / 没取到"} · 除息 ${s.exdiv || "未公布"}`], when));
     const evs = [];
     if (s.events_error) evs.push(tEl("span", `取数失败：${s.events_error}`, "tev"));
     for (const e of s.events || []) {
@@ -814,14 +823,16 @@ function renderTickerCard(d) {
       evs.push(line);
     }
     if (!evs.length) evs.push("近 7 天没有要列的 8-K / 增发");
-    box.appendChild(tRow("SEC 申报", evs, "近 7 天"));
+    box.appendChild(tRow("SEC 申报", evs, `近 7 天 · ${when}`));
     if (s.insider) {
       const i = s.insider;
-      box.appendChild(tRow("内部人", [`近 ${i.window_days} 天公开市场买入 ${i.n_buyers} 人 ${i.n} 笔 ≈ ${fmtUSD(i.value)}，均价 ${tNum(i.avg_price, 2)}${i.cluster ? " · 多人买入" : ""}`]));
+      box.appendChild(tRow("内部人", [`近 ${i.window_days} 天公开市场买入 ${i.n_buyers} 人 ${i.n} 笔 ≈ ${fmtUSD(i.value)}，均价 ${tNum(i.avg_price, 2)}${i.cluster ? " · 多人买入" : ""}`], when));
     }
     if ((s.notes || []).length) box.appendChild(tRow("提示", s.notes.slice(0, 3).map((n) => tEl("span", n, "tev"))));
   } else if (s && s.missing) {
     box.appendChild(tRow("scanner", [s.missing], when));
+  } else {
+    box.appendChild(tRow("scanner", ["没有（找不到 latest-open / latest-close 报告）"]));
   }
 
   const hd = d.holdings;
@@ -835,6 +846,8 @@ function renderTickerCard(d) {
     }
     if (!parts.length) parts.push("没有持仓");
     box.appendChild(tRow("持仓", parts, `两户合计，快照 ${hd.asof}`));
+  } else {
+    box.appendChild(tRow("持仓", ["没有（未配置持仓快照目录 IBKR_DIR）"]));
   }
   box.style.display = "";
 }
