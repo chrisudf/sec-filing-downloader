@@ -907,8 +907,11 @@ function renderVP(vp) {
     col.appendChild(tEl("div", `价值区 ${tNum(p.val, 2)}–${tNum(p.vah, 2)}，收盘在${VP_POS[p.position] || "—"}`, "vps"));
     const n = p.shares.length, step = (p.high - p.low) / n;
     const mx = Math.max(...p.shares);
-    const poc = p.shares.indexOf(mx);
-    const at = Math.min(n - 1, Math.max(0, Math.floor((p.close - p.low) / step)));
+    // POC 档按 scanner 给的 poc 价反推，不用 shares 里取最大：shares 已四舍五入到 5 位，
+    // 并列时 indexOf 会挑到更低的档
+    const row = (x) => Math.min(n - 1, Math.max(0, Math.floor((x - p.low) / step)));
+    const poc = row(p.poc);
+    const at = row(p.close);
     col.appendChild(tEl("div", tNum(p.high, 2), "vpax"));
     const bars = tEl("div", null, "vpbars");
     for (let i = n - 1; i >= 0; i--) {
