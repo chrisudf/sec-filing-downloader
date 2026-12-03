@@ -20,7 +20,14 @@
     GET    /api/m/insider/{ticker}      内部人交易明细（Form 4，近一年；首次约 10-60 秒）
     GET    /api/m/offering/{ticker}     最近一次定价增发和 ATM 额度（一句话 + 明细）
 
-登录：请求头 Authorization: Bearer <token>，token 用 `python -m app.mobile_store` 发。
+    POST   /api/m/auth/register         用邀请码注册 {"invite", "username", "password"} -> {"token", "user"}
+    POST   /api/m/auth/login            密码登录 {"username", "password"} -> {"token", "user"}
+    POST   /api/m/auth/logout           作废当前这个 token
+    POST   /api/m/me/password           改密码 {"old", "new"}，别的设备要重新登录
+    POST   /api/m/me/delete             删除账号 {"password"}：这个人的所有数据一并删掉
+
+登录：请求头 Authorization: Bearer <token>。token 要么用 `python -m app.mobile_store` 发，
+要么来自上面的注册 / 密码登录（auth 开头的两个不用带 token）。
 站点前面的 Caddy basic_auth 要对 /api/m/* 放行（一个请求只能带一个 Authorization）。
 
 前面这些只读 scanner 和 PE 批量表已经落盘的文件，不联网；只有最后两个财务接口会去 SEC 取数
@@ -67,7 +74,8 @@ def current_user(authorization: str | None = Header(default=None)) -> dict:
     user = store.user_for_token(token.strip()) if scheme.lower() == "bearer" else None
     if user is None:
         raise edgar.EdgarError(401, "未登录或 token 无效")
-    return user
+    # 当前这个 token 留着：退出登录、改密码要知道是哪一个。不会出现在任何返回里
+    return {**user, "token": token.strip()}
 
 
 def _defaults_allowed(user: dict) -> bool:
@@ -374,11 +382,88 @@ class DeviceBody(BaseModel):
     platform: str
 
 
+def _public_user(user: dict) -> dict:
+    return {"name": user["name"], "is_owner": user["is_owner"],
+            "has_password": store.has_password(user["id"])}
+
+
 @router.get("/me")
 def me(user: dict = Depends(current_user)):
     ctx = _Ctx(user)
-    return {"user": {"name": user["name"], "is_owner": user["is_owner"]},
+    return {"user": _public_user(user),
             "scan": _scan_meta(ctx.scan), "default_zones": ctx.allow_default}
+
+
+# --------------------------------------------------------------------------
+# 账号：邀请码注册、密码登录、改密码、退出、删号
+# --------------------------------------------------------------------------
+
+class RegisterBody(BaseModel):
+    invite: str
+    username: str
+    password: str
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+class PasswordBody(BaseModel):
+    old: str
+    new: str
+
+
+class DeleteBody(BaseModel):
+    password: str
+
+
+def _account_error(e: store.AccountError) -> edgar.EdgarError:
+    return edgar.EdgarError(429 if e.locked else 400, str(e))
+
+
+@router.post("/auth/register")
+def register(body: RegisterBody):
+    try:
+        uid, token = store.register(body.invite, body.username, body.password)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    user = {"id": uid, "name": store.normalize_name(body.username), "is_owner": False}
+    return {"token": token, "user": _public_user(user)}
+
+
+@router.post("/auth/login")
+def login(body: LoginBody):
+    try:
+        user, token = store.login(body.username, body.password)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    return {"token": token, "user": _public_user(user)}
+
+
+@router.post("/auth/logout")
+def logout(user: dict = Depends(current_user)):
+    store.revoke_token(user["token"])
+    return {"ok": True}
+
+
+@router.post("/me/password")
+def change_password(body: PasswordBody, user: dict = Depends(current_user)):
+    try:
+        store.change_password(user["id"], body.old, body.new, keep_token=user["token"])
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    return {"ok": True}
+
+
+@router.post("/me/delete")
+def delete_account(body: DeleteBody, user: dict = Depends(current_user)):
+    """POST 而不是 DELETE：要带密码，DELETE 带请求体有的代理会丢。"""
+    try:
+        store.delete_account(user["id"], body.password)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    return {"ok": True}
 
 
 @router.get("/me/watchlist")

@@ -30,21 +30,53 @@
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
 | GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒） |
 
-请求头带 `Authorization: Bearer <token>`，没有或不对一律 401。
+请求头带 `Authorization: Bearer <token>`，没有或不对一律 401（注册和密码登录两个接口除外）。
 
-## 用户和 token
+账号相关：
 
-没有注册接口。在服务器上用命令行建（容器里就是 `docker compose exec sec-downloader ...`）：
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/m/auth/register` | 用邀请码注册 `{"invite", "username", "password"}` → `{"token", "user"}` |
+| POST | `/api/m/auth/login` | 密码登录 `{"username", "password"}` → `{"token", "user"}` |
+| POST | `/api/m/auth/logout` | 作废当前这个 token |
+| POST | `/api/m/me/password` | 改密码 `{"old", "new"}`；别的设备的 token 一并作废 |
+| POST | `/api/m/me/delete` | 删除账号 `{"password"}`；这个人的所有数据一并删掉 |
+
+## 用户、token 和密码
+
+两种进门方式，可以并存：
+
+**自己用**：在服务器上用命令行建用户、发 token，app 里选「用 token」登录。
+
+**给别人用**：发一个邀请码，对方在 app 里用邀请码注册、自己设用户名和密码，之后用密码登录。
 
 ```bash
 python -m app.mobile_store add-user alice --owner   # 打印一次 token，之后查不回来
 python -m app.mobile_store new-token alice          # 再发一个
 python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
+python -m app.mobile_store set-password alice       # 给命令行建的用户设密码（从终端读，不回显）
+python -m app.mobile_store add-invite 给朋友      # 发一个邀请码：一次性，30 天内有效
+python -m app.mobile_store list-invites
 python -m app.mobile_store list-users
 ```
 
-库里只存 token 的 SHA-256。库文件默认在 `jobs/mobile/mobile.db`（compose 里 `jobs` 是持久卷），
-可以用环境变量 `MOBILE_DB` 改。
+（容器里就是 `docker compose exec sec-downloader python -m app.mobile_store ...`。）
+
+规则：
+
+- 用户名 3–32 位，字母、数字和 `. _ -`，不分大小写。密码 8–200 位，不强求大小写和符号。
+- token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐）。
+- 每登录一次发一个新 token（一台设备一个）。退出登录作废当前这一个；改密码作废别的设备的。
+- 同一个用户名密码连错 5 次，锁 15 分钟（锁着的时候密码对也不行）。用户名不存在和密码不对
+  回同一句话，邀请码不存在 / 用过 / 过期也回同一句话。
+- 删号要再输一次密码，删掉这个人的名单、价值区、设备、通知设置和推送记账。命令行建的、
+  没设过密码的账号不能在 app 里删。
+
+为什么是邀请码而不是开放注册：现在没有邮箱验证、没有找回密码，开放注册等于谁都能来占服务器
+的 SEC 配额。忘了密码只能由管理员 `set-password` 重设。真要上架面向公众，还得补邮箱验证和
+找回密码（要接发信服务），那时再把注册放开。
+
+库文件默认在 `jobs/mobile/mobile.db`（compose 里 `jobs` 是持久卷），可以用环境变量 `MOBILE_DB` 改。
 
 ## 名单和价值区的规则
 
@@ -131,4 +163,4 @@ handle {
 
 - 动态不存历史，换一份扫描就换一批。
 - 用户自己填的价值区没有「上一次的位置」可比，所以「进入价值区」这类事件只有默认区间能报。
-- 没有注册，没有限流（token 是 32 字节随机数，暴力猜不现实，但上架前要加限流）。
+- 没有邮箱验证和找回密码；接口整体没有限流（密码登录有按用户名的连错锁定）。

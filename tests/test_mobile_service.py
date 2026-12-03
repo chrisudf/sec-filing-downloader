@@ -230,7 +230,7 @@ def test_requires_bearer_token(env):
             assert client.get(path, headers=headers).status_code == 401
     r = client.get("/api/m/me", headers=login("alice", owner=True))
     assert r.status_code == 200
-    assert r.json()["user"] == {"name": "alice", "is_owner": True}
+    assert r.json()["user"] == {"name": "alice", "is_owner": True, "has_password": False}
     assert r.json()["scan"]["regime"]["stage_label"] == "倒挂解除窗口"
 
 
