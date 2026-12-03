@@ -171,6 +171,30 @@ def company_name(ticker: str) -> str | None:
     return (entry or {}).get("title") or None
 
 
+def merge_pe(main: dict | None, extra: dict | None) -> dict | None:
+    """主表 + 手机用户自己加的票的那份 -> 一张表。同一个代码两边都有时以主表为准；
+    并进来的行各自带上那份文件的日期（两份不一定是同一天算的）。"""
+    if not extra:
+        return main
+    have = {r.get("ticker") for r in (main or {}).get("rows", [])}
+    added = [{**r, "asof": extra.get("asof")} for r in extra.get("rows", [])
+             if r.get("ticker") not in have]
+    if not main:
+        return {"asof": extra.get("asof"), "rows": added}
+    return {**main, "rows": list(main.get("rows", [])) + added}
+
+
+# 网页上那句「不在 watchlist PE 表里」是给看得到那张表的人说的；手机上的用户不知道有这张表
+PE_NOT_YET = "还没算过这只票的 PE。PE 每周更新一次，新加的票要等下一次。"
+
+
+def valuation(pe: dict | None, ticker: str) -> dict | None:
+    v = tc.valuation_from(pe, ticker)
+    if v and v.get("missing") == tc.NOT_IN_TABLE:
+        return {**v, "missing": PE_NOT_YET}
+    return v
+
+
 class Shared:
     """和用户无关的输入：scanner 配置、最近一份扫描、PE 批量表。各读一次，
     推送轮询时多个用户共用一份。"""
@@ -185,7 +209,8 @@ class Shared:
                         for key in ("extra_results", "results")
                         for r in (self.scan or {}).get(key) or []}
         f = pe_rank_service.latest_file(pe_dir)
-        self.pe = tc._read_json(f) if f else None
+        x = pe_rank_service.latest_extra_file(pe_dir)
+        self.pe = merge_pe(tc._read_json(f) if f else None, tc._read_json(x) if x else None)
 
 
 class _Ctx:
@@ -223,7 +248,7 @@ class _Ctx:
         state = (user_state(res.get("state"), res.get("prev_state"), close, zone,
                             self.near_pct(ticker)) if res else None)
         pos = zone_pos(close, zone)
-        v = tc.valuation_from(self.pe, ticker)
+        v = valuation(self.pe, ticker)
         has_pe = bool(v) and not v.get("missing")
         return {
             "ticker": ticker,
@@ -355,8 +380,10 @@ def feed_items(ctx: _Ctx) -> list[dict]:
 def card(ctx: _Ctx, ticker: str) -> dict:
     res = ctx.results.get(ticker)
     tech = (res or {}).get("tech") or {}
-    s = tc.scanner_block(ticker, ctx.sdir) if res else None
-    v = tc.valuation_from(ctx.pe, ticker)
+    # 申报和内部人直接从这只票的结果里取：手机用户自己加的票在 extra_results 里，
+    # scanner_block 只认主名单的 results
+    ev = tc.events_block(res) if res else {}
+    v = valuation(ctx.pe, ticker)
     return {
         "ticker": ticker,
         "scan": _scan_meta(ctx.scan),
@@ -368,11 +395,10 @@ def card(ctx: _Ctx, ticker: str) -> dict:
         "tech": ({k: tech.get(k) for k in ("sma20", "sma200", "vs_sma20_pct", "vs_sma200_pct",
                                             "from_52w_high_pct")} if res else None),
         "valuation": v,
-        "events": (s or {}).get("events") or [],
-        "events_error": (s or {}).get("events_error"),
-        "insider": (s or {}).get("insider"),
-        # 额外的票不在 scanner_block 认的 results 里，成交量分布直接从它的行情块里取
-        "vp": (s or {}).get("vp") or tc._vp(tech.get("vp")),
+        "events": ev.get("events") or [],
+        "events_error": ev.get("events_error"),
+        "insider": ev.get("insider"),
+        "vp": tc._vp(tech.get("vp")),
     }
 
 
