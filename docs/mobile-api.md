@@ -4,7 +4,12 @@
 `app/mobile_service.py`（路由）、`app/mobile_view.py`（按用户的价值区重贴状态，纯函数）、
 `app/mobile_store.py`（用户、token、各自的名单和价值区，SQLite）。
 
-只读 scanner 和 PE 批量表已经落盘的文件，不联网。
+除最后两个财务接口外，只读 scanner 和 PE 批量表已经落盘的文件，不联网。
+
+财务接口会去 SEC 取数，和网页端 `/api/financials`、`/api/segments` 共用同一份缓存和同一套口径
+（`financials_service._reshape`、`segments_service.segments`），这里只裁掉手机用不到的字段、
+加上登录。口径要改就改那两个服务，手机和网页一起变。只有年度数据的外国发行人按季度要会回
+404 + `code: "annual_only"`，app 收到后自动改要年度。
 
 ## 接口
 
@@ -22,6 +27,8 @@
 | PUT | `/api/m/me/notify` | 改类别开关，只改给了的项 `{"calendar": true}` |
 | PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}` |
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
+| GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
+| GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒） |
 
 请求头带 `Authorization: Bearer <token>`，没有或不对一律 401。
 

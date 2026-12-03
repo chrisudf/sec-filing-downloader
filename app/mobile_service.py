@@ -13,11 +13,15 @@
     PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..}
     PUT    /api/m/me/devices            登记这台设备 {"token": "ExponentPushToken[..]", "platform": "ios"}
     DELETE /api/m/me/devices/{token}    注销这台设备（退出登录时调）
+    GET    /api/m/financials/{ticker}   财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务
+    GET    /api/m/segments/{ticker}     分部营收（首次要逐份解析申报，约 10-60 秒）
 
 登录：请求头 Authorization: Bearer <token>，token 用 `python -m app.mobile_store` 发。
 站点前面的 Caddy basic_auth 要对 /api/m/* 放行（一个请求只能带一个 Authorization）。
 
-只读 scanner 和 PE 批量表已经落盘的文件，不联网。字段按白名单取：scanner 结果里的
+前面这些只读 scanner 和 PE 批量表已经落盘的文件，不联网；只有最后两个财务接口会去 SEC 取数
+（和网页端 /api/financials、/api/segments 共用同一份缓存和同一套口径，这里只是裁掉手机用不到的
+字段、加上登录）。字段按白名单取：scanner 结果里的
 notes / csp / leap / spread / ladder / rr25 / optflow 都不往外给 —— 手机端不出期权票，
 也不显示持仓。
 
@@ -31,12 +35,13 @@ import tomllib
 from datetime import date, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Query
 from pydantic import BaseModel
 
-from . import edgar, mobile_store as store, pe_rank_service
+from . import edgar, financials_service, mobile_store as store, pe_rank_service
+from . import segments_service
 from . import ticker_card_service as tc
-from .common import validate_ticker
+from .common import FREQ_PATTERN, YEARS_MAX, YEARS_MIN, validate_ticker
 from .mobile_view import (NEAR_PCT_DEFAULT, RIGHT_SIDE, ZONE_STATES, base_state,
                           effective_zone, user_state, valid_zone, zone_pos)
 
@@ -425,3 +430,81 @@ def put_device(body: DeviceBody, user: dict = Depends(current_user)):
 def delete_device(token: str, user: dict = Depends(current_user)):
     store.remove_device(token, uid=user["id"])
     return _notify(user)
+
+
+# --------------------------------------------------------------------------
+# 财务图表：口径全在 financials_service / segments_service，这里只裁字段
+# --------------------------------------------------------------------------
+
+def trim_financials(d: dict) -> dict:
+    """网页端那份 payload -> 手机五张图要的几列。纯函数。
+
+    TTM 四个数在这里取好：手机上只当大数字显示，不需要网页端那些注记字段。"""
+    inc, cf, bal, ttm = d["income"], d["cashflow"], d["balance"], d.get("ttm") or {}
+    bank = bool(d.get("bank_format"))
+
+    def tv(name):
+        return (ttm.get(name) or {}).get("value")
+
+    ocf, capex = tv("cfo"), tv("capex")
+    notes = []
+    if d.get("warning"):
+        notes.append(d["warning"])
+    fx = d.get("fx")
+    if fx:
+        notes.append(f"原始申报币种 {fx.get('currency')}，按 {fx.get('asof') or '取数时'} 的汇率"
+                     f"统一折成美元；柱子的涨跌是本币口径，不含汇率变动")
+    sup = d.get("supplement")
+    if sup:
+        notes.append(f"{sup.get('label')} 这一期取自 {sup.get('form')} 申报原文（SEC 汇总接口还没收录）")
+    if d.get("gaps"):
+        notes.append("这家公司的申报里没有：" + "、".join(d["gaps"]))
+    if bank:
+        notes.append("银行格式报表：没有毛利；经营现金流含贷款发放，不算自由现金流")
+    return {
+        "ticker": d["ticker"], "name": d.get("name") or "", "freq": d["freq"],
+        "years": d["years"], "periods": d["periods"], "bank_format": bank,
+        "taxonomy": d.get("taxonomy"), "adr_ratio": d.get("adr_ratio"),
+        "income": {"revenue": inc["revenue"], "op_income": inc["op_income"],
+                   "net_income": inc["net_income"], "eps_diluted": inc["eps_diluted"],
+                   "margins": inc["margins"]},
+        "cashflow": {"ocf": cf["ocf"], "fcf": None if bank else cf["fcf"],
+                     "buyback": cf["buyback"], "dividends": cf["dividends"]},
+        "balance": {"cash": bal["cash"], "securities": bal["securities"],
+                    "total_debt": bal["total_debt"]},
+        "ttm": {"revenue": tv("revenue"), "net_income": tv("net_income"),
+                "fcf": (ocf - capex) if not bank and ocf is not None and capex is not None
+                else None,
+                "eps_diluted": tv("eps_diluted")},
+        "notes": notes,
+    }
+
+
+def trim_segments(d: dict) -> dict:
+    """分部营收只留画堆叠柱要的；客户集中度手机上先不做。纯函数。"""
+    keep = ("key", "label", "periods", "members", "series", "other", "total")
+    return {"ticker": d["ticker"], "name": d.get("name") or "", "freq": d["freq"],
+            "axes": [{k: a.get(k) for k in keep} for a in d.get("axes") or []],
+            "warning": d.get("warning")}
+
+
+@router.get("/financials/{ticker}")
+async def m_financials(
+    ticker: str,
+    freq: str = Query(default="quarterly", pattern=FREQ_PATTERN),
+    years: int = Query(default=3, ge=YEARS_MIN, le=YEARS_MAX),
+    user: dict = Depends(current_user),
+):
+    ticker = validate_ticker(ticker)
+    facts, info = await financials_service._facts_and_info(ticker, edgar.contact_email())
+    return trim_financials(financials_service._reshape(facts, info, freq, years))
+
+
+@router.get("/segments/{ticker}")
+async def m_segments(
+    ticker: str,
+    freq: str = Query(default="quarterly", pattern=FREQ_PATTERN),
+    years: int = Query(default=3, ge=YEARS_MIN, le=YEARS_MAX),
+    user: dict = Depends(current_user),
+):
+    return trim_segments(await segments_service.segments(validate_ticker(ticker), freq, years))
