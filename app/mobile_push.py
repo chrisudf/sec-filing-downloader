@@ -24,8 +24,12 @@
 比的始终是「上一次记账」和「最新一份扫描」，攒下来的事合在一条里。没事可推的扫描照常记账。
 
 发送走 Expo 推送服务（https://docs.expo.dev/push-notifications/sending-notifications/）。
-推送内容（代码和事件标题）会经过 Expo 的服务器。没查回执（receipts）：只处理发送当下
-返回的错误，其中 DeviceNotRegistered 的设备直接删掉。
+推送内容（代码和事件标题）会经过 Expo 的服务器。
+
+送达分两步确认。发送当下 Expo 回一张「收下了」的回执单（ticket），这只代表 Expo 收到；
+真正交给苹果 / 谷歌的结果要过一阵才有，得拿回执单的 id 去查（receipt）。所以每轮结束后
+再查一次发出去满 RECEIPT_DELAY 的那些：查出设备已失效的删掉，别的错记日志。Expo 只留
+24 小时，过期没查到的就不查了。
 """
 from __future__ import annotations
 
@@ -47,7 +51,11 @@ from .mobile_view import RIGHT_SIDE, ZONE_STATES
 log = logging.getLogger("mobile_push")
 
 EXPO_URL = "https://exp.host/--/api/v2/push/send"
+RECEIPTS_URL = "https://exp.host/--/api/v2/push/getReceipts"
 BATCH = 100                 # Expo 一次请求最多 100 条
+RECEIPT_BATCH = 1000        # 查回执一次最多 1000 个 id
+RECEIPT_DELAY = 15 * 60     # Expo 建议发出后约 15 分钟再查
+RECEIPT_KEEP = 24 * 3600    # Expo 只保留 24 小时
 CALENDAR_DAYS = 2           # 财报 / 除息提前这么多天提醒
 DIGEST_LINES = 4            # 一条通知里最多列几件事
 TIER_ORDER = {"urgent": 0, "important": 1, "headline": 2}
@@ -196,25 +204,34 @@ def digest(events: list[dict], scan: dict) -> dict:
 # 发送
 # --------------------------------------------------------------------------
 
-async def _post(messages: list[dict]) -> tuple[int, dict]:
+async def _post_json(url: str, payload) -> tuple[int, dict]:
     headers = {"accept": "application/json", "content-type": "application/json"}
     token = os.environ.get("EXPO_ACCESS_TOKEN", "").strip()
     if token:                            # 只有在 Expo 后台开了 enhanced push security 才需要
         headers["authorization"] = f"Bearer {token}"
     async with httpx.AsyncClient(timeout=15) as client:
-        r = await client.post(EXPO_URL, json=messages, headers=headers)
+        r = await client.post(url, json=payload, headers=headers)
     try:
         return r.status_code, r.json()
     except ValueError:
         return r.status_code, {}
 
 
+async def _post(messages: list[dict]) -> tuple[int, dict]:
+    return await _post_json(EXPO_URL, messages)
+
+
+async def _post_receipts(ids: list[str]) -> tuple[int, dict]:
+    return await _post_json(RECEIPTS_URL, {"ids": ids})
+
+
 async def send(messages: list[dict], post=_post) -> dict:
-    """发一批。返回 {"retry": 整批稍后重试吗, "dead": [失效的 token], "errors": [说明]}。
+    """发一批。返回 {"retry": 整批稍后重试吗, "dead": [失效的 token], "errors": [说明],
+    "tickets": [(回执 id, token)]}。
 
     retry 只在「这次根本没送到 Expo」时为 True（网络不通 / 429 / 5xx）；Expo 明确拒绝的
     （别的 4xx）和单条失败不重试 —— 重试只会再失败一遍。"""
-    out = {"retry": False, "dead": [], "errors": []}
+    out = {"retry": False, "dead": [], "errors": [], "tickets": []}
     for start in range(0, len(messages), BATCH):
         chunk = messages[start:start + BATCH]
         try:
@@ -236,6 +253,8 @@ async def send(messages: list[dict], post=_post) -> dict:
             tickets = [tickets] if isinstance(tickets, dict) else []
         for msg, ticket in zip(chunk, tickets):      # 回执和消息同序
             if ticket.get("status") == "ok":
+                if ticket.get("id"):
+                    out["tickets"].append((ticket["id"], msg["to"]))
                 continue
             code = (ticket.get("details") or {}).get("error")
             if code == "DeviceNotRegistered":
@@ -282,6 +301,8 @@ async def tick(post=_post, now: datetime | None = None) -> int:
                     await asyncio.to_thread(store.remove_device, token)
                 for err in result["errors"]:
                     log.warning("推送给 %s: %s", user["name"], err)
+                if result["tickets"]:
+                    await asyncio.to_thread(store.add_tickets, result["tickets"], now.timestamp())
                 if result["retry"]:
                     continue            # 不记账，下一轮整份重来
                 sent += len(messages) - len(result["dead"])
@@ -291,12 +312,57 @@ async def tick(post=_post, now: datetime | None = None) -> int:
     return sent
 
 
+async def check_receipts(post=_post_receipts, now: datetime | None = None) -> dict:
+    """查发出去满 RECEIPT_DELAY 的通知的回执。返回 {"checked", "ok", "dead": [token], "errors": [说明]}。
+
+    回执里没有的 id 是 Expo 还没出结果，留着下轮再查；发出去超过 RECEIPT_KEEP 的不再查。
+    请求本身失败（网络、429、5xx）这一轮什么都不动。"""
+    now = now or datetime.now(timezone.utc)
+    ts = now.timestamp()
+    out = {"checked": 0, "ok": 0, "dead": [], "errors": []}
+    due = await asyncio.to_thread(store.due_tickets, ts - RECEIPT_DELAY, RECEIPT_BATCH)
+    if due:
+        try:
+            status, body = await post(list(due))
+        except (httpx.HTTPError, OSError) as e:
+            out["errors"].append(f"连不上推送服务: {type(e).__name__}")
+            return out
+        if status != 200 or not isinstance(body.get("data"), dict):
+            out["errors"].append(f"查回执失败 ({status})")
+            return out
+        done = []
+        for tid, receipt in body["data"].items():
+            if tid not in due:
+                continue
+            done.append(tid)
+            out["checked"] += 1
+            if receipt.get("status") == "ok":
+                out["ok"] += 1
+                continue
+            code = (receipt.get("details") or {}).get("error")
+            if code == "DeviceNotRegistered":
+                out["dead"].append(due[tid])
+            else:
+                out["errors"].append(f"{code or '未知错误'}: {receipt.get('message')}")
+        for token in out["dead"]:
+            await asyncio.to_thread(store.remove_device, token)
+        await asyncio.to_thread(store.drop_tickets, done)
+    await asyncio.to_thread(lambda: store.drop_tickets([], older_than=ts - RECEIPT_KEEP))
+    return out
+
+
 async def run_forever(interval: float) -> None:
     while True:
         try:
             await tick()
         except Exception:  # noqa: BLE001 —— 轮询不能因为一轮出错就停
             log.exception("推送轮询这一轮失败")
+        try:
+            receipts = await check_receipts()
+            for err in receipts["errors"]:
+                log.warning("推送回执: %s", err)
+        except Exception:  # noqa: BLE001
+            log.exception("查推送回执失败")
         await asyncio.sleep(interval)
 
 

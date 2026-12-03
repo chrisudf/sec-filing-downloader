@@ -86,6 +86,12 @@ CREATE TABLE IF NOT EXISTS push_snapshot (
     zone_where TEXT,
     PRIMARY KEY (user_id, ticker)
 );
+-- 发出去、还没查回执的通知。Expo 收下只代表它收到了，送没送到手机要过一阵查回执
+CREATE TABLE IF NOT EXISTS push_tickets (
+    id    TEXT PRIMARY KEY,
+    token TEXT NOT NULL,
+    sent  REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS push_seen (
     user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     event_id TEXT NOT NULL,
@@ -366,6 +372,29 @@ def save_push_state(uid: int, *, cursor: str, snapshot: dict[str, dict] | None,
             con.executemany(
                 "INSERT INTO push_snapshot (user_id, ticker, state, zone_where) VALUES (?, ?, ?, ?)",
                 [(uid, t, v.get("state"), v.get("where")) for t, v in snapshot.items()])
+
+
+def add_tickets(tickets: list[tuple[str, str]], sent: float, *, path: Path | None = None) -> None:
+    """记下这批通知的 (回执 id, 设备 token)，等会儿查回执。"""
+    with connect(path) as con:
+        con.executemany("INSERT OR IGNORE INTO push_tickets (id, token, sent) VALUES (?, ?, ?)",
+                        [(tid, token, sent) for tid, token in tickets])
+
+
+def due_tickets(before: float, limit: int, *, path: Path | None = None) -> dict[str, str]:
+    """sent 早于 before 的 {回执 id: 设备 token}，最老的在前。"""
+    with connect(path) as con:
+        rows = con.execute("SELECT id, token FROM push_tickets WHERE sent <= ? "
+                           "ORDER BY sent LIMIT ?", (before, limit)).fetchall()
+    return {r["id"]: r["token"] for r in rows}
+
+
+def drop_tickets(ids, *, older_than: float | None = None, path: Path | None = None) -> None:
+    """查过的删掉；older_than 给了就顺手清掉早于它的（Expo 只留 24 小时，再查也查不到）。"""
+    with connect(path) as con:
+        con.executemany("DELETE FROM push_tickets WHERE id = ?", [(i,) for i in ids])
+        if older_than is not None:
+            con.execute("DELETE FROM push_tickets WHERE sent < ?", (older_than,))
 
 
 def set_snapshot_row(uid: int, ticker: str, row: dict | None, *,

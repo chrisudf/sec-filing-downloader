@@ -31,6 +31,7 @@ class FakeExpo:
 
     def __init__(self):
         self.calls: list[list[dict]] = []
+        self.n = 0
         self.status = 200
         self.errors: dict[str, str] = {}
         self.exc: Exception | None = None
@@ -41,9 +42,12 @@ class FakeExpo:
             raise self.exc
         if self.status != 200:
             return self.status, {"errors": [{"code": "X", "message": "x"}]}
+        self.n += len(messages)
         return 200, {"data": [
             {"status": "error", "message": "m", "details": {"error": self.errors[m["to"]]}}
-            if m["to"] in self.errors else {"status": "ok", "id": "t"} for m in messages]}
+            if m["to"] in self.errors
+            else {"status": "ok", "id": f"ticket-{self.n - len(messages) + i}"}
+            for i, m in enumerate(messages)]}
 
     @property
     def sent(self) -> list[dict]:
@@ -401,7 +405,8 @@ def test_batches_of_100():
     messages = [{"to": f"ExponentPushToken[t{i}]", "title": "t", "body": "b"} for i in range(250)]
     result = asyncio.run(push.send(messages, expo))
     assert [len(c) for c in expo.calls] == [100, 100, 50]
-    assert result == {"retry": False, "dead": [], "errors": []}
+    assert result["retry"] is False and result["dead"] == [] and result["errors"] == []
+    assert len(result["tickets"]) == 250 and result["tickets"][0] == ("ticket-0", "ExponentPushToken[t0]")
 
 
 # --------------------------------------------------------------------------
@@ -518,3 +523,89 @@ def test_quiet_hours_do_not_stall_eventless_scans_or_other_users(phone):
     assert [m["to"] for m in expo.sent] == [TOKEN_B]
     assert _tick(expo, _utc("21:30", "2026-12-02")) == 1
     assert [m["to"] for m in expo.sent] == [TOKEN_B, TOKEN_A]
+
+
+
+# --------------------------------------------------------------------------
+# 回执：发出去之后过一阵再查，才知道有没有交到手机上
+# --------------------------------------------------------------------------
+
+class FakeReceipts:
+    def __init__(self, data=None, status=200, exc=None):
+        self.data, self.status, self.exc = data or {}, status, exc
+        self.calls: list[list[str]] = []
+
+    async def __call__(self, ids):
+        self.calls.append(list(ids))
+        if self.exc:
+            raise self.exc
+        return self.status, {"data": {i: self.data[i] for i in ids if i in self.data}}
+
+
+def _receipts(fake, now):
+    return asyncio.run(push.check_receipts(post=fake, now=now))
+
+
+def _sent_one(phone):
+    """发出一条通知（08:00 UTC），返回 (回执 id, 假的发送端)。"""
+    _, _, sdir, expo = phone
+    _one_event(sdir)
+    assert _tick(expo, _utc("08:00")) == 1
+    (tid,) = store.due_tickets(_utc("09:00").timestamp(), 10)
+    return tid, expo
+
+
+def test_receipts_wait_fifteen_minutes(phone):
+    tid, _ = _sent_one(phone)
+    fake = FakeReceipts({tid: {"status": "ok"}})
+    assert _receipts(fake, _utc("08:14"))["checked"] == 0 and fake.calls == []     # 还没到
+    r = _receipts(fake, _utc("08:15"))
+    assert r == {"checked": 1, "ok": 1, "dead": [], "errors": []} and fake.calls == [[tid]]
+    assert _receipts(fake, _utc("08:30"))["checked"] == 0 and len(fake.calls) == 1  # 查过的不再查
+    assert [d["token"] for d in store.get_devices(1)] == [TOKEN_A]
+
+
+def test_receipt_says_device_is_gone(phone):
+    # 发的时候 Expo 收下了，交给苹果时才发现设备已经卸载
+    tid, _ = _sent_one(phone)
+    fake = FakeReceipts({tid: {"status": "error", "message": "gone",
+                               "details": {"error": "DeviceNotRegistered"}}})
+    r = _receipts(fake, _utc("08:20"))
+    assert r["dead"] == [TOKEN_A] and r["errors"] == []
+    assert store.get_devices(1) == []
+
+
+def test_other_receipt_errors_are_reported_and_device_kept(phone):
+    tid, _ = _sent_one(phone)
+    fake = FakeReceipts({tid: {"status": "error", "message": "bad key",
+                               "details": {"error": "InvalidCredentials"}}})
+    r = _receipts(fake, _utc("08:20"))
+    assert r["errors"] == ["InvalidCredentials: bad key"] and r["dead"] == []
+    assert [d["token"] for d in store.get_devices(1)] == [TOKEN_A]
+    assert store.due_tickets(_utc("23:00").timestamp(), 10) == {}                   # 查过了，不再查
+
+
+def test_receipt_not_ready_is_asked_again_then_given_up_after_a_day(phone):
+    tid, _ = _sent_one(phone)
+    fake = FakeReceipts({})                                    # Expo 还没出结果
+    assert _receipts(fake, _utc("08:20"))["checked"] == 0
+    assert _receipts(fake, _utc("09:00"))["checked"] == 0 and fake.calls == [[tid], [tid]]
+    _receipts(fake, _utc("08:01", "2026-12-02"))               # 过了 24 小时：不再查
+    assert store.due_tickets(_utc("23:00", "2026-12-03").timestamp(), 10) == {}
+
+
+@pytest.mark.parametrize("failure", ["500", "network"])
+def test_receipt_request_failure_changes_nothing(phone, failure):
+    tid, _ = _sent_one(phone)
+    fake = FakeReceipts(status=500) if failure == "500" else FakeReceipts(exc=httpx.ConnectError("x"))
+    r = _receipts(fake, _utc("08:20"))
+    assert r["checked"] == 0 and len(r["errors"]) == 1
+    assert list(store.due_tickets(_utc("09:00").timestamp(), 10)) == [tid]          # 留着下轮再查
+
+
+def test_failed_sends_leave_no_tickets(phone):
+    _, _, sdir, expo = phone
+    expo.errors[TOKEN_A] = "DeviceNotRegistered"
+    _one_event(sdir)
+    _tick(expo, _utc("08:00"))
+    assert store.due_tickets(_utc("23:00").timestamp(), 10) == {}
