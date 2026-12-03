@@ -8,6 +8,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from app import edgar
 from app import mobile_store as store
 from app import mobile_view as mv
 from app import pe_rank_service
@@ -76,6 +77,15 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(pe_rank_service, "OUT_DIR", pe)
     monkeypatch.setenv("MOBILE_DB", str(tmp_path / "m.db"))
     monkeypatch.delenv("MOBILE_PUBLIC_DEFAULT_ZONES", raising=False)
+    # 公司名来自 SEC 的代码表：测试里一律不联网，表给一份假的
+
+    async def no_network():
+        return None
+    from app import mobile_service
+    monkeypatch.setattr(mobile_service, "_ensure_names", no_network)
+    monkeypatch.setitem(edgar._ticker_cache, "map", {
+        "AAA": {"cik_str": 1, "ticker": "AAA", "title": "Triple A Corp"},
+        "BRK-B": {"cik_str": 2, "ticker": "BRK-B", "title": "BERKSHIRE HATHAWAY INC"}})
     from app.main import app
 
     def login(name, owner=False):
@@ -239,6 +249,7 @@ def test_default_watchlist_follows_toml_order(env):
     assert a["zone"] == {"lo": 90.0, "hi": 100.0, "asof": "2026-10-16", "source": "default"}
     assert a["zone_pos"]["where"] == "in" and a["below_floor"] is False
     assert a["close"] == 95.0 and a["earnings"] == "2026-12-02"
+    assert a["name"] == "Triple A Corp" and _row(d, "IDX")["name"] is None    # ETF 不在 SEC 的表里
     assert a["pe"] == {"ttm_pe": 30.0, "r10": 40.0, "fy2_pe": 21.0, "asof": "2026-11-27"}
     assert _row(d, "BBB")["pe"] is None                           # 不在 PE 表里
     idx = _row(d, "IDX")
@@ -449,3 +460,25 @@ def test_no_scan_yet(env):
     assert all(r["in_scan"] is False for r in d["rows"])
     assert _row(d, "AAA")["zone"]["source"] == "default"          # 区间来自 toml，不依赖扫描
     assert client.get("/api/m/feed", headers=h).json() == {"scan": None, "items": []}
+
+
+def test_company_lookup(env, monkeypatch):
+    client, login, _ = env
+    assert client.get("/api/m/company/AAA").status_code == 401
+    h = login("alice")
+    assert client.get("/api/m/company/aaa", headers=h).json() == {
+        "ticker": "AAA", "name": "Triple A Corp", "found": True, "in_scan": True,
+        "table_loaded": True}
+    # 写成 BRK.B 也认；不在扫描名单里
+    d = client.get("/api/m/company/BRK.B", headers=h).json()
+    assert d["name"] == "BERKSHIRE HATHAWAY INC" and d["in_scan"] is False
+    # 表里没有（ETF 或写错）：不报错，只说没查到
+    d = client.get("/api/m/company/IDX", headers=h).json()
+    assert d["found"] is False and d["name"] is None and d["in_scan"] is True
+    assert client.get("/api/m/company/bad$$", headers=h).status_code == 400
+    # 代码表没取到（SEC 不通、没配邮箱）：接口照常回，名字为空，并告诉 app 是表没取到
+    monkeypatch.setitem(edgar._ticker_cache, "map", None)
+    d = client.get("/api/m/company/AAA", headers=h).json()
+    assert d == {"ticker": "AAA", "name": None, "found": False, "in_scan": True,
+                 "table_loaded": False}
+    assert client.get("/api/m/me/watchlist", headers=h).status_code == 200

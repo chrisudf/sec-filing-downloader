@@ -9,13 +9,16 @@
     DELETE /api/m/me/zones/{ticker}     清掉自己填的，回到默认区间
     GET    /api/m/ticker/{ticker}       个股卡片
     GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
+    GET    /api/m/company/{ticker}      加票前查一下：SEC 的代码表里有没有、公司叫什么
     GET    /api/m/me/notify             推送：服务器开没开、我登记了几台设备、各类别的开关
     PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..}
                                         和静音时段 {"quiet": {"start": "22:00", "end": "07:30", "tz": ".."} | null}
     PUT    /api/m/me/devices            登记这台设备 {"token": "ExponentPushToken[..]", "platform": "ios"}
     DELETE /api/m/me/devices/{token}    注销这台设备（退出登录时调）
     GET    /api/m/financials/{ticker}   财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务
-    GET    /api/m/segments/{ticker}     分部营收（首次要逐份解析申报，约 10-60 秒）
+    GET    /api/m/segments/{ticker}     分部营收和客户集中度（首次要逐份解析申报，约 10-60 秒）
+    GET    /api/m/insider/{ticker}      内部人交易明细（Form 4，近一年；首次约 10-60 秒）
+    GET    /api/m/offering/{ticker}     最近一次定价增发和 ATM 额度（一句话 + 明细）
 
 登录：请求头 Authorization: Bearer <token>，token 用 `python -m app.mobile_store` 发。
 站点前面的 Caddy basic_auth 要对 /api/m/* 放行（一个请求只能带一个 Authorization）。
@@ -31,6 +34,7 @@ notes / csp / leap / spread / ladder / rr25 / optflow 都不往外给 —— 手
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import tomllib
 from datetime import date, timedelta
@@ -39,8 +43,8 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, Header, Query
 from pydantic import BaseModel
 
-from . import edgar, financials_service, mobile_store as store, pe_rank_service
-from . import segments_service
+from . import edgar, financials_service, insider_service, mobile_store as store
+from . import offering_service, pe_rank_service, segments_service
 from . import ticker_card_service as tc
 from .common import FREQ_PATTERN, YEARS_MAX, YEARS_MIN, validate_ticker
 from .mobile_view import (NEAR_PCT_DEFAULT, RIGHT_SIDE, ZONE_STATES, base_state,
@@ -110,6 +114,33 @@ def _scan_meta(scan: dict | None) -> dict | None:
     }
 
 
+# --------------------------------------------------------------------------
+# 公司名：SEC 的代码表（edgar 模块里缓存 24 小时的那份，一次请求拿到全部代码）
+# --------------------------------------------------------------------------
+
+NAMES_TIMEOUT = 4.0
+
+
+async def _ensure_names() -> None:
+    """代码表没在内存里（或过期了）就取一次。取不到不报错 —— 名字只是附加信息，
+    没配 SEC 邮箱、SEC 不通、超时，都只是这次不显示名字。"""
+    try:
+        async def load():
+            async with edgar._client(edgar.contact_email()) as client:
+                await edgar._ticker_map(client)
+        await asyncio.wait_for(load(), NAMES_TIMEOUT)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def company_name(ticker: str) -> str | None:
+    """代码表里的公司名；表没加载、或表里没有这个代码（ETF、写错了）返回 None。不联网。"""
+    table = edgar._ticker_cache.get("map") or {}
+    # SEC 的表对分级股用连字符（BRK-B），用户可能写成 BRK.B
+    entry = table.get(ticker) or table.get(ticker.replace(".", "-"))
+    return (entry or {}).get("title") or None
+
+
 class Shared:
     """和用户无关的输入：scanner 配置、最近一份扫描、PE 批量表。各读一次，
     推送轮询时多个用户共用一份。"""
@@ -162,6 +193,7 @@ class _Ctx:
         has_pe = bool(v) and not v.get("missing")
         return {
             "ticker": ticker,
+            "name": company_name(ticker),
             "in_scan": res is not None,
             "error": bool(res and res.get("error")),
             "close": close, "change_pct": tech.get("change_pct"), "as_of": tech.get("as_of"),
@@ -350,8 +382,21 @@ def me(user: dict = Depends(current_user)):
 
 
 @router.get("/me/watchlist")
-def get_watchlist(user: dict = Depends(current_user)):
-    return _Ctx(user).watchlist()
+async def get_watchlist(user: dict = Depends(current_user)):
+    await _ensure_names()               # 一天最多联网一次；失败只是没有公司名
+    return await asyncio.to_thread(lambda: _Ctx(user).watchlist())
+
+
+@router.get("/company/{ticker}")
+async def company(ticker: str, user: dict = Depends(current_user)):
+    """加票前查一下。ETF 和指数不在 SEC 的公司代码表里（QQQ、GLD 都查不到），所以查不到
+    不等于代码写错 —— 只告诉 app 查没查到，让不让加由用户定。"""
+    ticker = validate_ticker(ticker)
+    await _ensure_names()
+    name = company_name(ticker)
+    return {"ticker": ticker, "name": name, "found": name is not None,
+            "in_scan": ticker in Shared().results,
+            "table_loaded": bool(edgar._ticker_cache.get("map"))}
 
 
 @router.put("/me/watchlist")
@@ -454,6 +499,62 @@ def delete_device(token: str, user: dict = Depends(current_user)):
 # 财务图表：口径全在 financials_service / segments_service，这里只裁字段
 # --------------------------------------------------------------------------
 
+def waterfall_items(d: dict, i: int) -> list[dict] | None:
+    """第 i 期的利润瀑布：营收一路减到净利润。[{"name", "val", "total"}]，total=True 是小计
+    （营收 / 营业利润 / 净利润），其余是增减项。营收或净利缺了返回 None。纯函数。
+
+    和网页端 dashboard.js 的 wfItems 逐行对应（tests 里拿 node 跑那边的函数对拍）。
+    网页端 hover 里「营业外损益按 XBRL 组件拆解」那层手机上没做。"""
+    inc = d["income"]
+
+    def v(key):
+        col = inc.get(key)
+        return col[i] if col and col[i] is not None else None
+
+    rev, cogs, rnd, sga, opex = v("revenue"), v("cogs"), v("rnd"), v("sga"), v("opex")
+    op, pretax, tax, ni = v("op_income"), v("pretax_income"), v("income_tax"), v("net_income")
+    if rev is None or ni is None:
+        return None
+    items = [{"name": "营收", "val": rev, "total": True}]
+    run = rev
+    floor = abs(rev) * 0.001            # 小于营收千分之一的对账差不单列
+
+    def push(name, delta):
+        nonlocal run
+        items.append({"name": name, "val": delta, "total": False})
+        run += delta
+
+    if cogs is not None:
+        push("营业成本", -cogs)
+    if rnd is not None:
+        push("研发", -rnd)
+    if sga is not None:
+        push("销售及管理", -sga)
+    if opex is not None:
+        other = opex - (rnd or 0) - (sga or 0)
+        # 银行没有「其他运营费用」概念：整块是非利息支出
+        label = (("非利息支出(其他)" if (rnd or sga) else "非利息支出")
+                 if d.get("bank_format") else "其他运营费用")
+        if abs(other) > floor:
+            push(label, -other)
+    if op is not None:
+        if abs(op - run) > floor:
+            push("其他(经营)", op - run)
+        items.append({"name": "营业利润", "val": op, "total": True})
+        run = op
+    if pretax is not None:
+        if abs(pretax - run) > floor:
+            # 银行的税前桥接项主体是信贷损失拨备，不是「营业外」
+            push("拨备及其他" if d.get("bank_format") else "营业外损益", pretax - run)
+        run = pretax
+    if tax is not None:
+        push("所得税", -tax)
+    if abs(ni - run) > floor:
+        push("其他(税后)", ni - run)
+    items.append({"name": "净利润", "val": ni, "total": True})
+    return items
+
+
 def trim_financials(d: dict) -> dict:
     """网页端那份 payload -> 手机五张图要的几列。纯函数。
 
@@ -497,6 +598,8 @@ def trim_financials(d: dict) -> dict:
                      "buyback": cf["buyback"], "dividends": cf["dividends"]},
         "balance": {"cash": bal["cash"], "securities": bal["securities"],
                     "total_debt": bal["total_debt"]},
+        # 每一期一份利润瀑布（和 periods 等长）
+        "waterfall": [waterfall_items(d, i) for i in range(len(d["periods"]))],
         "ttm": {"revenue": tv("revenue"), "net_income": tv("net_income"),
                 "fcf": (ocf - capex) if not bank and ocf is not None and capex is not None
                 else None,
@@ -505,11 +608,18 @@ def trim_financials(d: dict) -> dict:
     }
 
 
+CONC_KEYS = ("party", "type", "benchmark", "aggregate", "pct", "pct_lo", "end", "annual")
+
+
 def trim_segments(d: dict) -> dict:
-    """分部营收只留画堆叠柱要的；客户集中度手机上先不做。纯函数。"""
+    """分部营收只留画堆叠柱要的；客户集中度只给最新披露的那几行（不要历史趋势）。纯函数。"""
     keep = ("key", "label", "periods", "members", "series", "other", "total")
+    conc = d.get("concentration")
     return {"ticker": d["ticker"], "name": d.get("name") or "", "freq": d["freq"],
             "axes": [{k: a.get(k) for k in keep} for a in d.get("axes") or []],
+            "concentration": ({"risk": conc.get("risk"),
+                               "latest": [{k: r.get(k) for k in CONC_KEYS}
+                                          for r in conc.get("latest") or []]} if conc else None),
             "warning": d.get("warning")}
 
 
@@ -533,3 +643,110 @@ async def m_segments(
     user: dict = Depends(current_user),
 ):
     return trim_segments(await segments_service.segments(validate_ticker(ticker), freq, years))
+
+
+# --------------------------------------------------------------------------
+# 内部人交易明细 / 增发：数据和口径都在 insider_service / offering_service
+# --------------------------------------------------------------------------
+
+# 和网页端 dashboard.js 的 INS_KIND 同一套叫法
+INSIDER_KIND = {"buy": "公开市场买入", "private": "私募/认购", "sell": "自主卖出",
+                "sell_plan": "10b5-1 计划卖出", "espp": "员工购股计划", "tax": "扣税",
+                "exercise": "行权/转换", "grant": "授予", "gift": "赠与", "other": "其他"}
+INSIDER_ROW_KEYS = ("date", "filed", "owner", "role", "kind", "shares", "price", "value",
+                    "indirect", "url")
+
+
+def trim_insider(d: dict) -> dict:
+    """手机上是一张表：不要股价序列和图上的点。纯函数。"""
+    rows = [{**{k: r.get(k) for k in INSIDER_ROW_KEYS},
+             "kind_label": INSIDER_KIND.get(r.get("kind"), INSIDER_KIND["other"])}
+            for r in d["rows"]]
+    return {"ticker": d["ticker"], "name": d.get("name") or "", "since": d["since"],
+            "summary": d["summary"], "rows": rows, "warning": d.get("warning")}
+
+
+def _usd_cn(v: float) -> str:
+    """和网页端 fmtUsdCn 同口径：≥1 亿用「亿」，否则「万」。"""
+    if v >= 1e8:
+        return f"${v / 1e8:.2f}".rstrip("0").rstrip(".") + " 亿"
+    return f"${round(v / 1e4):,} 万"
+
+
+def _shares_cn(n: float | None) -> str | None:
+    if not n:
+        return None
+    return f"{n / 1e8:.2f} 亿股" if n >= 1e8 else f"{round(n / 1e4):,} 万股"
+
+
+def offering_summary(d: dict) -> dict:
+    """网页端那一行「增发」信息，拆成手机上一句话 + 几行明细。纯函数。
+
+    文案和网页端 dashboard.js 的 renderOffering / atmSummary / saleWhat 对齐，
+    改那边的说法时这里要同步。发行价「不是压力/支撑位」那句是 2015–25 全样本
+    4,058 笔事件研究的结论（见 offering_service 文件头），不能省。"""
+    o = d.get("offering")
+    atms = d.get("atm_programs") or []
+    fresh = [a for a in atms if not a["amendment"] and not a["rollover"]]
+    lines: list[dict] = []
+    caveats: list[str] = []
+
+    def size(a):
+        return (f"上限 {_usd_cn(a['usd'])}" if a.get("usd")
+                else f"上限 {_shares_cn(a['shares'])}" if a.get("shares") else "额度未注明")
+
+    if o:
+        parts = [None if o["date_kind"] == "定价日" else f"（{o['date_kind']}）",
+                 o.get("who_label"), _shares_cn(o.get("shares"))]
+        if o.get("discount_pct") is not None:
+            parts.append(f"较前收 {'+' if o['discount_pct'] > 0 else '−'}{abs(o['discount_pct']):.1f}%")
+        if o.get("block"):
+            parts.append("大宗（承销商买入价）")
+        if o.get("concurrent_buyback"):
+            parts.append("含公司同步回购")
+        headline = f"最近定价增发 {o['date']} · ${o['price']:,.2f}"
+        lines.append({"text": " · ".join(p for p in parts if p) + f" · {o['form']}",
+                      "url": o.get("url")})
+        n = o.get("trading_days_since")
+        caveats.append(
+            f"发行后第 {n} 个交易日：发行价不托底（前 30 日跌破反而多约 6pp），120 日平均跑输约 9pp"
+            if o.get("stabilizing") else
+            f"发行价不是压力/支撑位；增发后 120 日平均跑输约 9pp（现为第 {n} 个交易日）"
+            if o.get("drift_window") else
+            "发行价不是压力/支撑位（2015–25 全样本 4,058 笔）")
+    elif fresh:
+        headline = f"近 {d['lookback_years']} 年没有定价增发；开过 {len(fresh)} 次 ATM 额度"
+    else:
+        headline = f"近 {d['lookback_years']} 年没有定价增发，也没有开 ATM（发债、员工计划不计）"
+
+    if fresh:
+        sold = {a["prior_date"]: a["prior_sold_usd"] for a in atms
+                if a.get("prior_date") and a.get("prior_sold_usd")}
+        for a in atms:
+            text = ("修订既有额度" if a["amendment"]
+                    else f"旧额度续展（{size(a)}）" if a["rollover"]
+                    else size(a) + (f"，后实卖 {_usd_cn(sold[a['date']])}" if a["date"] in sold else ""))
+            lines.append({"text": f"ATM {a['date']}  {text}", "url": a.get("url")})
+        for e in (d.get("atm_sales") or {}).get("entries") or []:
+            window = (f"{e['window_start']} → {e.get('window_end') or ''}" if e.get("window_start")
+                      else f"截至 {e['window_end']}" if e.get("window_end") else "期间不详")
+            what = (f"领口远期 {_shares_cn(e['shares'])}，价格区间 ${e['avg_price']:.2f}"
+                    + (f"–{e['avg_high']:.2f}" if e.get("avg_high") else "") + "（交割时定）"
+                    if e["kind"] == "collar"
+                    else f"卖出 {_shares_cn(e['shares'])}，均价 ${e['avg_price']:.2f}")
+            lines.append({"text": f"实际成交 {window} · {what}", "url": e.get("source_url")})
+        caveats.append("ATM 按市价陆续卖出：申报日价格不是成交价，以定期报告为准")
+
+    return {"ticker": d["ticker"], "headline": headline, "lines": lines,
+            "caveats": caveats, "warning": d.get("warning")}
+
+
+@router.get("/insider/{ticker}")
+async def m_insider(ticker: str, user: dict = Depends(current_user)):
+    return trim_insider(await insider_service._load(validate_ticker(ticker), 1,
+                                                    edgar.contact_email()))
+
+
+@router.get("/offering/{ticker}")
+async def m_offering(ticker: str, user: dict = Depends(current_user)):
+    return offering_summary(await offering_service.offering(validate_ticker(ticker)))
