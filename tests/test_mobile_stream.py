@@ -360,3 +360,122 @@ def test_stream_per_user_limit(env, fake_hub, monkeypatch):  # noqa: F811
             with pytest.raises(WebSocketDisconnect) as e:
                 ws2.receive_json()
     assert e.value.code == 4429
+
+
+# --------------------------------------------------------------------------
+# Copilot 评审补的几种情况
+# --------------------------------------------------------------------------
+
+def test_switching_list_drops_old_state_and_refetches_on_return():
+    snap = snapshot_of({"AAA": 1.0, "BBB": 2.0})
+    hub = ms.Hub(connect=FakeUpstream(), snapshot=snap)
+
+    async def run():
+        a = Inbox()
+        c = ms.Client(a.send, a.user)
+        hub.join(c)
+        await hub.set_tickers(c, ["AAA"])
+        await hub.set_tickers(c, ["BBB"])
+        assert "AAA" not in hub.state
+        snap.calls.clear()
+        await hub.set_tickers(c, ["AAA"])
+        assert snap.calls == [["AAA"]]          # 换回来重新取底子，不用旧价
+        await hub.stop()
+
+    asyncio.run(run())
+
+
+def test_union_over_upstream_capacity_is_rejected(monkeypatch):
+    monkeypatch.setattr(ms, "MAX_SYMBOLS", 2)
+    hub = ms.Hub(connect=FakeUpstream(), snapshot=snapshot_of({}))
+
+    async def run():
+        ca, cb = ms.Client(Inbox(1).send, {"id": 1}), ms.Client(Inbox(2).send, {"id": 2})
+        hub.join(ca)
+        hub.join(cb)
+        await hub.set_tickers(ca, ["AAA", "BBB"])
+        with pytest.raises(ms.TooMany):
+            await hub.set_tickers(cb, ["CCC"])
+        await hub.set_tickers(cb, ["AAA"])      # 已经订阅的不算多
+        assert cb.tickers == ["AAA"]
+        await hub.stop()
+
+    asyncio.run(run())
+
+
+def test_dot_and_dash_spellings_both_get_ticks():
+    up = FakeUpstream()
+    hub = ms.Hub(connect=up, snapshot=snapshot_of({"BRK.B": 500.0, "BRK-B": 500.0}))
+
+    async def run():
+        ca, cb = ms.Client(Inbox(1).send, {"id": 1}), ms.Client(Inbox(2).send, {"id": 2})
+        hub.join(ca)
+        hub.join(cb)
+        await hub.set_tickers(ca, ["BRK.B"])
+        await hub.set_tickers(cb, ["BRK-B"])
+        await _settle()
+        hub.on_raw(raw("BRK-B", 505.0, OPEN + 120, 1))
+        assert hub.dirty == {"BRK.B", "BRK-B"}
+        assert hub.state["BRK.B"]["price"] == hub.state["BRK-B"]["price"] == 505.0
+        await hub.stop()
+
+    asyncio.run(run())
+
+
+def test_refresh_speeds_up_as_soon_as_stream_drops(monkeypatch):
+    monkeypatch.setattr(ms, "REFRESH_LIVE", 100.0)
+    monkeypatch.setattr(ms, "REFRESH_DOWN", 0.5)
+    hub = ms.Hub(connect=FakeUpstream(), snapshot=snapshot_of({"AAA": 1.0}))
+    calls = []
+
+    async def fake_refresh():
+        calls.append(1)
+    hub.refresh = fake_refresh
+
+    async def run():
+        hub.live = True
+        task = asyncio.create_task(hub._refresher())
+        await asyncio.sleep(0.1)
+        hub.live = False                        # 刚开始一段「连着」的等待就断了
+        await asyncio.sleep(1.3)
+        task.cancel()
+        assert calls                            # 不用等满 100 秒
+
+    asyncio.run(run())
+
+
+def test_flush_sends_to_clients_concurrently(monkeypatch):
+    import time as _t
+    monkeypatch.setattr(ms, "SEND_TIMEOUT", 0.3)
+    hub = ms.Hub(connect=FakeUpstream(), snapshot=snapshot_of({"AAA": 1.0}))
+
+    async def stuck(m):
+        await asyncio.sleep(10)
+
+    async def run():
+        good = Inbox(9)
+        slow = [ms.Client(stuck, {"id": i}) for i in range(5)]
+        for c in slow:
+            hub.join(c)
+            c.tickers = ["AAA"]
+        cg = ms.Client(good.send, good.user)
+        hub.join(cg)
+        cg.tickers = ["AAA"]
+        hub.state["AAA"] = quote()
+        hub.dirty.add("AAA")
+        t0 = _t.monotonic()
+        await hub.flush()
+        assert _t.monotonic() - t0 < 1.0        # 5 台卡住的一起等，不是 5 × 0.3 秒排队
+        assert hub.clients == [cg] and good.msgs
+        await hub.stop()
+
+    asyncio.run(run())
+
+
+def test_stream_non_json_first_frame_is_1003(env, fake_hub):  # noqa: F811
+    client, _, _ = env
+    with client.websocket_connect("/api/m/stream") as ws:
+        ws.send_text("not json")
+        with pytest.raises(WebSocketDisconnect) as e:
+            ws.receive_json()
+    assert e.value.code == 1003

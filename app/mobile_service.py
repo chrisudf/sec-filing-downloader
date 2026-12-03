@@ -952,7 +952,10 @@ async def stream(ws: WebSocket):
     try:
         first = await asyncio.wait_for(ws.receive_json(), STREAM_AUTH_TIMEOUT)
         token = str(first.get("token") or "") if isinstance(first, dict) else ""
-    except (asyncio.TimeoutError, ValueError, WebSocketDisconnect):
+    except ValueError:
+        await ws.close(1003)
+        return
+    except (asyncio.TimeoutError, WebSocketDisconnect):
         token = ""
     user = store.user_for_token(token)
     if user is None:
@@ -982,7 +985,10 @@ async def stream(ws: WebSocket):
             except edgar.EdgarError as e:
                 await ws.send_json({"type": "error", "message": e.msg})
                 continue
-            await mobile_stream.hub.set_tickers(client, wanted)
+            try:
+                await mobile_stream.hub.set_tickers(client, wanted)
+            except mobile_stream.TooMany:
+                await ws.send_json({"type": "error", "message": "服务器上同时看的票太多了，稍后再试"})
     except ValueError:
         await ws.close(1003)
     except (WebSocketDisconnect, RuntimeError):

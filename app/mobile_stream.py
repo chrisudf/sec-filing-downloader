@@ -25,7 +25,7 @@
   服务器 -> {"type": "quotes", "quotes": {代码: 报价 | null}, "live": bool}
                                            换名单后先回一份全量，之后只推变了的
   服务器 -> {"type": "status", "live": bool} 上游推送流连上 / 断开
-  服务器 -> {"type": "error", "message": "..."}  名单不合法、太频繁；连接不断
+  服务器 -> {"type": "error", "message": "..."}  名单不合法、太频繁、所有人加起来超过上游上限；连接不断
 关闭码：4401 没登录 / token 失效，4403 服务器关了推送（MOBILE_STREAM=0），
         4429 连接太多，1003 发来的不是 JSON。手机遇到任何关闭都退回 /api/m/quotes 轮询。
 """
@@ -65,6 +65,10 @@ def enabled() -> bool:
 
 class Full(Exception):
     """连接数到上限。"""
+
+
+class TooMany(Exception):
+    """所有人的名单加起来超过上游能订阅的只数。"""
 
 
 # --------------------------------------------------------------------------
@@ -162,7 +166,8 @@ class Hub:
         self._status_dirty = False
         self._ws = None
         self._subscribed: set[str] = set()      # 已经向上游订阅的 Yahoo 代码
-        self._from_yahoo: dict[str, str] = {}   # Yahoo 代码 -> 我们的代码（BRK-B -> BRK.B）
+        # Yahoo 代码 -> 我们的代码。可能不止一个：BRK.B 和 BRK-B 在 Yahoo 上是同一只
+        self._from_yahoo: dict[str, list[str]] = {}
         self._tasks: list[asyncio.Task] = []
 
     # ---- 手机进出 ----
@@ -176,16 +181,18 @@ class Hub:
     async def leave(self, client: Client) -> None:
         if client in self.clients:
             self.clients.remove(client)
-        wanted = self.wanted()
-        for t in [t for t in self.state if t not in wanted]:
-            del self.state[t]
+        self._forget_unwanted()
         if not self.clients:
             await self.stop()
         else:
             await self._sync_upstream()
 
     async def set_tickers(self, client: Client, tickers: list[str]) -> None:
+        others = {t for c in self.clients if c is not client for t in c.tickers}
+        if len(others | set(tickers)) > MAX_SYMBOLS:
+            raise TooMany
         client.tickers = list(tickers)
+        self._forget_unwanted()             # 换下去的票不留旧价：换回来时重新取底子
         missing = [t for t in tickers if t not in self.state]
         if missing:
             fresh = await self._snapshot(missing)
@@ -200,7 +207,13 @@ class Hub:
         seen: dict[str, None] = {}
         for c in self.clients:
             seen.update(dict.fromkeys(c.tickers))
-        return list(seen)[:MAX_SYMBOLS]
+        return list(seen)
+
+    def _forget_unwanted(self) -> None:
+        wanted = set(self.wanted())
+        for t in [t for t in self.state if t not in wanted]:
+            del self.state[t]
+        self.dirty &= wanted
 
     # ---- 后台 ----
 
@@ -223,7 +236,9 @@ class Hub:
         self.dirty.clear()
 
     async def _sync_upstream(self) -> None:
-        want = {mobile_quotes.yahoo_symbol(t): t for t in self.wanted()}
+        want: dict[str, list[str]] = {}
+        for t in self.wanted():
+            want.setdefault(mobile_quotes.yahoo_symbol(t), []).append(t)
         self._from_yahoo = want
         ws = self._ws
         if ws is None:
@@ -274,13 +289,11 @@ class Hub:
 
     def on_raw(self, raw) -> None:
         tick = decode(raw)
-        t = self._from_yahoo.get(tick["id"]) if tick else None
-        if t is None:
-            return
-        q = apply_tick(self.state.get(t), tick)
-        if q is not None:
-            self.state[t] = q
-            self.dirty.add(t)
+        for t in (self._from_yahoo.get(tick["id"], []) if tick else []):
+            q = apply_tick(self.state.get(t), tick)
+            if q is not None:
+                self.state[t] = q
+                self.dirty.add(t)
 
     async def refresh(self) -> None:
         wanted = self.wanted()
@@ -296,8 +309,14 @@ class Hub:
                     self.dirty.add(t)
 
     async def _refresher(self) -> None:
+        # 每秒看一眼该不该校：推送流刚断时不用等完一整个 60 秒
+        last = asyncio.get_running_loop().time()
         while True:
-            await asyncio.sleep(REFRESH_LIVE if self.live else REFRESH_DOWN)
+            await asyncio.sleep(1.0)
+            now = asyncio.get_running_loop().time()
+            if now - last < (REFRESH_LIVE if self.live else REFRESH_DOWN):
+                continue
+            last = now
             try:
                 await self.refresh()
             except Exception as e:      # noqa: BLE001
@@ -306,7 +325,8 @@ class Hub:
     async def flush(self) -> None:
         dirty, self.dirty = self.dirty, set()
         status, self._status_dirty = self._status_dirty, False
-        for c in list(self.clients):
+
+        async def one(c: Client) -> Client | None:
             msgs = []
             if status:
                 msgs.append({"type": "status", "live": self.live})
@@ -318,10 +338,16 @@ class Hub:
                 for m in msgs:
                     await asyncio.wait_for(c.send(m), SEND_TIMEOUT)
             except Exception:           # noqa: BLE001 —— 发不出去：踢掉，它那头会重连
-                if c.close:
-                    with contextlib.suppress(Exception):
-                        await c.close()
-                await self.leave(c)
+                return c
+            return None
+
+        # 各台手机同时发：一台卡住最多拖 SEND_TIMEOUT，不会一台接一台地排队
+        dead = [c for c in await asyncio.gather(*(one(c) for c in list(self.clients))) if c]
+        for c in dead:
+            if c.close:
+                with contextlib.suppress(Exception):
+                    await c.close()
+            await self.leave(c)
 
     async def _flusher(self) -> None:
         while True:
