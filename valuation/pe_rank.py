@@ -8,7 +8,8 @@
 结果写 reports/pe_rank/pe_rank_YYYY-MM-DD.{md,csv,json}（reports/ 已 gitignore），同时打印到终端；
 json 供网页 /watchlist.html 读（app/pe_rank_service.py），原子写入。--tickers 的部分表写
 pe_rank_YYYY-MM-DD-manual.*，网页不读，也不会覆盖当天的整表。
-节奏：分母一季度才跳一次，每周跑一次 + 财报季补跑就够，天天跑没有信息量。
+节奏：美股每个交易日收盘后跑一次（scripts/pe_rank_daily.ps1）。分母一季度才跳一次，但分子是
+日收盘，当前 PE 和分位天天在动；按周跑的话急跌时分位最多落后 5 个交易日。
 美股盘中跑的话 yfinance 末根是未收盘 K 线，「收盘」其实是盘中价——报告头会标出来。
 
 列的口径:

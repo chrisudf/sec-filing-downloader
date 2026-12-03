@@ -114,7 +114,7 @@ python -m app.mobile_store list-users
 主表 `pe_rank_日期.json` 不变 —— 那是网页 `/watchlist.html` 那张，别人加的票不出现在上面。
 手机接口读的时候把两份并起来（`mobile_service.merge_pe`，同一个代码以主表为准）。
 `--no-extras` 关掉；`--tickers` 的手工跑法不带。ETF 在这份里是一条「取不到」的说明。
-PE 每周更新一次，所以新加的票在下一次跑表之前显示「还没算过这只票的 PE」。
+PE 每个交易日收盘后更新一次，所以新加的票在下一次跑表之前显示「还没算过这只票的 PE」。
 
 ## 实时报价
 

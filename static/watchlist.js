@@ -1,7 +1,7 @@
 // Watchlist PE 分位页：读 /api/pe_rank（valuation/pe_rank.py 的最近一份 JSON），
 // 刷新走 /api/pe_rank/refresh + /api/pe_rank/status 轮询。口径说明见 pe_rank.py 文件头。
 const $ = (id) => document.getElementById(id);
-const STALE_DAYS = 8;          // 每周定时 + 1 天余量；超过说明定时任务没跑
+const STALE_DAYS = 4;          // 每日盘后定时，周末隔 3 天 + 1 天余量；超过说明定时任务没跑
 const POLL_MS = 3000;
 let data = null;
 
@@ -233,7 +233,7 @@ function render() {
   const warns = [];
   if (data.intraday) warns.push("这份结果是美股盘中跑的：「收盘」列是盘中价，分位与前瞻 PE 会随之浮动。");
   if (ageDays > STALE_DAYS) {
-    warns.push(`这份结果已是 ${Math.floor(ageDays)} 天前的——每周六早上的定时任务可能没跑（电脑没开？），`
+    warns.push(`这份结果已是 ${Math.floor(ageDays)} 天前的——每天早上的盘后定时任务可能没跑（电脑没开？），`
                + "点「刷新」手动更新。");
   }
   $("banner").textContent = warns.join(" ");

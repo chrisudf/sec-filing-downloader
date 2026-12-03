@@ -82,7 +82,7 @@ sec-filing-downloader/
 │   ├── index.html             # 深色主题单页前端（原生 JS，无构建步骤）
 │   └── watchlist.html/.js     # Watchlist PE 分位页（入口在首页右上角）
 ├── scripts/
-│   └── pe_rank_weekly.ps1     # 注册/删除每周定时任务（Windows 任务计划程序）
+│   └── pe_rank_daily.ps1      # 注册/删除每日盘后定时任务（Windows 任务计划程序）
 ├── valuation/                 # 估值确定性计算层 + 判断层提示词
 │   ├── fetch_facts.py         # XBRL companyfacts 取数（多标签合并/Q4推导/TTM/SBC/带子/Ro40）
 │   ├── pe_band.py             # 历史 PE/P.S/P.TBV 分位带（三口径 + 畸变剔除 + 逆向匹配）
@@ -266,12 +266,14 @@ forwardPE 是**下财年**预期，不是 NTM。美股盘中跑会拿到盘中�
 
 ![Watchlist PE 分位页](docs/watchlist.png)
 
-**每周定时**（分母一季度才跳一次，每周一次 + 财报季手动补跑就够）：
+**每日盘后定时**（EPS 一季度才变，但股价天天变，当前 PE 的分位也跟着变）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\pe_rank_weekly.ps1              # 周六 08:00（本机时区）
-powershell -ExecutionPolicy Bypass -File scripts\pe_rank_weekly.ps1 -Unregister  # 删除
+powershell -ExecutionPolicy Bypass -File scripts\pe_rank_daily.ps1              # 周二到周六 08:00（本机时区）= 美东周一到周五收盘后
+powershell -ExecutionPolicy Bypass -File scripts\pe_rank_daily.ps1 -Unregister  # 删除
 ```
+
+注册时会顺手删掉以前的每周任务（`sec-downloader pe_rank weekly`）。
 
 后台静默运行，错过时点（电脑没开）下次可用时补跑，日志追加到 `reports/pe_rank/scheduled.log`。
 
@@ -344,10 +346,11 @@ Caddyfile 加一个站点块（`reverse_proxy sec-downloader:8756`，basic_auth 
 - **watchlist.toml 挂目录不挂文件**：`git pull` 换掉文件 inode 后，单文件 bind mount 会一直读旧版本
 - **改 Caddyfile 别用 `sed -i`**：它也是单文件挂载，`sed -i` 换 inode，容器里看不到改动
 
-每周定时搬到 droplet 的 crontab（**这台机器时钟是布里斯班不是 UTC**）：
+每日盘后定时搬到 droplet 的 crontab（**这台机器时钟是布里斯班不是 UTC**；周二到周六 10:00 =
+美东周一到周五收盘后）：
 
 ```
-0 10 * * 6 cd /opt/sec-filing-downloader/deploy && docker compose exec -T sec-downloader python valuation/pe_rank.py >> /root/logs/sec-pe-rank.log 2>&1
+0 10 * * 2-6 cd /opt/sec-filing-downloader/deploy && docker compose exec -T sec-downloader python valuation/pe_rank.py >> /root/logs/sec-pe-rank.log 2>&1
 ```
 
 更新：`git pull && docker compose up -d --build`。
