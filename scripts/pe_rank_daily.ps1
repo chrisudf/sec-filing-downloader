@@ -48,5 +48,5 @@ Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Settin
     -Force | Out-Null
 
 $t = Get-ScheduledTask -TaskName $Name
-Write-Output ("已注册：{0}，每周 {1} {2}（本机时区），下次运行 {3}" -f $Name, ($Days -join "/"), $At,
+Write-Output ("已注册：{0}，美股每个交易日盘后跑（本机时区 {1} 的 {2}），下次运行 {3}" -f $Name, ($Days -join "/"), $At,
     (Get-ScheduledTaskInfo -TaskName $Name).NextRunTime)
