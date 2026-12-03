@@ -189,7 +189,7 @@ def merge_pe(main: dict | None, extra: dict | None) -> dict | None:
 
 
 # 网页上那句「不在 watchlist PE 表里」是给看得到那张表的人说的；手机上的用户不知道有这张表
-PE_NOT_YET = "还没算过这只票的 PE。PE 每周更新一次，新加的票要等下一次。"
+PE_NOT_YET = "还没算过这只票的 PE。PE 每个交易日收盘后更新，新加的票要等下一次。"
 
 
 def valuation(pe: dict | None, ticker: str) -> dict | None:

@@ -147,8 +147,8 @@ def test_refresh_starts_background_job(monkeypatch):
     assert seen["state"] is ps._state and ps._state["status"] == "done"
 
 
-def test_weekly_task_script_has_bom():
+def test_daily_task_script_has_bom():
     # Windows PowerShell 5.1（README 里的 `powershell -File`）把无 BOM 的 .ps1 当 ANSI 读，
     # 中文字符串被拆成乱码后直接 ParserError——任务根本注册不上。2026-09-25 实际踩到。
-    ps1 = ps.ROOT / "scripts" / "pe_rank_weekly.ps1"
+    ps1 = ps.ROOT / "scripts" / "pe_rank_daily.ps1"
     assert ps1.read_bytes().startswith(b"\xef\xbb\xbf")

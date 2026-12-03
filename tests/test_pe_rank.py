@@ -211,7 +211,7 @@ def test_us_market_open():
     assert not pr.us_market_open(datetime(2026, 9, 25, 9, 29, tzinfo=ET))
     assert not pr.us_market_open(datetime(2026, 9, 25, 16, 0, tzinfo=ET))
     assert not pr.us_market_open(datetime(2026, 9, 26, 11, 0, tzinfo=ET))   # 周六
-    # 定时任务的时点：布里斯班周六 08:00 = 美东周五 18:00（已收盘）
+    # 定时任务的时点：布里斯班周二到周六 08:00 = 美东周一到周五 18:00（已收盘）
     from zoneinfo import ZoneInfo
     assert not pr.us_market_open(datetime(2026, 9, 26, 8, 0, tzinfo=ZoneInfo("Australia/Brisbane")))
     # 布里斯班周六 00:30 = 美东周五 10:30（盘中）
