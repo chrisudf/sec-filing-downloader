@@ -8,7 +8,7 @@ SQLite 一个文件（默认 jobs/mobile/mobile.db，compose 里 jobs 是持久�
 
     python -m app.mobile_store add-user alice --owner   # 打印一次 token，之后查不回来
     python -m app.mobile_store new-token alice          # 再发一个（换手机 / 丢了）
-    python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token
+    python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
     python -m app.mobile_store list-users
 
 token 只存 SHA-256，库被拿走也登不进来。
@@ -53,7 +53,45 @@ CREATE TABLE IF NOT EXISTS zones (
     updated TEXT NOT NULL,
     PRIMARY KEY (user_id, ticker)
 );
+-- 推送：一台设备一行。token 是主键 —— 同一台手机换了登录用户，这一行跟着换人
+CREATE TABLE IF NOT EXISTS devices (
+    token    TEXT PRIMARY KEY,
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    updated  REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notify_prefs (
+    user_id  INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    state    INTEGER NOT NULL,
+    filing   INTEGER NOT NULL,
+    insider  INTEGER NOT NULL,
+    calendar INTEGER NOT NULL
+);
+-- 推送轮询的记账：处理到哪一份扫描、上一次尾盘每只票的状态和位置、哪些事已经报过
+CREATE TABLE IF NOT EXISTS push_cursor (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    scan    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_snapshot (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker     TEXT NOT NULL,
+    state      TEXT,
+    zone_where TEXT,
+    PRIMARY KEY (user_id, ticker)
+);
+CREATE TABLE IF NOT EXISTS push_seen (
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    created  REAL NOT NULL,
+    PRIMARY KEY (user_id, event_id)
+);
 """
+
+PREF_KEYS = ("state", "filing", "insider", "calendar")
+# 日历（财报 / 除息）默认不推：它是已知的日程，不是新发生的事
+PREF_DEFAULTS = {"state": True, "filing": True, "insider": True, "calendar": False}
+MAX_DEVICES = 10
+SEEN_KEEP_DAYS = 90
 
 
 def db_path() -> Path:
@@ -110,7 +148,11 @@ def new_token(name: str, *, path: Path | None = None) -> str:
 
 
 def revoke_tokens(name: str, *, path: Path | None = None) -> int:
+    """作废这个用户的全部登录 token，并删掉他登记的推送设备 —— 手机丢了的时候用，
+    登不进来的同时也不该再收到通知。"""
     with connect(path) as con:
+        con.execute("DELETE FROM devices WHERE user_id = (SELECT id FROM users WHERE name = ?)",
+                    (name.strip(),))
         return con.execute(
             "DELETE FROM tokens WHERE user_id = (SELECT id FROM users WHERE name = ?)",
             (name.strip(),)).rowcount
@@ -198,6 +240,115 @@ def set_zone(uid: int, ticker: str, lo: float, hi: float, today: str, *,
 def delete_zone(uid: int, ticker: str, *, path: Path | None = None) -> None:
     with connect(path) as con:
         con.execute("DELETE FROM zones WHERE user_id = ? AND ticker = ?", (uid, ticker))
+
+
+# --------------------------------------------------------------------------
+# 推送：设备和通知偏好
+# --------------------------------------------------------------------------
+
+def add_device(uid: int, token: str, platform: str, *, path: Path | None = None) -> int:
+    """登记一台设备（已存在就更新，换了用户就换人），返回这个用户现在有几台。"""
+    with connect(path) as con:
+        con.execute(
+            "INSERT INTO devices (token, user_id, platform, updated) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (token) DO UPDATE SET user_id = excluded.user_id, "
+            "platform = excluded.platform, updated = excluded.updated",
+            (token, uid, platform, time.time()))
+        # 超了就丢最久没更新的（换过很多台手机、旧 token 又没被推送服务判失效）
+        con.execute(
+            "DELETE FROM devices WHERE user_id = ? AND token NOT IN "
+            "(SELECT token FROM devices WHERE user_id = ? ORDER BY updated DESC LIMIT ?)",
+            (uid, uid, MAX_DEVICES))
+        return con.execute("SELECT COUNT(*) FROM devices WHERE user_id = ?", (uid,)).fetchone()[0]
+
+
+def remove_device(token: str, *, uid: int | None = None, path: Path | None = None) -> int:
+    """删一台设备。uid 给了就只删这个用户名下的（接口用）；不给是推送服务判它失效时用。"""
+    with connect(path) as con:
+        if uid is None:
+            return con.execute("DELETE FROM devices WHERE token = ?", (token,)).rowcount
+        return con.execute("DELETE FROM devices WHERE token = ? AND user_id = ?",
+                           (token, uid)).rowcount
+
+
+def get_devices(uid: int, *, path: Path | None = None) -> list[dict]:
+    with connect(path) as con:
+        return [dict(r) for r in con.execute(
+            "SELECT token, platform FROM devices WHERE user_id = ? ORDER BY updated", (uid,))]
+
+
+def users_with_devices(*, path: Path | None = None) -> list[dict]:
+    with connect(path) as con:
+        rows = con.execute(
+            "SELECT u.id, u.name, u.is_owner FROM users u "
+            "WHERE EXISTS (SELECT 1 FROM devices d WHERE d.user_id = u.id) ORDER BY u.id").fetchall()
+    return [{"id": r["id"], "name": r["name"], "is_owner": bool(r["is_owner"])} for r in rows]
+
+
+def get_prefs(uid: int, *, path: Path | None = None) -> dict[str, bool]:
+    with connect(path) as con:
+        row = con.execute("SELECT state, filing, insider, calendar FROM notify_prefs "
+                          "WHERE user_id = ?", (uid,)).fetchone()
+    return {k: bool(row[k]) for k in PREF_KEYS} if row else dict(PREF_DEFAULTS)
+
+
+def set_prefs(uid: int, changes: dict[str, bool], *, path: Path | None = None) -> dict[str, bool]:
+    """只改给了的那几项，其余保持。"""
+    prefs = {**get_prefs(uid, path=path),
+             **{k: bool(v) for k, v in changes.items() if k in PREF_KEYS and v is not None}}
+    with connect(path) as con:
+        con.execute(
+            "INSERT INTO notify_prefs (user_id, state, filing, insider, calendar) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET state = excluded.state, "
+            "filing = excluded.filing, insider = excluded.insider, calendar = excluded.calendar",
+            (uid, *(int(prefs[k]) for k in PREF_KEYS)))
+    return prefs
+
+
+# --------------------------------------------------------------------------
+# 推送：轮询的记账
+# --------------------------------------------------------------------------
+
+def get_push_state(uid: int, *, path: Path | None = None) -> dict:
+    """{"cursor": 处理到的那份扫描 | None, "snapshot": {ticker: {state, where}}, "seen": {id}}"""
+    with connect(path) as con:
+        cur = con.execute("SELECT scan FROM push_cursor WHERE user_id = ?", (uid,)).fetchone()
+        snap = con.execute("SELECT ticker, state, zone_where FROM push_snapshot "
+                           "WHERE user_id = ?", (uid,)).fetchall()
+        seen = con.execute("SELECT event_id FROM push_seen WHERE user_id = ?", (uid,)).fetchall()
+    return {"cursor": cur["scan"] if cur else None,
+            "snapshot": {r["ticker"]: {"state": r["state"], "where": r["zone_where"]}
+                         for r in snap},
+            "seen": {r["event_id"] for r in seen}}
+
+
+def save_push_state(uid: int, *, cursor: str, snapshot: dict[str, dict] | None,
+                    seen: set[str], path: Path | None = None) -> None:
+    """一次事务里记下：处理到哪份扫描、新报过的事、（给了才换）整份快照。"""
+    now = time.time()
+    with connect(path) as con:
+        con.execute("INSERT INTO push_cursor (user_id, scan) VALUES (?, ?) "
+                    "ON CONFLICT (user_id) DO UPDATE SET scan = excluded.scan", (uid, cursor))
+        con.executemany("INSERT OR IGNORE INTO push_seen (user_id, event_id, created) "
+                        "VALUES (?, ?, ?)", [(uid, e, now) for e in seen])
+        con.execute("DELETE FROM push_seen WHERE user_id = ? AND created < ?",
+                    (uid, now - SEEN_KEEP_DAYS * 86400))
+        if snapshot is not None:
+            con.execute("DELETE FROM push_snapshot WHERE user_id = ?", (uid,))
+            con.executemany(
+                "INSERT INTO push_snapshot (user_id, ticker, state, zone_where) VALUES (?, ?, ?, ?)",
+                [(uid, t, v.get("state"), v.get("where")) for t, v in snapshot.items()])
+
+
+def set_snapshot_row(uid: int, ticker: str, row: dict | None, *,
+                     path: Path | None = None) -> None:
+    """改一只票的快照；row=None 是删掉（下一次尾盘只重新记，不报变化）。"""
+    with connect(path) as con:
+        con.execute("DELETE FROM push_snapshot WHERE user_id = ? AND ticker = ?", (uid, ticker))
+        if row is not None:
+            con.execute(
+                "INSERT INTO push_snapshot (user_id, ticker, state, zone_where) VALUES (?, ?, ?, ?)",
+                (uid, ticker, row.get("state"), row.get("where")))
 
 
 # --------------------------------------------------------------------------

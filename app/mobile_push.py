@@ -1,0 +1,281 @@
+# -*- coding: utf-8 -*-
+"""手机推送：每分钟看一眼有没有新的扫描，按用户比出新发生的事，一份扫描一个用户只推一条。
+
+默认不启动。MOBILE_PUSH=1 才在服务启动时起轮询（只支持单进程部署 —— 多个 worker 会各推一遍）。
+
+每个用户记三样东西（mobile_store 的 push_* 表）：
+  - cursor    处理到哪一份扫描。没变就什么都不做
+  - snapshot  上一次尾盘扫描时每只票「按这个用户的价值区」的状态和位置
+  - seen      报过的事的 id（申报、内部人、止损、日历）
+
+新扫描来了以后报什么：
+  状态类    跌破 20 日线（右侧止损）/ 状态变了 / 进入价值区 / 跌破价值区下沿。
+            后三样是拿这次和 snapshot 比出来的，所以用户自己填的区间也能报「进入价值区」
+            （动态页做不到这一点：它不存历史）。只在尾盘扫描比 —— 开盘那份的状态是盘中价算的
+  申报类    近 7 天 8-K 里要紧的两档（urgent / important），没报过的
+  内部人    买入汇总的笔数或人数变了
+  日历类    财报 / 除息在 CALENDAR_DAYS 天内。默认关
+
+第一次（用户刚登记设备、还没有 cursor）只记账不推：否则一开通知就把现状当新闻全推一遍。
+用户关掉的类别照样记账，之后再打开不会补推旧事。
+
+发送走 Expo 推送服务（https://docs.expo.dev/push-notifications/sending-notifications/）。
+推送内容（代码和事件标题）会经过 Expo 的服务器。没查回执（receipts）：只处理发送当下
+返回的错误，其中 DeviceNotRegistered 的设备直接删掉。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+from contextlib import suppress
+from datetime import date, timedelta
+
+import httpx
+
+from . import mobile_store as store
+from . import ticker_card_service as tc
+from .mobile_service import Shared, _Ctx, feed_items, snapshot_row
+from .mobile_view import RIGHT_SIDE, ZONE_STATES
+
+log = logging.getLogger("mobile_push")
+
+EXPO_URL = "https://exp.host/--/api/v2/push/send"
+BATCH = 100                 # Expo 一次请求最多 100 条
+CALENDAR_DAYS = 2           # 财报 / 除息提前这么多天提醒
+DIGEST_LINES = 4            # 一条通知里最多列几件事
+TIER_ORDER = {"urgent": 0, "important": 1, "headline": 2}
+TOKEN_RE = re.compile(r"^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{1,200}\]$")
+
+
+def valid_token(token: str) -> bool:
+    return bool(TOKEN_RE.match(token or ""))
+
+
+def scan_key(scan: dict | None) -> str | None:
+    if not scan or not scan.get("generated_et"):
+        return None
+    return f"{scan.get('mode')}:{scan['generated_et']}"
+
+
+# --------------------------------------------------------------------------
+# 比出新发生的事（纯函数）
+# --------------------------------------------------------------------------
+
+def plan(ctx: _Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
+    """这份扫描对这个用户要做什么。None = 这份已经处理过（或还没有扫描）。
+
+    返回 {"cursor", "events", "snapshot", "seen"}：events 是要推的（已按偏好过滤、要紧的在前），
+    snapshot 是要整份换上的新快照（开盘扫描为 None = 不动），seen 是要记成「报过」的 id。"""
+    key = scan_key(ctx.scan)
+    if key is None or st["cursor"] == key:
+        return None
+    closing = ctx.scan.get("mode") == "close"
+    baseline = st["cursor"] is None
+    try:
+        today = date.fromisoformat(ctx.scan["generated_et"][:10])
+    except ValueError:
+        return None
+    label = tc.STATE_LABEL.get
+
+    events: list[dict] = []
+    seen: set[str] = set()
+    stopped: set[str] = set()
+
+    def push(category, ticker, title, tier):
+        if not baseline and prefs.get(category):
+            events.append({"category": category, "ticker": ticker, "title": title, "tier": tier})
+
+    for i in feed_items(ctx):
+        kind, known = i["kind"], i["id"] in st["seen"]
+        if kind == "stop":
+            stopped.add(i["ticker"])
+            seen.add(i["id"])
+            if not known:
+                push("state", i["ticker"], "收盘跌破 20 日线，右侧状态结束", "urgent")
+        elif kind == "filing":
+            seen.add(i["id"])
+            if not known and i["tier"] in ("urgent", "important"):
+                push("filing", i["ticker"], i["title"], i["tier"])
+        elif kind == "insider":
+            seen.add(i["id"])
+            if not known:
+                push("insider", i["ticker"], i["title"], i["tier"])
+        elif kind in ("earnings", "exdiv"):
+            try:
+                due = date.fromisoformat(i["date"] or "") <= today + timedelta(days=CALENDAR_DAYS)
+            except ValueError:
+                due = False
+            if due:                     # 还没到提醒窗口的先不记，到了再报
+                seen.add(i["id"])
+                if not known:
+                    push("calendar", i["ticker"], f"{i['title']} {i['date'][5:]}", "headline")
+
+    snapshot = None
+    if closing:
+        snapshot = {t: snapshot_row(ctx.row(t)) for t in ctx.tickers if t in ctx.results}
+        for t, now in snapshot.items():
+            was = st["snapshot"].get(t)
+            if not was:                 # 新加进名单的票：只记，不报
+                continue
+            changed = bool(was["state"] and now["state"] and was["state"] != now["state"])
+            if changed and t not in stopped:
+                push("state", t, f"{label(was['state'], was['state'])} → "
+                                 f"{label(now['state'], now['state'])}",
+                     "important" if now["state"] in ZONE_STATES + RIGHT_SIDE else "headline")
+            # 位置变化只在「上一次也有价值区」时才算：区间是刚填 / 刚改的不算行情变化
+            if now["where"] == "below" and was["where"] in ("above", "in"):
+                push("state", t, "跌破价值区下沿", "important")
+            elif now["where"] == "in" and was["where"] == "above" and not changed:
+                push("state", t, "进入价值区", "important")
+
+    events.sort(key=lambda e: TIER_ORDER.get(e["tier"], 3))
+    return {"cursor": key, "events": events, "snapshot": snapshot, "seen": seen}
+
+
+def digest(events: list[dict], scan: dict) -> dict:
+    """多件事合成一条通知。一件事点进去是那只票，多件事点进去是动态页。"""
+    if len(events) == 1:
+        e = events[0]
+        title, body, url = e["ticker"], e["title"], f"/ticker/{e['ticker']}"
+    else:
+        mode = "尾盘" if scan.get("mode") == "close" else "开盘"
+        title = f"{mode}扫描：{len(events)} 件新事"
+        lines = [f"{e['ticker']} {e['title']}" for e in events[:DIGEST_LINES]]
+        if len(events) > DIGEST_LINES:
+            lines.append(f"…还有 {len(events) - DIGEST_LINES} 件")
+        body, url = "\n".join(lines), "/feed"
+    msg = {"title": title, "body": body, "data": {"url": url},
+           "sound": "default", "channelId": "default"}
+    if any(e["tier"] == "urgent" for e in events):
+        msg["priority"] = "high"
+    return msg
+
+
+# --------------------------------------------------------------------------
+# 发送
+# --------------------------------------------------------------------------
+
+async def _post(messages: list[dict]) -> tuple[int, dict]:
+    headers = {"accept": "application/json", "content-type": "application/json"}
+    token = os.environ.get("EXPO_ACCESS_TOKEN", "").strip()
+    if token:                            # 只有在 Expo 后台开了 enhanced push security 才需要
+        headers["authorization"] = f"Bearer {token}"
+    async with httpx.AsyncClient(timeout=15) as client:
+        r = await client.post(EXPO_URL, json=messages, headers=headers)
+    try:
+        return r.status_code, r.json()
+    except ValueError:
+        return r.status_code, {}
+
+
+async def send(messages: list[dict], post=_post) -> dict:
+    """发一批。返回 {"retry": 整批稍后重试吗, "dead": [失效的 token], "errors": [说明]}。
+
+    retry 只在「这次根本没送到 Expo」时为 True（网络不通 / 429 / 5xx）；Expo 明确拒绝的
+    （别的 4xx）和单条失败不重试 —— 重试只会再失败一遍。"""
+    out = {"retry": False, "dead": [], "errors": []}
+    for start in range(0, len(messages), BATCH):
+        chunk = messages[start:start + BATCH]
+        try:
+            status, body = await post(chunk)
+        except (httpx.HTTPError, OSError) as e:
+            out["retry"] = True
+            out["errors"].append(f"连不上推送服务: {type(e).__name__}")
+            continue
+        if status == 429 or status >= 500:
+            out["retry"] = True
+            out["errors"].append(f"推送服务暂时不可用 ({status})")
+            continue
+        if status != 200:
+            codes = ", ".join(str(e.get("code")) for e in body.get("errors", [])) or "无说明"
+            out["errors"].append(f"推送服务拒绝了请求 ({status}: {codes})")
+            continue
+        tickets = body.get("data")
+        if not isinstance(tickets, list):
+            tickets = [tickets] if isinstance(tickets, dict) else []
+        for msg, ticket in zip(chunk, tickets):      # 回执和消息同序
+            if ticket.get("status") == "ok":
+                continue
+            code = (ticket.get("details") or {}).get("error")
+            if code == "DeviceNotRegistered":
+                out["dead"].append(msg["to"])
+            else:
+                out["errors"].append(f"{code or '未知错误'}: {ticket.get('message')}")
+    return out
+
+
+# --------------------------------------------------------------------------
+# 轮询
+# --------------------------------------------------------------------------
+
+def _prepare(user: dict, shared: Shared) -> tuple[dict | None, list[dict]]:
+    ctx = _Ctx(user, shared)
+    p = plan(ctx, store.get_prefs(user["id"]), store.get_push_state(user["id"]))
+    if p is None or not p["events"]:
+        return p, []
+    msg = digest(p["events"], shared.scan)
+    return p, [{"to": d["token"], **msg} for d in store.get_devices(user["id"])]
+
+
+def _commit(user: dict, p: dict) -> None:
+    store.save_push_state(user["id"], cursor=p["cursor"], snapshot=p["snapshot"], seen=p["seen"])
+
+
+async def tick(post=_post) -> int:
+    """处理一轮，返回这一轮推出去的通知条数（一台设备算一条）。"""
+    shared = await asyncio.to_thread(Shared)
+    if scan_key(shared.scan) is None:
+        return 0
+    sent = 0
+    for user in await asyncio.to_thread(store.users_with_devices):
+        try:
+            p, messages = await asyncio.to_thread(_prepare, user, shared)
+            if p is None:
+                continue
+            if messages:
+                result = await send(messages, post)
+                for token in result["dead"]:
+                    await asyncio.to_thread(store.remove_device, token)
+                for err in result["errors"]:
+                    log.warning("推送给 %s: %s", user["name"], err)
+                if result["retry"]:
+                    continue            # 不记账，下一轮整份重来
+                sent += len(messages) - len(result["dead"])
+            await asyncio.to_thread(_commit, user, p)
+        except Exception:  # noqa: BLE001 —— 一个用户出错不能拖住别的用户
+            log.exception("推送轮询处理用户 %s 失败", user["name"])
+    return sent
+
+
+async def run_forever(interval: float) -> None:
+    while True:
+        try:
+            await tick()
+        except Exception:  # noqa: BLE001 —— 轮询不能因为一轮出错就停
+            log.exception("推送轮询这一轮失败")
+        await asyncio.sleep(interval)
+
+
+def enabled() -> bool:
+    return os.environ.get("MOBILE_PUSH", "").strip().lower() in ("1", "true", "yes")
+
+
+def start() -> asyncio.Task | None:
+    """服务启动时调用；没开 MOBILE_PUSH 就不起。"""
+    if not enabled():
+        return None
+    try:
+        interval = max(10.0, float(os.environ.get("MOBILE_PUSH_INTERVAL", "60")))
+    except ValueError:
+        interval = 60.0
+    log.info("推送轮询已启动，每 %.0f 秒一轮", interval)
+    return asyncio.get_running_loop().create_task(run_forever(interval))
+
+
+async def stop(task: asyncio.Task | None) -> None:
+    if task is not None:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task

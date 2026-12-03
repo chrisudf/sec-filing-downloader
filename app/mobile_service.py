@@ -9,6 +9,10 @@
     DELETE /api/m/me/zones/{ticker}     清掉自己填的，回到默认区间
     GET    /api/m/ticker/{ticker}       个股卡片
     GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
+    GET    /api/m/me/notify             推送：服务器开没开、我登记了几台设备、各类别的开关
+    PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..}
+    PUT    /api/m/me/devices            登记这台设备 {"token": "ExponentPushToken[..]", "platform": "ios"}
+    DELETE /api/m/me/devices/{token}    注销这台设备（退出登录时调）
 
 登录：请求头 Authorization: Bearer <token>，token 用 `python -m app.mobile_store` 发。
 站点前面的 Caddy basic_auth 要对 /api/m/* 放行（一个请求只能带一个 Authorization）。
@@ -100,19 +104,27 @@ def _scan_meta(scan: dict | None) -> dict | None:
     }
 
 
-class _Ctx:
-    """一次请求里要用到的全部输入，各读一次。"""
+class Shared:
+    """和用户无关的输入：scanner 配置、最近一份扫描、PE 批量表。各读一次，
+    推送轮询时多个用户共用一份。"""
 
-    def __init__(self, user: dict, scanner_dir: Path | None = None,
-                 pe_dir: Path | None = None):
-        sdir = scanner_dir or tc.SCANNER_DIR
-        self.user = user
-        self.sdir = sdir
-        self.cfg = _config(sdir)
-        self.scan = tc._latest_scan(sdir)
+    def __init__(self, scanner_dir: Path | None = None, pe_dir: Path | None = None):
+        self.sdir = scanner_dir or tc.SCANNER_DIR
+        self.cfg = _config(self.sdir)
+        self.scan = tc._latest_scan(self.sdir)
         self.results = {r.get("symbol"): r for r in (self.scan or {}).get("results", [])}
         f = pe_rank_service.latest_file(pe_dir)
         self.pe = tc._read_json(f) if f else None
+
+
+class _Ctx:
+    """一个用户看到的东西：共享输入 + 这个用户的名单和价值区。"""
+
+    def __init__(self, user: dict, shared: Shared | None = None):
+        shared = shared or Shared()
+        self.user = user
+        self.sdir, self.cfg, self.scan = shared.sdir, shared.cfg, shared.scan
+        self.results, self.pe = shared.results, shared.pe
         self.user_zones = store.get_zones(user["id"])
         self.allow_default = _defaults_allowed(user)
         own = store.get_watchlist(user["id"])
@@ -163,6 +175,21 @@ class _Ctx:
                 "rows": [self.row(t) for t in self.tickers]}
 
 
+def snapshot_row(row: dict) -> dict:
+    """推送轮询记的那一小份：这只票按这个用户的价值区的状态和位置。"""
+    return {"state": row["state"], "where": (row["zone_pos"] or {}).get("where")}
+
+
+def _resnapshot(ctx: _Ctx, ticker: str) -> None:
+    """用户改了一只票的价值区之后，把推送快照里这只票对齐到新区间。
+
+    不对齐的话，下一次尾盘会把「区间变了导致的标签变化」当成行情变化推出去。
+    最近一份不是尾盘扫描时（状态是盘中价算的）直接删掉这一行：下次尾盘只重新记，不报。"""
+    closing = (ctx.scan or {}).get("mode") == "close"
+    row = snapshot_row(ctx.row(ticker)) if closing and ticker in ctx.results else None
+    store.set_snapshot_row(ctx.user["id"], ticker, row)
+
+
 # --------------------------------------------------------------------------
 # 动态
 # --------------------------------------------------------------------------
@@ -188,9 +215,12 @@ def feed_items(ctx: _Ctx) -> list[dict]:
         return []
     items: list[dict] = []
 
-    def add(kind, ticker, day, title, *, detail=None, tier="headline", url=None, key=""):
-        items.append({"id": f"{kind}:{ticker}:{day}:{key}", "kind": kind, "ticker": ticker,
-                      "date": day, "title": title, "detail": detail, "tier": tier, "url": url})
+    def add(kind, ticker, day, title, *, detail=None, tier="headline", url=None, key="",
+            ident=None):
+        # id 对同一件事要跨扫描不变 —— 推送靠它判断「这件事报过没有」
+        items.append({"id": ident or f"{kind}:{ticker}:{day}:{key}", "kind": kind,
+                      "ticker": ticker, "date": day, "title": title, "detail": detail,
+                      "tier": tier, "url": url})
 
     for t in ctx.tickers:
         res = ctx.results.get(t)
@@ -231,7 +261,9 @@ def feed_items(ctx: _Ctx) -> list[dict]:
             add("insider", t, day,
                 f"近 {ins.get('window_days')} 天 {ins.get('n_buyers')} 名内部人买入"
                 + (f"，合计 ${value / 1e6:.1f}M" if value else ""),
-                tier="important" if ins.get("cluster") else "headline")
+                tier="important" if ins.get("cluster") else "headline",
+                # 汇总是滚动窗口，天天都在；只有笔数或人数变了才算新的一件事
+                ident=f"insider:{t}:{ins.get('n')}:{ins.get('n_buyers')}")
 
         if _soon(row["earnings"], today):
             add("earnings", t, row["earnings"], "财报")
@@ -284,6 +316,18 @@ class ZoneBody(BaseModel):
     hi: float
 
 
+class NotifyBody(BaseModel):
+    state: bool | None = None
+    filing: bool | None = None
+    insider: bool | None = None
+    calendar: bool | None = None
+
+
+class DeviceBody(BaseModel):
+    token: str
+    platform: str
+
+
 @router.get("/me")
 def me(user: dict = Depends(current_user)):
     ctx = _Ctx(user)
@@ -318,14 +362,18 @@ def put_zone(ticker: str, body: ZoneBody, user: dict = Depends(current_user)):
     if z is None:
         raise edgar.EdgarError(400, "价值区要两个正数，下沿小于上沿")
     store.set_zone(user["id"], ticker, z[0], z[1], date.today().isoformat())
-    return card(_Ctx(user), ticker)
+    ctx = _Ctx(user)
+    _resnapshot(ctx, ticker)
+    return card(ctx, ticker)
 
 
 @router.delete("/me/zones/{ticker}")
 def delete_zone(ticker: str, user: dict = Depends(current_user)):
     ticker = validate_ticker(ticker)
     store.delete_zone(user["id"], ticker)
-    return card(_Ctx(user), ticker)
+    ctx = _Ctx(user)
+    _resnapshot(ctx, ticker)
+    return card(ctx, ticker)
 
 
 @router.get("/ticker/{ticker}")
@@ -337,3 +385,43 @@ def ticker_card(ticker: str, user: dict = Depends(current_user)):
 def feed(user: dict = Depends(current_user)):
     ctx = _Ctx(user)
     return {"scan": _scan_meta(ctx.scan), "items": feed_items(ctx)}
+
+
+# --------------------------------------------------------------------------
+# 推送：设备和类别开关（轮询和发送在 mobile_push.py）
+# --------------------------------------------------------------------------
+
+def _notify(user: dict) -> dict:
+    from . import mobile_push       # 轮询模块反过来依赖本模块，这里用到时再引
+    return {"server_enabled": mobile_push.enabled(),
+            "devices": len(store.get_devices(user["id"])),
+            "prefs": store.get_prefs(user["id"])}
+
+
+@router.get("/me/notify")
+def get_notify(user: dict = Depends(current_user)):
+    return _notify(user)
+
+
+@router.put("/me/notify")
+def put_notify(body: NotifyBody, user: dict = Depends(current_user)):
+    store.set_prefs(user["id"], body.model_dump())
+    return _notify(user)
+
+
+@router.put("/me/devices")
+def put_device(body: DeviceBody, user: dict = Depends(current_user)):
+    from . import mobile_push
+    token = body.token.strip()
+    if not mobile_push.valid_token(token):
+        raise edgar.EdgarError(400, "推送 token 格式不对")
+    if body.platform not in ("ios", "android"):
+        raise edgar.EdgarError(400, "platform 只能是 ios 或 android")
+    store.add_device(user["id"], token, body.platform)
+    return _notify(user)
+
+
+@router.delete("/me/devices/{token}")
+def delete_device(token: str, user: dict = Depends(current_user)):
+    store.remove_device(token, uid=user["id"])
+    return _notify(user)

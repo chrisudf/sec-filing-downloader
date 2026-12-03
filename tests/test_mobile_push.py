@@ -1,0 +1,402 @@
+# -*- coding: utf-8 -*-
+"""手机推送：设备登记、类别开关、比出新事件、合成一条通知、发送失败的处理。
+
+发送函数全部是假的（不联网）。假 scanner 目录和用户库沿用 test_mobile_service 的 env。
+"""
+import asyncio
+
+import httpx
+import pytest
+
+from app import mobile_push as push
+from app import mobile_store as store
+from tests.test_mobile_service import SECRET, _res, _write_scan, env  # noqa: F401 —— env 是 fixture
+
+TOKEN_A = "ExponentPushToken[aaaaaaaaaaaaaaaaaaaaaa]"
+TOKEN_B = "ExponentPushToken[bbbbbbbbbbbbbbbbbbbbbb]"
+DAY1 = "2026-11-27T16:00:00-05:00"
+DAY2 = "2026-11-30T16:00:00-05:00"
+DAY3 = "2026-12-01T16:00:00-05:00"
+
+FILING = {"8k": {"events": [{"tier": "urgent", "form": "8-K", "filed": "2026-11-30",
+                             "labels": [["", "重述", "urgent"]], "snippet": SECRET,
+                             "url": "https://www.sec.gov/y.htm"}]}}
+INSIDER = {"insider": {"summary": {"n": 2, "n_buyers": 2, "value": 2.5e6, "cluster": True,
+                                   "window_days": 180}}}
+
+
+class FakeExpo:
+    """记下每次请求；默认全部成功，可以指定 HTTP 状态、某个 token 的错误或直接抛异常。"""
+
+    def __init__(self):
+        self.calls: list[list[dict]] = []
+        self.status = 200
+        self.errors: dict[str, str] = {}
+        self.exc: Exception | None = None
+
+    async def __call__(self, messages):
+        self.calls.append(messages)
+        if self.exc:
+            raise self.exc
+        if self.status != 200:
+            return self.status, {"errors": [{"code": "X", "message": "x"}]}
+        return 200, {"data": [
+            {"status": "error", "message": "m", "details": {"error": self.errors[m["to"]]}}
+            if m["to"] in self.errors else {"status": "ok", "id": "t"} for m in messages]}
+
+    @property
+    def sent(self) -> list[dict]:
+        return [m for call in self.calls for m in call]
+
+
+def _tick(expo) -> int:
+    return asyncio.run(push.tick(post=expo))
+
+
+def _quiet(sdir, generated, *rows):
+    """一份没有财报 / 申报 / 内部人的尾盘扫描：只有状态和价格。"""
+    _write_scan(sdir, [_res(sym, state, close, prev=prev, earnings=None, **extra)
+                       for sym, state, close, prev, extra in rows], generated=generated)
+
+
+def _row(sym, state, close, prev="UPTREND", **extra):
+    return sym, state, close, prev, extra
+
+
+@pytest.fixture
+def phone(env):  # noqa: F811
+    """一个登记了一台设备、已经记过一次账（基线）的用户。"""
+    client, login, sdir = env
+    h = login("alice", owner=True)
+    _quiet(sdir, DAY1, _row("AAA", "UPTREND", 110.0), _row("BBB", "TREND", 60.0),
+           _row("IDX", "UPTREND", 500.0))
+    assert client.put("/api/m/me/devices", json={"token": TOKEN_A, "platform": "ios"},
+                      headers=h).status_code == 200
+    expo = FakeExpo()
+    assert _tick(expo) == 0 and expo.calls == []          # 第一次只记账
+    return client, h, sdir, expo
+
+
+# --------------------------------------------------------------------------
+# 设备和类别开关
+# --------------------------------------------------------------------------
+
+def test_valid_token():
+    assert push.valid_token(TOKEN_A)
+    assert push.valid_token("ExpoPushToken[abc-DEF_123]")
+    for bad in ("", "abc", "ExponentPushToken[]", "ExponentPushToken[a b]",
+                "ExponentPushToken[a]x", "x ExponentPushToken[a]", None):
+        assert not push.valid_token(bad)
+
+
+def test_register_and_remove_device(env, monkeypatch):  # noqa: F811
+    client, login, _ = env
+    a, b = login("a"), login("b")
+    assert client.get("/api/m/me/notify", headers=a).json() == {
+        "server_enabled": False, "devices": 0,
+        "prefs": {"state": True, "filing": True, "insider": True, "calendar": False}}
+    monkeypatch.setenv("MOBILE_PUSH", "1")
+    r = client.put("/api/m/me/devices", json={"token": TOKEN_A, "platform": "ios"}, headers=a)
+    assert r.json()["devices"] == 1 and r.json()["server_enabled"] is True
+    client.put("/api/m/me/devices", json={"token": TOKEN_A, "platform": "ios"}, headers=a)
+    assert client.get("/api/m/me/notify", headers=a).json()["devices"] == 1      # 重复登记不多一行
+    for body in ({"token": "nope", "platform": "ios"}, {"token": TOKEN_B, "platform": "web"}):
+        assert client.put("/api/m/me/devices", json=body, headers=a).status_code == 400
+    assert client.put("/api/m/me/devices", json={"token": TOKEN_A, "platform": "ios"}).status_code == 401
+
+    # 别人删不掉我的设备
+    client.delete(f"/api/m/me/devices/{TOKEN_A}", headers=b)
+    assert client.get("/api/m/me/notify", headers=a).json()["devices"] == 1
+    # 同一台手机换了登录用户：设备跟着换人，原用户不再收
+    client.put("/api/m/me/devices", json={"token": TOKEN_A, "platform": "ios"}, headers=b)
+    assert client.get("/api/m/me/notify", headers=a).json()["devices"] == 0
+    assert client.get("/api/m/me/notify", headers=b).json()["devices"] == 1
+    assert client.delete(f"/api/m/me/devices/{TOKEN_A}", headers=b).json()["devices"] == 0
+
+
+def test_prefs_partial_update(env):  # noqa: F811
+    client, login, _ = env
+    h = login("alice")
+    r = client.put("/api/m/me/notify", json={"calendar": True, "insider": False}, headers=h)
+    assert r.json()["prefs"] == {"state": True, "filing": True, "insider": False, "calendar": True}
+    r = client.put("/api/m/me/notify", json={"state": False}, headers=h)
+    assert r.json()["prefs"] == {"state": False, "filing": True, "insider": False, "calendar": True}
+    assert client.put("/api/m/me/notify", json={"state": "maybe"}, headers=h).status_code == 422
+
+
+def test_device_cap_keeps_newest(tmp_path):
+    db = tmp_path / "d.db"
+    uid, _ = store.add_user("a", path=db)
+    for i in range(store.MAX_DEVICES + 3):
+        store.add_device(uid, f"ExponentPushToken[t{i}]", "ios", path=db)
+    tokens = [d["token"] for d in store.get_devices(uid, path=db)]
+    assert len(tokens) == store.MAX_DEVICES and "ExponentPushToken[t0]" not in tokens
+    assert f"ExponentPushToken[t{store.MAX_DEVICES + 2}]" in tokens
+
+
+def test_revoking_tokens_also_drops_devices(tmp_path):
+    db = tmp_path / "d.db"
+    uid, _ = store.add_user("a", path=db)
+    other, _ = store.add_user("b", path=db)
+    store.add_device(uid, TOKEN_A, "ios", path=db)
+    store.add_device(other, TOKEN_B, "ios", path=db)
+    store.revoke_tokens("a", path=db)
+    assert store.get_devices(uid, path=db) == []
+    assert len(store.get_devices(other, path=db)) == 1
+
+
+def test_poller_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("MOBILE_PUSH", raising=False)
+    assert push.enabled() is False
+
+    async def go():
+        return push.start()
+    assert asyncio.run(go()) is None
+
+
+# --------------------------------------------------------------------------
+# 比出新事件
+# --------------------------------------------------------------------------
+
+def test_first_scan_only_baselines_then_same_scan_is_ignored(phone):
+    _, _, _, expo = phone
+    st = store.get_push_state(1)
+    assert st["cursor"] == f"close:{DAY1}"
+    assert st["snapshot"]["AAA"] == {"state": "UPTREND", "where": "above"}
+    assert _tick(expo) == 0 and expo.calls == []          # 同一份扫描不再处理
+
+
+def test_several_events_become_one_notification(phone):
+    _, _, sdir, expo = phone
+    _quiet(sdir, DAY2,
+           _row("AAA", "LEFT_ZONE", 95.0, **FILING, **INSIDER),      # 进区 + 申报 + 内部人
+           _row("BBB", "PULLBACK", 55.0, prev="TREND"),              # 右侧止损
+           _row("IDX", "UPTREND", 505.0))                            # 没事
+    assert _tick(expo) == 1
+    (msg,) = expo.sent
+    assert msg["to"] == TOKEN_A
+    assert msg["title"] == "尾盘扫描：4 件新事"
+    lines = msg["body"].split("\n")
+    assert lines[0] in ("BBB 收盘跌破 20 日线，右侧状态结束", "AAA 8-K：重述")   # 要紧的在前
+    assert set(lines) == {"BBB 收盘跌破 20 日线，右侧状态结束", "AAA 8-K：重述",
+                          "AAA 趋势上方 → 价值区内(左侧)",
+                          "AAA 近 180 天 2 名内部人买入，合计 $2.5M"}
+    assert msg["data"] == {"url": "/feed"} and msg["priority"] == "high"
+    assert msg["sound"] == "default" and msg["channelId"] == "default"
+    assert SECRET not in str(msg)                          # 申报摘要和 scanner 的 notes 不进通知
+    # 止损当天不再另报一次「右侧持仓 → 回调中」
+    assert not any("右侧持仓" in line for line in lines)
+    assert _tick(expo) == 0 and len(expo.calls) == 1       # 报过的不再报
+
+    # 下一份扫描里申报和内部人汇总还在（7 天 / 180 天窗口），不重复报
+    _quiet(sdir, DAY3, _row("AAA", "LEFT_ZONE", 95.0, prev="LEFT_ZONE", **FILING, **INSIDER),
+           _row("BBB", "PULLBACK", 55.0, prev="PULLBACK"), _row("IDX", "UPTREND", 505.0))
+    assert _tick(expo) == 0 and len(expo.calls) == 1
+
+
+def test_single_event_opens_the_ticker(phone):
+    _, _, sdir, expo = phone
+    _quiet(sdir, DAY2, _row("AAA", "PULLBACK", 108.0), _row("BBB", "TREND", 61.0, prev="TREND"),
+           _row("IDX", "UPTREND", 500.0))
+    assert _tick(expo) == 1
+    (msg,) = expo.sent
+    assert msg["title"] == "AAA" and msg["body"] == "趋势上方 → 回调中(20日线下)"
+    assert msg["data"] == {"url": "/ticker/AAA"} and "priority" not in msg
+
+
+def test_long_digest_is_truncated(phone):
+    client, h, sdir, expo = phone
+    names = ["AAA", "BBB", "IDX", "CCC", "DDD", "EEE"]
+    client.put("/api/m/me/watchlist", json={"tickers": names}, headers=h)
+    px = {"AAA": 110.0, "BBB": 60.0, "IDX": 500.0}        # 原有三只价格不动，只看状态
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 110.0), _row("BBB", "TREND", 60.0, prev="TREND"),
+           _row("IDX", "UPTREND", 500.0), *[_row(n, "UPTREND", 50.0) for n in names[3:]])
+    _tick(expo)                                            # 新加的票只记账
+    assert expo.calls == []
+    _quiet(sdir, DAY3, *[_row(n, "PULLBACK", px.get(n, 50.0)) for n in names])
+    assert _tick(expo) == 1
+    body = expo.sent[0]["body"].split("\n")
+    assert expo.sent[0]["title"] == "尾盘扫描：6 件新事"
+    assert len(body) == push.DIGEST_LINES + 1 and body[-1] == "…还有 2 件"
+
+
+def test_own_zone_gets_enter_and_break_events(phone):
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/watchlist", json={"tickers": ["BBB"]}, headers=h)
+    client.put("/api/m/me/zones/BBB", json={"lo": 50, "hi": 58}, headers=h)     # 现价 60，在上方
+    assert store.get_push_state(1)["snapshot"]["BBB"] == {"state": "TREND", "where": "above"}
+
+    _quiet(sdir, DAY2, _row("BBB", "TREND", 57.0, prev="TREND"))    # 还在 20 日线上，但进了我的区间
+    assert _tick(expo) == 1
+    assert expo.sent[-1]["body"] == "进入价值区"
+
+    _quiet(sdir, DAY3, _row("BBB", "TREND", 49.0, prev="TREND"))    # 跌破我的下沿
+    assert _tick(expo) == 1
+    assert expo.sent[-1]["body"] == "跌破价值区下沿"
+
+    _quiet(sdir, "2026-12-02T16:00:00-05:00", _row("BBB", "TREND", 48.0, prev="TREND"))
+    assert _tick(expo) == 0                                # 一直在下面不反复报
+
+
+def test_state_change_under_own_zone_uses_own_labels(phone):
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/watchlist", json={"tickers": ["IDX"]}, headers=h)
+    client.put("/api/m/me/zones/IDX", json={"lo": 450, "hi": 495}, headers=h)
+    # scanner 没有 IDX 的价值区，只会说 UPTREND → PULLBACK；按我的区间是进了区内
+    _quiet(sdir, DAY2, _row("IDX", "PULLBACK", 490.0))
+    assert _tick(expo) == 1
+    assert expo.sent[-1]["body"] == "趋势上方 → 价值区内(左侧)"
+
+
+def test_editing_a_zone_is_not_reported_as_a_market_move(phone):
+    client, h, sdir, expo = phone
+    # AAA 110，默认区间 90–100：上方。改成 105–115 后变成区内 —— 是我改的，不是行情
+    client.put("/api/m/me/zones/AAA", json={"lo": 105, "hi": 115}, headers=h)
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 110.0), _row("BBB", "TREND", 60.0, prev="TREND"),
+           _row("IDX", "UPTREND", 500.0))
+    assert _tick(expo) == 0 and expo.calls == []
+    # 清掉回到默认，同理
+    client.delete("/api/m/me/zones/AAA", headers=h)
+    _quiet(sdir, DAY3, _row("AAA", "UPTREND", 110.0), _row("BBB", "TREND", 60.0, prev="TREND"),
+           _row("IDX", "UPTREND", 500.0))
+    assert _tick(expo) == 0 and expo.calls == []
+
+
+def test_zone_edit_during_open_scan_drops_the_row(phone):
+    client, h, sdir, expo = phone
+    _write_scan(sdir, [_res("AAA", "PULLBACK", 97.0, earnings=None)], mode="open",
+                generated="2026-11-30T09:45:00-05:00")
+    client.put("/api/m/me/zones/AAA", json={"lo": 95, "hi": 99}, headers=h)
+    assert "AAA" not in store.get_push_state(1)["snapshot"]     # 盘中状态不进快照
+    _quiet(sdir, DAY2, _row("AAA", "LEFT_ZONE", 97.0), _row("BBB", "TREND", 60.0, prev="TREND"),
+           _row("IDX", "UPTREND", 500.0))
+    _tick(expo)
+    assert not [m for m in expo.sent if "AAA" in m["title"] + m["body"]]
+
+
+def test_open_scan_reports_filings_but_not_state(phone):
+    _, _, sdir, expo = phone
+    before = store.get_push_state(1)["snapshot"]
+    _write_scan(sdir, [_res("AAA", "PULLBACK", 97.0, earnings=None, **FILING),
+                       _res("BBB", "PULLBACK", 50.0, prev="TREND", earnings=None)],
+                mode="open", generated="2026-11-30T09:45:00-05:00")
+    assert _tick(expo) == 1
+    assert expo.sent[0]["title"] == "AAA" and expo.sent[0]["body"] == "8-K：重述"
+    assert store.get_push_state(1)["snapshot"] == before        # 开盘扫描不动快照
+
+
+def test_switched_off_categories_are_recorded_not_replayed(phone):
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/notify", json={"state": False, "filing": False, "insider": False},
+               headers=h)
+    _quiet(sdir, DAY2, _row("AAA", "LEFT_ZONE", 95.0, **FILING, **INSIDER),
+           _row("BBB", "PULLBACK", 55.0, prev="TREND"), _row("IDX", "UPTREND", 500.0))
+    assert _tick(expo) == 0 and expo.calls == []
+    client.put("/api/m/me/notify", json={"state": True, "filing": True, "insider": True},
+               headers=h)
+    _quiet(sdir, DAY3, _row("AAA", "LEFT_ZONE", 95.0, prev="LEFT_ZONE", **FILING, **INSIDER),
+           _row("BBB", "PULLBACK", 55.0, prev="PULLBACK"), _row("IDX", "UPTREND", 500.0))
+    assert _tick(expo) == 0 and expo.calls == []           # 关着的时候发生的事，打开后不补推
+
+
+def test_calendar_is_opt_in_and_waits_for_the_window(phone):
+    client, h, sdir, expo = phone
+    rows = lambda earnings: [_res("AAA", "UPTREND", 110.0, earnings=earnings),  # noqa: E731
+                             _res("BBB", "TREND", 60.0, prev="TREND", earnings=None),
+                             _res("IDX", "UPTREND", 500.0, earnings=None)]
+    _write_scan(sdir, rows("2026-12-02"), generated=DAY2)          # 11-30 看 12-02：两天内，但默认关
+    assert _tick(expo) == 0
+    client.put("/api/m/me/notify", json={"calendar": True}, headers=h)
+    _write_scan(sdir, rows("2026-12-02"), generated=DAY3)
+    assert _tick(expo) == 0                                # 关着时已经记过，不补推
+
+    _write_scan(sdir, rows("2026-12-10"), generated="2026-12-04T16:00:00-05:00")   # 还有 6 天：不报
+    assert _tick(expo) == 0
+    _write_scan(sdir, rows("2026-12-10"), generated="2026-12-08T16:00:00-05:00")   # 还有 2 天：报
+    assert _tick(expo) == 1
+    assert expo.sent[-1]["title"] == "AAA" and expo.sent[-1]["body"] == "财报 12-10"
+    _write_scan(sdir, rows("2026-12-10"), generated="2026-12-09T16:00:00-05:00")
+    assert _tick(expo) == 0                                # 只报一次
+
+
+def test_users_get_their_own_events(phone):
+    client, _, sdir, expo = phone
+    b = {"Authorization": f"Bearer {store.add_user('bob')[1]}"}
+    client.put("/api/m/me/watchlist", json={"tickers": ["IDX"]}, headers=b)
+    client.put("/api/m/me/devices", json={"token": TOKEN_B, "platform": "android"}, headers=b)
+    assert _tick(expo) == 0                                # bob 的基线
+    _quiet(sdir, DAY2, _row("AAA", "PULLBACK", 108.0), _row("BBB", "TREND", 60.0, prev="TREND"),
+           _row("IDX", "PULLBACK", 480.0))
+    assert _tick(expo) == 2
+    by = {m["to"]: m for m in expo.sent}
+    assert by[TOKEN_A]["title"] == "尾盘扫描：2 件新事"       # alice 看默认名单：AAA 和 IDX
+    assert by[TOKEN_B]["title"] == "IDX"                    # bob 只有 IDX
+    assert "AAA" not in str(by[TOKEN_B])
+
+
+def test_no_devices_no_work(env):  # noqa: F811
+    _, login, _ = env
+    login("alice")
+    expo = FakeExpo()
+    assert _tick(expo) == 0 and expo.calls == []
+    assert store.get_push_state(1)["cursor"] is None       # 没设备的用户不记账
+
+
+# --------------------------------------------------------------------------
+# 发送失败
+# --------------------------------------------------------------------------
+
+def _one_event(sdir, generated=DAY2):
+    _quiet(sdir, generated, _row("AAA", "PULLBACK", 108.0), _row("BBB", "TREND", 60.0, prev="TREND"),
+           _row("IDX", "UPTREND", 500.0))
+
+
+def test_dead_device_is_removed(phone):
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/devices", json={"token": TOKEN_B, "platform": "android"}, headers=h)
+    expo.errors[TOKEN_A] = "DeviceNotRegistered"
+    _one_event(sdir)
+    assert _tick(expo) == 1                                # 两台里送到一台
+    assert [d["token"] for d in store.get_devices(1)] == [TOKEN_B]
+    assert store.get_push_state(1)["cursor"] == f"close:{DAY2}"
+
+
+@pytest.mark.parametrize("failure", ["500", "429", "network"])
+def test_transient_failure_is_retried_next_tick(phone, failure):
+    _, _, sdir, expo = phone
+    if failure == "network":
+        expo.exc = httpx.ConnectError("boom")
+    else:
+        expo.status = int(failure)
+    _one_event(sdir)
+    assert _tick(expo) == 0
+    assert store.get_push_state(1)["cursor"] == f"close:{DAY1}"     # 没记账
+    expo.exc, expo.status = None, 200
+    assert _tick(expo) == 1 and expo.sent[-1]["title"] == "AAA"     # 下一轮整份重来
+    assert _tick(expo) == 0
+
+
+def test_rejected_request_is_not_retried(phone):
+    _, _, sdir, expo = phone
+    expo.status = 400
+    _one_event(sdir)
+    _tick(expo)
+    assert store.get_push_state(1)["cursor"] == f"close:{DAY2}"     # 记账，不再重发同一份
+    expo.status = 200
+    assert _tick(expo) == 0 and len(expo.calls) == 1
+
+
+def test_other_ticket_errors_keep_the_device(phone):
+    _, _, sdir, expo = phone
+    expo.errors[TOKEN_A] = "MessageRateExceeded"
+    _one_event(sdir)
+    _tick(expo)
+    assert [d["token"] for d in store.get_devices(1)] == [TOKEN_A]
+
+
+def test_batches_of_100():
+    expo = FakeExpo()
+    messages = [{"to": f"ExponentPushToken[t{i}]", "title": "t", "body": "b"} for i in range(250)]
+    result = asyncio.run(push.send(messages, expo))
+    assert [len(c) for c in expo.calls] == [100, 100, 50]
+    assert result == {"retry": False, "dead": [], "errors": []}

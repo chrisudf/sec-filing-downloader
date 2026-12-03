@@ -18,6 +18,10 @@
 | DELETE | `/api/m/me/zones/{ticker}` | 清掉自己填的，回到默认区间 |
 | GET | `/api/m/ticker/{ticker}` | 个股卡片 |
 | GET | `/api/m/feed` | 动态：最近一份扫描里和我名单有关的事 |
+| GET | `/api/m/me/notify` | 推送：服务器开没开、我登记了几台设备、各类别开关 |
+| PUT | `/api/m/me/notify` | 改类别开关，只改给了的项 `{"calendar": true}` |
+| PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}` |
+| DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 
 请求头带 `Authorization: Bearer <token>`，没有或不对一律 401。
 
@@ -28,7 +32,7 @@
 ```bash
 python -m app.mobile_store add-user alice --owner   # 打印一次 token，之后查不回来
 python -m app.mobile_store new-token alice          # 再发一个
-python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token
+python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
 python -m app.mobile_store list-users
 ```
 
@@ -46,6 +50,35 @@ python -m app.mobile_store list-users
   和 `scanner.next_state` 同一套判定。**改 scanner 的状态机或 `zone_position` 文案时要同步改
   `mobile_view.py`。**
 
+## 推送
+
+代码在 `app/mobile_push.py`。**默认不启动**，`MOBILE_PUSH=1` 才在服务启动时起一个轮询
+（每分钟一轮）。只支持单进程部署，多个 worker 会各推一遍。
+
+每来一份新扫描，按用户比出新发生的事，**一个用户一份扫描只推一条**：一件事时标题是代码、
+点进去是那只票；多件事时合成「尾盘扫描：N 件新事」、点进去是动态页。
+
+| 类别 | 报什么 | 默认 |
+|---|---|---|
+| `state` | 跌破 20 日线（右侧止损）、状态变了、进入价值区、跌破价值区下沿 | 开 |
+| `filing` | 近 7 天 8-K 里要紧的两档 | 开 |
+| `insider` | 内部人买入汇总的笔数或人数变了 | 开 |
+| `calendar` | 财报 / 除息在 2 天内 | 关 |
+
+几条规则：
+
+- 状态和价值区位置是拿这次尾盘和**上一次尾盘记下的快照**比出来的，按用户自己的价值区算。
+  所以自己填的区间也能报「进入价值区」（动态页不存历史，做不到）。开盘扫描不比状态。
+- 用户刚登记设备的第一轮只记账不推。
+- 用户关掉的类别照样记账，之后打开不补推旧事。
+- 用户改了某只票的价值区，快照里这只票当场对齐到新区间，不会把「改区间导致的标签变化」
+  当成行情推出去。
+- Expo 说设备失效（`DeviceNotRegistered`）就删掉这台设备。网络不通、429、5xx 不记账，
+  下一轮整份重来；Expo 明确拒绝的请求不重试。
+
+发送走 Expo 推送服务，不需要密钥（除非在 Expo 后台开了 enhanced push security，那时配
+`EXPO_ACCESS_TOKEN`）。**通知内容（代码和事件标题）会经过 Expo 的服务器。**
+
 ## 不往外给的东西
 
 scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `optflow`、市场状态里的
@@ -59,6 +92,9 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_DB` | `jobs/mobile/mobile.db` | 用户库路径 |
 | `MOBILE_PUBLIC_DEFAULT_ZONES` | `1` | 设成 `0` 后，非 owner 用户看不到默认价值区，只剩自己填的 |
 | `MOBILE_CORS_ORIGINS` | 空 | 逗号分隔的来源。只有用浏览器调试 app 的网页版时才需要 |
+| `MOBILE_PUSH` | 空（不推） | 设成 `1` 才起推送轮询 |
+| `MOBILE_PUSH_INTERVAL` | `60` | 轮询间隔（秒），最小 10 |
+| `EXPO_ACCESS_TOKEN` | 空 | 只有在 Expo 后台开了 enhanced push security 才需要 |
 
 ## 部署要改的一处
 
@@ -83,4 +119,6 @@ handle {
 
 - 动态不存历史，换一份扫描就换一批。
 - 用户自己填的价值区没有「上一次的位置」可比，所以「进入价值区」这类事件只有默认区间能报。
-- 没有推送，没有注册，没有限流（token 是 32 字节随机数，暴力猜不现实，但上架前要加限流）。
+- 没有注册，没有限流（token 是 32 字节随机数，暴力猜不现实，但上架前要加限流）。
+- 推送没查 Expo 的回执（receipts），只处理发送当下返回的错误；送没送到手机不知道。
+- 推送没有静音时段。尾盘扫描落在布里斯班早上 6–7 点。

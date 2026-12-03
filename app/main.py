@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
@@ -12,7 +13,18 @@ from pydantic import BaseModel, Field
 
 from . import edgar
 
-app = FastAPI(title="SEC Filing Downloader", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # 手机推送的轮询：MOBILE_PUSH=1 才起，默认什么都不做（见 app/mobile_push.py）
+    from . import mobile_push
+    task = mobile_push.start()
+    try:
+        yield
+    finally:
+        await mobile_push.stop(task)
+
+
+app = FastAPI(title="SEC Filing Downloader", version="0.1.0", lifespan=lifespan)
 
 
 class DownloadRequest(BaseModel):
