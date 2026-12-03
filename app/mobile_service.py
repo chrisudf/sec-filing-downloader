@@ -9,6 +9,7 @@
     DELETE /api/m/me/zones/{ticker}     清掉自己填的，回到默认区间
     GET    /api/m/ticker/{ticker}       个股卡片
     GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
+    GET    /api/m/quotes?tickers=A,B    实时报价（经服务器向 Yahoo 取，缓存 15 秒；见 mobile_quotes）
     GET    /api/m/company/{ticker}      加票前查一下：SEC 的代码表里有没有、公司叫什么
     GET    /api/m/scan-tickers          给 watchlist-scanner 用：用户们加的、默认名单以外的票
                                         （不是用户 token，是 MOBILE_SCANNER_KEY）
@@ -55,7 +56,8 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from . import edgar, financials_service, insider_service, mobile_store as store
-from . import mobile_limit, mobile_logo, offering_service, pe_rank_service, segments_service
+from . import mobile_limit, mobile_logo, mobile_quotes, offering_service, pe_rank_service
+from . import segments_service
 from . import ticker_card_service as tc
 from .common import FREQ_PATTERN, YEARS_MAX, YEARS_MIN, validate_ticker
 from .mobile_view import (NEAR_PCT_DEFAULT, RIGHT_SIDE, ZONE_STATES, base_state,
@@ -907,6 +909,22 @@ async def m_logo(ticker: str, request: Request):
         raise edgar.EdgarError(404, "没有图标")
     return Response(data, media_type=mobile_logo.media_type(data),
                     headers={"Cache-Control": f"public, max-age={LOGO_MAX_AGE}"})
+
+
+@router.get("/quotes")
+async def quotes(tickers: str = Query(..., max_length=1000), user: dict = Depends(current_user)):
+    """自选页每 15 秒左右来取一次。代码用逗号隔开，最多 MAX_TICKERS 只；取不到的回 null。"""
+    wanted: list[str] = []
+    for raw in tickers.split(","):
+        if raw.strip():
+            t = validate_ticker(raw)
+            if t not in wanted:
+                wanted.append(t)
+    if not wanted:
+        raise edgar.EdgarError(400, "没给股票代码")
+    if len(wanted) > mobile_quotes.MAX_TICKERS:
+        raise edgar.EdgarError(400, f"一次最多 {mobile_quotes.MAX_TICKERS} 只")
+    return {"quotes": await mobile_quotes.get_quotes(wanted), "source": "yahoo"}
 
 
 SCAN_TICKERS_MAX = 200      # 和 scanner 那边 extras.MAX_EXTRA 一致

@@ -1,0 +1,225 @@
+# -*- coding: utf-8 -*-
+"""实时报价：解析 Yahoo 图表接口（常规 / 盘前 / 盘后 / 坏数据）、缓存、接口的校验和登录。
+
+全部不联网：上游换成假函数。时间是编的一天（2026-12-02，美东 EST）。"""
+import asyncio
+
+import pytest
+
+from app import mobile_quotes as mq
+from tests.test_mobile_service import env  # noqa: F401 —— fixture
+
+PRE, OPEN, CLOSE, POST_END = 1796288400, 1796308200, 1796331600, 1796346000   # 04:00 09:30 16:00 20:00
+PREV_CLOSE_T = CLOSE - 86400
+
+
+def _chart(price=151.72, prev=156.42, reg_time=CLOSE, bars=(), periods=True):
+    meta = {"symbol": "NVDA", "regularMarketPrice": price, "previousClose": prev,
+            "chartPreviousClose": prev, "regularMarketTime": reg_time}
+    if periods:
+        meta["currentTradingPeriod"] = {
+            "pre": {"start": PRE, "end": OPEN}, "regular": {"start": OPEN, "end": CLOSE},
+            "post": {"start": CLOSE, "end": POST_END}}
+    return {"chart": {"result": [{
+        "meta": meta, "timestamp": [t for t, _ in bars],
+        "indicators": {"quote": [{"close": [c for _, c in bars]}]}}]}}
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    mq.reset()
+    yield
+    mq.reset()
+
+
+# --------------------------------------------------------------------------
+# parse
+# --------------------------------------------------------------------------
+
+def test_regular_session_no_ext():
+    q = mq.parse(_chart(price=150.0, prev=156.42, reg_time=OPEN + 600,
+                        bars=[(OPEN + 540, 149.9), (OPEN + 600, 150.0)]), now=OPEN + 610)
+    assert q["price"] == 150.0 and q["prev_close"] == 156.42
+    assert q["change"] == pytest.approx(-6.42) and q["change_pct"] == pytest.approx(-4.1, abs=0.01)
+    assert q["ext"] is None and q["market"] == "regular"
+
+
+def test_premarket_price_is_ext_against_last_close():
+    # 前一天收盘 151.72（相对再前一天 156.42 跌 3.0%），今天盘前成交到 147.24
+    q = mq.parse(_chart(reg_time=PREV_CLOSE_T, bars=[(PRE + 60, 147.0), (PRE + 120, 147.24)]),
+                 now=PRE + 130)
+    assert q["price"] == 151.72 and q["change_pct"] == pytest.approx(-3.0, abs=0.01)
+    assert q["ext"] == {"session": "pre", "price": 147.24, "change_pct": pytest.approx(-2.95, abs=0.01),
+                        "time": PRE + 120}
+    assert q["market"] == "pre"
+
+
+def test_after_hours_and_overnight():
+    chart = _chart(price=151.72, reg_time=CLOSE, bars=[(CLOSE - 60, 151.7), (CLOSE + 1800, 152.5)])
+    q = mq.parse(chart, now=CLOSE + 1900)
+    assert q["ext"]["session"] == "post" and q["ext"]["price"] == 152.5 and q["market"] == "post"
+    # 盘后结束以后，最后一笔盘后价还在，现在是休市
+    assert mq.parse(chart, now=POST_END + 60)["market"] == "closed"
+    assert mq.parse(chart, now=POST_END + 60)["ext"]["session"] == "post"
+
+
+def test_skips_empty_bars_and_regular_last_bar():
+    # 最后几根是空的；往前第一根有价的是常规时段的 —— 不算盘后
+    q = mq.parse(_chart(reg_time=CLOSE, bars=[(CLOSE - 60, 151.72), (CLOSE + 60, None)]),
+                 now=CLOSE + 120)
+    assert q["ext"] is None
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"chart": {"result": None}}, {"chart": {"result": []}},
+    _chart(price=None), _chart(price=0), _chart(price=float("nan")), _chart(price=True)])
+def test_bad_payloads(payload):
+    assert mq.parse(payload, now=OPEN) is None
+
+
+def test_missing_prev_close_and_periods():
+    q = mq.parse(_chart(prev=None, periods=False), now=OPEN)
+    assert q["change"] is None and q["change_pct"] is None and q["market"] == "closed"
+
+
+def test_yahoo_symbol():
+    assert mq.yahoo_symbol("BRK.B") == "BRK-B" and mq.yahoo_symbol("NVDA") == "NVDA"
+
+
+def _daily(days, offset=-18000):
+    """days: [(当天 09:30 的 epoch, 收盘)]"""
+    return {"chart": {"result": [{"meta": {"gmtoffset": offset},
+                                  "timestamp": [t for t, _ in days],
+                                  "indicators": {"quote": [{"close": [c for _, c in days]}]}}]}}
+
+
+DAILY = _daily([(OPEN - 3 * 86400, 150.49), (OPEN - 2 * 86400, 152.55),
+                (OPEN - 86400, 156.67), (OPEN, 151.72)])
+
+
+def test_prev_close_from_daily():
+    # 常规时段最后一笔在 12/02 16:00 -> 昨收是 12/01 那根
+    assert mq.prev_close_from_daily(DAILY, CLOSE) == 156.67
+    # 12/03 开盘后（日线里还没有 12/03 那根）-> 昨收是 12/02
+    assert mq.prev_close_from_daily(DAILY, CLOSE + 86400 - 3600) == 151.72
+    # 缺数据的那根跳过
+    assert mq.prev_close_from_daily(_daily([(OPEN - 86400, None), (OPEN - 2 * 86400, 1.0)][::-1]), CLOSE) == 1.0
+    assert mq.prev_close_from_daily({}, CLOSE) is None
+
+
+class FakeClient:
+    """按 interval 回日线或 1 分钟线；记下每次请求。"""
+
+    def __init__(self, intraday, daily):
+        self.calls, self.intraday, self.daily = [], intraday, daily
+
+    async def get(self, url, params=None, headers=None):
+        self.calls.append((url, params["interval"]))
+        body = self.daily if params["interval"] == "1d" else self.intraday
+
+        class R:
+            status_code = 200 if body is not None else 503
+
+            @staticmethod
+            def json():
+                return body
+        return R()
+
+
+def test_fetch_uses_daily_prev_close_and_caches_it():
+    from app import mobile_limit
+    mobile_limit.limiter.reset()
+    client = FakeClient(_chart(prev=156.42, reg_time=CLOSE), DAILY)
+    q = asyncio.run(mq._fetch(client, "BRK.B"))
+    assert q["prev_close"] == 156.67 and q["change"] == pytest.approx(-4.95)
+    assert client.calls[0][0].endswith("/BRK-B")
+    asyncio.run(mq._fetch(client, "BRK.B"))
+    assert [i for _, i in client.calls] == ["1m", "1d", "1m"]      # 昨收第二次走缓存
+
+
+def test_fetch_falls_back_when_daily_fails():
+    from app import mobile_limit
+    mobile_limit.limiter.reset()
+    q = asyncio.run(mq._fetch(FakeClient(_chart(prev=156.42), None), "NVDA"))
+    assert q["prev_close"] == 156.42
+    assert asyncio.run(mq._fetch(FakeClient(None, DAILY), "NVDA")) is None
+
+
+# --------------------------------------------------------------------------
+# 缓存
+# --------------------------------------------------------------------------
+
+def test_cache_shares_fetches_and_remembers_failures():
+    calls = []
+
+    async def fake(client, t):
+        calls.append(t)
+        await asyncio.sleep(0.01)
+        return None if t == "BAD" else {"price": 1.0}
+
+    async def run():
+        # 同时来两批，同一只票只去上游取一次
+        a, b = await asyncio.gather(mq.get_quotes(["AAA", "BAD"], fetch=fake),
+                                    mq.get_quotes(["AAA", "BBB"], fetch=fake))
+        c = await mq.get_quotes(["AAA", "BAD", "BBB"], fetch=fake)
+        return a, b, c
+
+    a, b, c = asyncio.run(run())
+    assert sorted(calls) == ["AAA", "BAD", "BBB"]
+    assert a == {"AAA": {"price": 1.0}, "BAD": None}
+    assert list(c) == ["AAA", "BAD", "BBB"] and c["BAD"] is None
+
+
+def test_cache_expires(monkeypatch):
+    calls = []
+
+    async def fake(client, t):
+        calls.append(t)
+        return {"price": float(len(calls))}
+
+    now = [1000.0]
+    monkeypatch.setattr(mq.time, "time", lambda: now[0])
+    asyncio.run(mq.get_quotes(["AAA"], fetch=fake))
+    now[0] += mq.TTL - 1
+    assert asyncio.run(mq.get_quotes(["AAA"], fetch=fake))["AAA"]["price"] == 1.0
+    now[0] += 2
+    assert asyncio.run(mq.get_quotes(["AAA"], fetch=fake))["AAA"]["price"] == 2.0
+
+
+# --------------------------------------------------------------------------
+# 接口
+# --------------------------------------------------------------------------
+
+def test_quotes_endpoint(env, monkeypatch):  # noqa: F811
+    client, login, _ = env
+    seen = []
+
+    async def fake_get(tickers, fetch=None):
+        seen.append(tickers)
+        return {t: {"price": 1.0} for t in tickers}
+
+    monkeypatch.setattr(mq, "get_quotes", fake_get)
+    h = login("u")
+    r = client.get("/api/m/quotes", params={"tickers": "aaa, BBB,aaa,,brk.b"}, headers=h)
+    assert r.status_code == 200
+    assert seen == [["AAA", "BBB", "BRK.B"]] and r.json()["source"] == "yahoo"
+
+    assert client.get("/api/m/quotes", params={"tickers": "AAA"}).status_code == 401
+    assert client.get("/api/m/quotes", params={"tickers": "A$A"}, headers=h).status_code == 400
+    assert client.get("/api/m/quotes", params={"tickers": " , "}, headers=h).status_code == 400
+    many = ",".join(f"T{chr(65 + i // 26)}{chr(65 + i % 26)}" for i in range(mq.MAX_TICKERS + 1))
+    assert client.get("/api/m/quotes", params={"tickers": many}, headers=h).status_code == 400
+
+
+def test_global_upstream_budget(monkeypatch):
+    from app import mobile_limit
+    mobile_limit.limiter.reset()
+    monkeypatch.setattr(mq, "FETCH", ("quote_fetch_test", 1, 60.0))
+    mobile_limit.limiter.allow(mq.FETCH, "all")        # 这一分钟的额度已经用完
+
+    class Boom:
+        async def get(self, *a, **k):
+            raise AssertionError("额度用完时不该去上游")
+
+    assert asyncio.run(mq._fetch(Boom(), "AAA")) is None
+    mobile_limit.limiter.reset()
