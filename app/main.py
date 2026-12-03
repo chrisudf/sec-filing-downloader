@@ -22,6 +22,8 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         await mobile_push.stop(task)
+        from . import mobile_stream
+        await mobile_stream.hub.stop()
 
 
 app = FastAPI(title="SEC Filing Downloader", version="0.1.0", lifespan=lifespan)

@@ -10,6 +10,7 @@
     GET    /api/m/ticker/{ticker}       个股卡片
     GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
     GET    /api/m/quotes?tickers=A,B    实时报价（经服务器向 Yahoo 取，缓存 15 秒；见 mobile_quotes）
+    WS     /api/m/stream                推送报价：有成交就推，每秒最多一次（协议见 mobile_stream）
     GET    /api/m/company/{ticker}      加票前查一下：SEC 的代码表里有没有、公司叫什么
     GET    /api/m/scan-tickers          给 watchlist-scanner 用：用户们加的、默认名单以外的票
                                         （不是用户 token，是 MOBILE_SCANNER_KEY）
@@ -51,12 +52,13 @@ import tomllib
 from datetime import date, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 from pydantic import BaseModel
 
 from . import edgar, financials_service, insider_service, mobile_store as store
-from . import mobile_limit, mobile_logo, mobile_quotes, offering_service, pe_rank_service
+from . import mobile_limit, mobile_logo, mobile_quotes, mobile_stream, offering_service
+from . import pe_rank_service
 from . import segments_service
 from . import ticker_card_service as tc
 from .common import FREQ_PATTERN, YEARS_MAX, YEARS_MIN, validate_ticker
@@ -914,17 +916,85 @@ async def m_logo(ticker: str, request: Request):
 @router.get("/quotes")
 async def quotes(tickers: str = Query(..., max_length=1000), user: dict = Depends(current_user)):
     """自选页每 15 秒左右来取一次。代码用逗号隔开，最多 MAX_TICKERS 只；取不到的回 null。"""
+    wanted = quote_tickers(tickers.split(","))
+    return {"quotes": await mobile_quotes.get_quotes(wanted), "source": "yahoo"}
+
+
+def quote_tickers(raw: list) -> list[str]:
+    """要报价的代码：校验格式、大写、去重保序，至少 1 只、最多 MAX_TICKERS 只。"""
     wanted: list[str] = []
-    for raw in tickers.split(","):
-        if raw.strip():
-            t = validate_ticker(raw)
+    for r in raw:
+        if not isinstance(r, str):
+            raise edgar.EdgarError(400, "股票代码格式不对")
+        if r.strip():
+            t = validate_ticker(r)
             if t not in wanted:
                 wanted.append(t)
     if not wanted:
         raise edgar.EdgarError(400, "没给股票代码")
     if len(wanted) > mobile_quotes.MAX_TICKERS:
         raise edgar.EdgarError(400, f"一次最多 {mobile_quotes.MAX_TICKERS} 只")
-    return {"quotes": await mobile_quotes.get_quotes(wanted), "source": "yahoo"}
+    return wanted
+
+
+STREAM_AUTH_TIMEOUT = 10.0      # 连上后多久内要发 token
+STREAM_RECHECK = 300.0          # 多久重查一次 token（退出登录 / 改密码后别的设备要断）
+
+
+@router.websocket("/stream")
+async def stream(ws: WebSocket):
+    """推送报价。协议见 mobile_stream 文件头。token 走第一条消息而不是 URL：
+    URL 会进 Caddy 和 uvicorn 的访问日志。"""
+    await ws.accept()
+    if not mobile_stream.enabled():
+        await ws.close(4403)
+        return
+    try:
+        first = await asyncio.wait_for(ws.receive_json(), STREAM_AUTH_TIMEOUT)
+        token = str(first.get("token") or "") if isinstance(first, dict) else ""
+    except ValueError:
+        await ws.close(1003)
+        return
+    except (asyncio.TimeoutError, WebSocketDisconnect):
+        token = ""
+    user = store.user_for_token(token)
+    if user is None:
+        await ws.close(4401)
+        return
+    client = mobile_stream.Client(ws.send_json, user, close=lambda: ws.close(4429))
+    try:
+        mobile_stream.hub.join(client)
+    except mobile_stream.Full:
+        await ws.close(4429)
+        return
+    try:
+        while True:
+            try:
+                msg = await asyncio.wait_for(ws.receive_json(), STREAM_RECHECK)
+            except asyncio.TimeoutError:
+                msg = None
+            if store.user_for_token(token) is None:
+                await ws.close(4401)
+                return
+            if msg is None:
+                continue
+            try:
+                _throttle(mobile_limit.USER, str(user["id"]))
+                raw = msg.get("tickers") if isinstance(msg, dict) else None
+                wanted = quote_tickers(raw if isinstance(raw, list) else [None])
+            except edgar.EdgarError as e:
+                await ws.send_json({"type": "error", "message": e.msg})
+                continue
+            try:
+                await mobile_stream.hub.set_tickers(client, wanted)
+            except mobile_stream.TooMany:
+                await ws.send_json({"type": "error", "message": "服务器上同时看的票太多了，稍后再试"})
+    except ValueError:
+        await ws.close(1003)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        await mobile_stream.hub.leave(client)
 
 
 SCAN_TICKERS_MAX = 200      # 和 scanner 那边 extras.MAX_EXTRA 一致
