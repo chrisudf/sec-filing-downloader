@@ -4,6 +4,7 @@
 发送函数全部是假的（不联网）。假 scanner 目录和用户库沿用 test_mobile_service 的 env。
 """
 import asyncio
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -49,8 +50,8 @@ class FakeExpo:
         return [m for call in self.calls for m in call]
 
 
-def _tick(expo) -> int:
-    return asyncio.run(push.tick(post=expo))
+def _tick(expo, now=None) -> int:
+    return asyncio.run(push.tick(post=expo, now=now))
 
 
 def _quiet(sdir, generated, *rows):
@@ -94,7 +95,8 @@ def test_register_and_remove_device(env, monkeypatch):  # noqa: F811
     a, b = login("a"), login("b")
     assert client.get("/api/m/me/notify", headers=a).json() == {
         "server_enabled": False, "devices": 0,
-        "prefs": {"state": True, "filing": True, "insider": True, "calendar": False}}
+        "prefs": {"state": True, "filing": True, "insider": True, "calendar": False},
+        "quiet": None}
     monkeypatch.setenv("MOBILE_PUSH", "1")
     r = client.put("/api/m/me/devices", json={"token": TOKEN_A, "platform": "ios"}, headers=a)
     assert r.json()["devices"] == 1 and r.json()["server_enabled"] is True
@@ -400,3 +402,119 @@ def test_batches_of_100():
     result = asyncio.run(push.send(messages, expo))
     assert [len(c) for c in expo.calls] == [100, 100, 50]
     assert result == {"retry": False, "dead": [], "errors": []}
+
+
+# --------------------------------------------------------------------------
+# 静音时段
+# --------------------------------------------------------------------------
+
+BNE = {"start": "22:00", "end": "07:30", "tz": "Australia/Brisbane"}      # 布里斯班 = UTC+10，无夏令时
+
+
+def _utc(hhmm, day="2026-12-01"):
+    return datetime.fromisoformat(f"{day}T{hhmm}:00+00:00")
+
+
+def test_in_quiet_overnight_window_in_users_timezone():
+    # 尾盘扫描 06:45 布里斯班 = 前一天 20:45 UTC
+    assert push.in_quiet(BNE, _utc("20:45")) is True
+    assert push.in_quiet(BNE, _utc("12:00")) is True            # 22:00 当地，含开始
+    assert push.in_quiet(BNE, _utc("11:59")) is False           # 21:59 当地
+    assert push.in_quiet(BNE, _utc("21:29")) is True            # 07:29 当地
+    assert push.in_quiet(BNE, _utc("21:30")) is False           # 07:30 当地，不含结束
+    assert push.in_quiet(BNE, _utc("02:00")) is False           # 中午
+    assert push.in_quiet(None, _utc("20:45")) is False
+
+
+def test_in_quiet_same_day_window_and_broken_rows():
+    lunch = {"start": "12:00", "end": "13:00", "tz": "UTC"}
+    assert push.in_quiet(lunch, _utc("12:30")) and not push.in_quiet(lunch, _utc("13:00"))
+    assert not push.in_quiet(lunch, _utc("11:59"))
+    # 夏令时地区按当地墙上时间算：纽约 12 月是 UTC−5，7 月是 UTC−4
+    ny = {"start": "22:00", "end": "07:00", "tz": "America/New_York"}
+    assert push.in_quiet(ny, _utc("03:30", "2026-12-01"))        # 22:30 当地
+    assert not push.in_quiet(ny, _utc("11:30", "2026-07-01"))    # 07:30 当地
+    assert push.in_quiet(ny, _utc("10:30", "2026-07-01"))        # 06:30 当地
+    # 库里的值坏了当没设，不能因此永远不推
+    assert not push.in_quiet({"start": "xx", "end": "07:30", "tz": "UTC"}, _utc("03:00"))
+    assert not push.in_quiet({"start": "22:00", "end": "07:30", "tz": "Mars/Base"}, _utc("03:00"))
+
+
+def test_quiet_error():
+    assert push.quiet_error("22:00", "07:30", "Australia/Brisbane") is None
+    for start, end, tz in (("22", "07:30", "UTC"), ("24:00", "07:30", "UTC"), ("22:00", "7:30", "UTC"),
+                           ("22:60", "07:30", "UTC"), ("", "07:30", "UTC")):
+        assert "HH:MM" in push.quiet_error(start, end, tz)
+    assert "同一个" in push.quiet_error("22:00", "22:00", "UTC")
+    for tz in ("Mars/Base", "", "../etc/passwd"):
+        assert "时区" in push.quiet_error("22:00", "07:30", tz)
+
+
+def test_quiet_hours_api(env):  # noqa: F811
+    client, login, _ = env
+    h, other = login("alice"), login("bob")
+    r = client.put("/api/m/me/notify", json={"quiet": BNE}, headers=h)
+    assert r.status_code == 200 and r.json()["quiet"] == BNE
+    # 改类别不动静音时段；改静音时段不动类别
+    r = client.put("/api/m/me/notify", json={"calendar": True}, headers=h)
+    assert r.json()["quiet"] == BNE and r.json()["prefs"]["calendar"] is True
+    r = client.put("/api/m/me/notify", json={"quiet": {**BNE, "end": "08:00"}}, headers=h)
+    assert r.json()["quiet"]["end"] == "08:00" and r.json()["prefs"]["calendar"] is True
+    assert client.get("/api/m/me/notify", headers=other).json()["quiet"] is None       # 各人各的
+    for bad in ({"start": "22:00", "end": "22:00", "tz": "UTC"},
+                {"start": "9pm", "end": "07:30", "tz": "UTC"},
+                {"start": "22:00", "end": "07:30", "tz": "Nowhere/City"}):
+        assert client.put("/api/m/me/notify", json={"quiet": bad}, headers=h).status_code == 400
+    assert client.put("/api/m/me/notify", json={"quiet": {"start": "22:00"}}, headers=h).status_code == 422
+    assert client.get("/api/m/me/notify", headers=h).json()["quiet"]["end"] == "08:00"   # 失败不留半截
+    r = client.put("/api/m/me/notify", json={"quiet": None}, headers=h)                  # 明确给 null = 取消
+    assert r.json()["quiet"] is None and r.json()["prefs"]["calendar"] is True
+
+
+def test_events_wait_for_quiet_hours_to_end(phone):
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/notify", json={"quiet": BNE}, headers=h)
+    _one_event(sdir)                                        # 尾盘扫描出来了
+    assert _tick(expo, _utc("20:45")) == 0 and expo.calls == []          # 06:45 当地：静音中
+    assert store.get_push_state(1)["cursor"] == f"close:{DAY1}"          # 没记账，等着
+    assert _tick(expo, _utc("21:29")) == 0 and expo.calls == []          # 07:29：还在静音
+    assert _tick(expo, _utc("21:30")) == 1                               # 07:30：发
+    assert expo.sent[0]["title"] == "AAA" and expo.sent[0]["body"] == "趋势上方 → 回调中(20日线下)"
+    assert _tick(expo, _utc("21:31")) == 0 and len(expo.calls) == 1      # 只发一次
+
+
+def test_scans_arriving_during_quiet_hours_merge_into_one(phone):
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/notify", json={"quiet": BNE}, headers=h)
+    # 夜里先来一份开盘扫描（带一条申报），又来一份尾盘扫描（一只票跌破 20 日线）
+    _write_scan(sdir, [_res("AAA", "UPTREND", 110.0, earnings=None, **FILING),
+                       _res("BBB", "TREND", 60.0, prev="TREND", earnings=None),
+                       _res("IDX", "UPTREND", 500.0, earnings=None)],
+                mode="open", generated="2026-11-30T09:45:00-05:00")
+    assert _tick(expo, _utc("14:45")) == 0
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 110.0, **FILING), _row("BBB", "PULLBACK", 55.0, prev="TREND"),
+           _row("IDX", "UPTREND", 500.0))
+    assert _tick(expo, _utc("20:45")) == 0 and expo.calls == []
+    assert _tick(expo, _utc("21:30")) == 1
+    (msg,) = expo.sent
+    assert msg["title"] == "尾盘扫描：2 件新事"
+    assert set(msg["body"].split("\n")) == {"BBB 收盘跌破 20 日线，右侧状态结束", "AAA 8-K：重述"}
+
+
+def test_quiet_hours_do_not_stall_eventless_scans_or_other_users(phone):
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/notify", json={"quiet": BNE}, headers=h)
+    b = {"Authorization": f"Bearer {store.add_user('bob')[1]}"}
+    client.put("/api/m/me/devices", json={"token": TOKEN_B, "platform": "android"}, headers=b)
+    assert _tick(expo, _utc("20:00")) == 0                  # bob 的基线：静音不静音都只记账
+    # 没事的扫描：静音中也照常记账
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 111.0), _row("BBB", "TREND", 61.0, prev="TREND"),
+           _row("IDX", "UPTREND", 501.0))
+    assert _tick(expo, _utc("20:45")) == 0
+    assert store.get_push_state(1)["cursor"] == f"close:{DAY2}"
+    # 有事的扫描：alice 在静音里等着，bob 没设静音，马上收到
+    _one_event(sdir, DAY3)
+    assert _tick(expo, _utc("20:45", "2026-12-02")) == 1
+    assert [m["to"] for m in expo.sent] == [TOKEN_B]
+    assert _tick(expo, _utc("21:30", "2026-12-02")) == 1
+    assert [m["to"] for m in expo.sent] == [TOKEN_B, TOKEN_A]

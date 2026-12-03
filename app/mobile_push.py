@@ -19,6 +19,10 @@
 第一次（用户刚登记设备、还没有 cursor）只记账不推：否则一开通知就把现状当新闻全推一遍。
 用户关掉的类别照样记账，之后再打开不会补推旧事。
 
+静音时段（用户自己设的一段本地时间，可以跨午夜）：这段时间里有事要推就先不处理这份扫描
+—— 不发也不记账，每一轮重新看一眼，静音一结束照常发。中间又来了新扫描也没关系：
+比的始终是「上一次记账」和「最新一份扫描」，攒下来的事合在一条里。没事可推的扫描照常记账。
+
 发送走 Expo 推送服务（https://docs.expo.dev/push-notifications/sending-notifications/）。
 推送内容（代码和事件标题）会经过 Expo 的服务器。没查回执（receipts）：只处理发送当下
 返回的错误，其中 DeviceNotRegistered 的设备直接删掉。
@@ -30,7 +34,8 @@ import logging
 import os
 import re
 from contextlib import suppress
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -51,6 +56,40 @@ TOKEN_RE = re.compile(r"^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{1,200}\]$")
 
 def valid_token(token: str) -> bool:
     return bool(TOKEN_RE.match(token or ""))
+
+
+# --------------------------------------------------------------------------
+# 静音时段（纯函数）
+# --------------------------------------------------------------------------
+
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def quiet_error(start: str, end: str, tz: str) -> str | None:
+    """静音时段哪里不对；没问题返回 None。"""
+    if not (_HHMM_RE.match(start or "") and _HHMM_RE.match(end or "")):
+        return "时间要写成 HH:MM，比如 22:00"
+    if start == end:
+        return "开始和结束不能是同一个时间"
+    try:
+        ZoneInfo(tz)
+    except Exception:  # noqa: BLE001 —— 不认识的名字、空串、带路径的名字，报法各不相同
+        return "不认识这个时区"
+    return None
+
+
+def in_quiet(quiet: dict | None, now: datetime) -> bool:
+    """now（带时区）落不落在静音时段里。含开始、不含结束；开始晚于结束就是跨午夜。"""
+    if not quiet:
+        return False
+    try:
+        local = now.astimezone(ZoneInfo(quiet["tz"])).time()
+        start, end = time.fromisoformat(quiet["start"]), time.fromisoformat(quiet["end"])
+    except Exception:  # noqa: BLE001 —— 库里的值坏了就当没设，不能因此一直不推
+        return False
+    if start < end:
+        return start <= local < end
+    return local >= start or local < end
 
 
 def scan_key(scan: dict | None) -> str | None:
@@ -210,11 +249,13 @@ async def send(messages: list[dict], post=_post) -> dict:
 # 轮询
 # --------------------------------------------------------------------------
 
-def _prepare(user: dict, shared: Shared) -> tuple[dict | None, list[dict]]:
+def _prepare(user: dict, shared: Shared, now: datetime) -> tuple[dict | None, list[dict]]:
     ctx = _Ctx(user, shared)
     p = plan(ctx, store.get_prefs(user["id"]), store.get_push_state(user["id"]))
     if p is None or not p["events"]:
         return p, []
+    if in_quiet(store.get_quiet(user["id"]), now):
+        return None, []                 # 静音中：这份先不处理，下一轮再看
     msg = digest(p["events"], shared.scan)
     return p, [{"to": d["token"], **msg} for d in store.get_devices(user["id"])]
 
@@ -223,15 +264,16 @@ def _commit(user: dict, p: dict) -> None:
     store.save_push_state(user["id"], cursor=p["cursor"], snapshot=p["snapshot"], seen=p["seen"])
 
 
-async def tick(post=_post) -> int:
-    """处理一轮，返回这一轮推出去的通知条数（一台设备算一条）。"""
+async def tick(post=_post, now: datetime | None = None) -> int:
+    """处理一轮，返回这一轮推出去的通知条数（一台设备算一条）。now 只给测试用。"""
+    now = now or datetime.now(timezone.utc)
     shared = await asyncio.to_thread(Shared)
     if scan_key(shared.scan) is None:
         return 0
     sent = 0
     for user in await asyncio.to_thread(store.users_with_devices):
         try:
-            p, messages = await asyncio.to_thread(_prepare, user, shared)
+            p, messages = await asyncio.to_thread(_prepare, user, shared, now)
             if p is None:
                 continue
             if messages:

@@ -11,6 +11,7 @@
     GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
     GET    /api/m/me/notify             推送：服务器开没开、我登记了几台设备、各类别的开关
     PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..}
+                                        和静音时段 {"quiet": {"start": "22:00", "end": "07:30", "tz": ".."} | null}
     PUT    /api/m/me/devices            登记这台设备 {"token": "ExponentPushToken[..]", "platform": "ios"}
     DELETE /api/m/me/devices/{token}    注销这台设备（退出登录时调）
     GET    /api/m/financials/{ticker}   财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务
@@ -321,11 +322,19 @@ class ZoneBody(BaseModel):
     hi: float
 
 
+class QuietBody(BaseModel):
+    start: str
+    end: str
+    tz: str
+
+
 class NotifyBody(BaseModel):
     state: bool | None = None
     filing: bool | None = None
     insider: bool | None = None
     calendar: bool | None = None
+    # 不带这个字段 = 不动；带 null = 取消静音时段
+    quiet: QuietBody | None = None
 
 
 class DeviceBody(BaseModel):
@@ -400,7 +409,8 @@ def _notify(user: dict) -> dict:
     from . import mobile_push       # 轮询模块反过来依赖本模块，这里用到时再引
     return {"server_enabled": mobile_push.enabled(),
             "devices": len(store.get_devices(user["id"])),
-            "prefs": store.get_prefs(user["id"])}
+            "prefs": store.get_prefs(user["id"]),
+            "quiet": store.get_quiet(user["id"])}
 
 
 @router.get("/me/notify")
@@ -410,7 +420,15 @@ def get_notify(user: dict = Depends(current_user)):
 
 @router.put("/me/notify")
 def put_notify(body: NotifyBody, user: dict = Depends(current_user)):
-    store.set_prefs(user["id"], body.model_dump())
+    from . import mobile_push
+    if "quiet" in body.model_fields_set:
+        q = body.quiet
+        if q is not None:
+            why = mobile_push.quiet_error(q.start, q.end, q.tz)
+            if why:
+                raise edgar.EdgarError(400, why)
+        store.set_quiet(user["id"], q.model_dump() if q else None)
+    store.set_prefs(user["id"], body.model_dump(exclude={"quiet"}))
     return _notify(user)
 
 

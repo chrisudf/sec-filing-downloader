@@ -24,7 +24,7 @@
 | GET | `/api/m/ticker/{ticker}` | 个股卡片 |
 | GET | `/api/m/feed` | 动态：最近一份扫描里和我名单有关的事 |
 | GET | `/api/m/me/notify` | 推送：服务器开没开、我登记了几台设备、各类别开关 |
-| PUT | `/api/m/me/notify` | 改类别开关，只改给了的项 `{"calendar": true}` |
+| PUT | `/api/m/me/notify` | 改类别开关和静音时段，只改给了的项 `{"calendar": true}`、`{"quiet": {"start": "22:00", "end": "07:30", "tz": "Australia/Brisbane"}}`；`{"quiet": null}` 取消 |
 | PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}` |
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
@@ -80,6 +80,9 @@ python -m app.mobile_store list-users
 - 用户关掉的类别照样记账，之后打开不补推旧事。
 - 用户改了某只票的价值区，快照里这只票当场对齐到新区间，不会把「改区间导致的标签变化」
   当成行情推出去。
+- **静音时段**：用户设的一段本地时间（可以跨午夜，按用户给的时区算，夏令时跟着当地走）。
+  这段时间里有事要推就先不处理这份扫描，静音一结束照常发；中间又来了新扫描，攒下来的事
+  合在一条里。没事可推的扫描照常记账。静音结束后最多晚一轮（一分钟）发出。
 - Expo 说设备失效（`DeviceNotRegistered`）就删掉这台设备。网络不通、429、5xx 不记账，
   下一轮整份重来；Expo 明确拒绝的请求不重试。
 
@@ -128,4 +131,3 @@ handle {
 - 用户自己填的价值区没有「上一次的位置」可比，所以「进入价值区」这类事件只有默认区间能报。
 - 没有注册，没有限流（token 是 32 字节随机数，暴力猜不现实，但上架前要加限流）。
 - 推送没查 Expo 的回执（receipts），只处理发送当下返回的错误；送没送到手机不知道。
-- 推送没有静音时段。尾盘扫描落在布里斯班早上 6–7 点。

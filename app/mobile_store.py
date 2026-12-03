@@ -67,6 +67,13 @@ CREATE TABLE IF NOT EXISTS notify_prefs (
     insider  INTEGER NOT NULL,
     calendar INTEGER NOT NULL
 );
+-- 静音时段：这段时间里不推，攒到结束再推。没有行 = 没设。时间是用户所在时区的 HH:MM
+CREATE TABLE IF NOT EXISTS notify_quiet (
+    user_id   INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    start     TEXT NOT NULL,
+    end       TEXT NOT NULL,
+    tz        TEXT NOT NULL
+);
 -- 推送轮询的记账：处理到哪一份扫描、上一次尾盘每只票的状态和位置、哪些事已经报过
 CREATE TABLE IF NOT EXISTS push_cursor (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -303,6 +310,27 @@ def set_prefs(uid: int, changes: dict[str, bool], *, path: Path | None = None) -
             "filing = excluded.filing, insider = excluded.insider, calendar = excluded.calendar",
             (uid, *(int(prefs[k]) for k in PREF_KEYS)))
     return prefs
+
+
+def get_quiet(uid: int, *, path: Path | None = None) -> dict | None:
+    """{"start": "22:00", "end": "07:30", "tz": "Australia/Brisbane"}；没设是 None。"""
+    with connect(path) as con:
+        row = con.execute("SELECT start, end, tz FROM notify_quiet WHERE user_id = ?",
+                          (uid,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_quiet(uid: int, quiet: dict | None, *, path: Path | None = None) -> None:
+    """quiet=None 是取消静音时段。格式由调用方先验过。"""
+    with connect(path) as con:
+        if quiet is None:
+            con.execute("DELETE FROM notify_quiet WHERE user_id = ?", (uid,))
+        else:
+            con.execute(
+                "INSERT INTO notify_quiet (user_id, start, end, tz) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (user_id) DO UPDATE SET start = excluded.start, "
+                "end = excluded.end, tz = excluded.tz",
+                (uid, quiet["start"], quiet["end"], quiet["tz"]))
 
 
 # --------------------------------------------------------------------------
