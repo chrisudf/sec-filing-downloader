@@ -77,6 +77,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(pe_rank_service, "OUT_DIR", pe)
     monkeypatch.setenv("MOBILE_DB", str(tmp_path / "m.db"))
     monkeypatch.delenv("MOBILE_PUBLIC_DEFAULT_ZONES", raising=False)
+    from app import mobile_limit
+    mobile_limit.limiter.reset()        # 限流计数在进程内存里，别让上一个用例的请求算到这个头上
+    monkeypatch.delenv("MOBILE_TRUST_PROXY", raising=False)
     # 公司名来自 SEC 的代码表：测试里一律不联网，表给一份假的
 
     async def no_network():

@@ -47,11 +47,11 @@ import tomllib
 from datetime import date, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel
 
 from . import edgar, financials_service, insider_service, mobile_store as store
-from . import offering_service, pe_rank_service, segments_service
+from . import mobile_limit, offering_service, pe_rank_service, segments_service
 from . import ticker_card_service as tc
 from .common import FREQ_PATTERN, YEARS_MAX, YEARS_MIN, validate_ticker
 from .mobile_view import (NEAR_PCT_DEFAULT, RIGHT_SIDE, ZONE_STATES, base_state,
@@ -74,8 +74,26 @@ def current_user(authorization: str | None = Header(default=None)) -> dict:
     user = store.user_for_token(token.strip()) if scheme.lower() == "bearer" else None
     if user is None:
         raise edgar.EdgarError(401, "未登录或 token 无效")
+    _throttle(mobile_limit.USER, str(user["id"]))
     # 当前这个 token 留着：退出登录、改密码要知道是哪一个。不会出现在任何返回里
     return {**user, "token": token.strip()}
+
+
+def _throttle(bucket: tuple, who: str) -> None:
+    wait = mobile_limit.limiter.allow(bucket, who)
+    if wait:
+        raise edgar.EdgarError(429, f"请求太频繁，{int(wait) + 1} 秒后再试")
+
+
+def sec_user(user: dict = Depends(current_user)) -> dict:
+    """要去 SEC 取数的接口用这个：在普通额度之外再数一份更紧的。"""
+    _throttle(mobile_limit.SEC, str(user["id"]))
+    return user
+
+
+def auth_gate(request: Request) -> None:
+    """注册和密码登录：还没有用户，按来源 IP 数。"""
+    _throttle(mobile_limit.AUTH, mobile_limit.client_ip(request))
 
 
 def _defaults_allowed(user: dict) -> bool:
@@ -422,7 +440,7 @@ def _account_error(e: store.AccountError) -> edgar.EdgarError:
     return edgar.EdgarError(429 if e.locked else 400, str(e))
 
 
-@router.post("/auth/register")
+@router.post("/auth/register", dependencies=[Depends(auth_gate)])
 def register(body: RegisterBody):
     try:
         uid, token = store.register(body.invite, body.username, body.password)
@@ -432,7 +450,7 @@ def register(body: RegisterBody):
     return {"token": token, "user": _public_user(user)}
 
 
-@router.post("/auth/login")
+@router.post("/auth/login", dependencies=[Depends(auth_gate)])
 def login(body: LoginBody):
     try:
         user, token = store.login(body.username, body.password)
@@ -713,7 +731,7 @@ async def m_financials(
     ticker: str,
     freq: str = Query(default="quarterly", pattern=FREQ_PATTERN),
     years: int = Query(default=3, ge=YEARS_MIN, le=YEARS_MAX),
-    user: dict = Depends(current_user),
+    user: dict = Depends(sec_user),
 ):
     ticker = validate_ticker(ticker)
     facts, info = await financials_service._facts_and_info(ticker, edgar.contact_email())
@@ -725,7 +743,7 @@ async def m_segments(
     ticker: str,
     freq: str = Query(default="quarterly", pattern=FREQ_PATTERN),
     years: int = Query(default=3, ge=YEARS_MIN, le=YEARS_MAX),
-    user: dict = Depends(current_user),
+    user: dict = Depends(sec_user),
 ):
     return trim_segments(await segments_service.segments(validate_ticker(ticker), freq, years))
 
@@ -827,11 +845,11 @@ def offering_summary(d: dict) -> dict:
 
 
 @router.get("/insider/{ticker}")
-async def m_insider(ticker: str, user: dict = Depends(current_user)):
+async def m_insider(ticker: str, user: dict = Depends(sec_user)):
     return trim_insider(await insider_service._load(validate_ticker(ticker), 1,
                                                     edgar.contact_email()))
 
 
 @router.get("/offering/{ticker}")
-async def m_offering(ticker: str, user: dict = Depends(current_user)):
+async def m_offering(ticker: str, user: dict = Depends(sec_user)):
     return offering_summary(await offering_service.offering(validate_ticker(ticker)))
