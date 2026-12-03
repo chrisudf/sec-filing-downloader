@@ -1736,7 +1736,13 @@ async function load() {
       ? ` · EPS / 股本为每普通股（1 ADS = ${d.adr_ratio} 股）`
       : (ifrs && !d.adr_ratio ? " · EPS / 股本为每普通股" : "");
     const gapText = (d.gaps || []).length ? ` · IFRS 口径缺：${d.gaps.join("、")}` : "";
-    const fxText = (fx ? ` · ${fx.text}` : "") + supText + perText + gapText;
+    // 窗口里有被换算到最新拆股口径的期（valuation/fetch_facts.py 的 detect_splits）：
+    // 说出来——这些期画出来的数和当年申报上印的不一样（NVDA FY2022 印的是 3.85，这里是 0.39）
+    const sp = d.splits;
+    const splitText = sp ? " · EPS / 股本已换算到现股本口径（" + sp.events.map((e) =>
+      `${e.filed.slice(0, 4)} 年 ` + (e.ratio >= 1 ? `1 拆 ${+e.ratio.toFixed(2)}`
+        : `${+(1 / e.ratio).toFixed(2)} 合 1`)).join("、") + `，${sp.periods.length} 期）` : "";
+    const fxText = (fx ? ` · ${fx.text}` : "") + supText + perText + gapText + splitText;
     const stTitle = [fx && fx.title, sup && `SEC 的 companyfacts 接口没有收录 ${sup.filed} 交的 ` +
       `${sup.form}（期末 ${sup.report_date}），这一年的数字直接取自该申报自带的 XBRL，` +
       "口径与 SEC 收录后一致"].filter(Boolean).join("\n");

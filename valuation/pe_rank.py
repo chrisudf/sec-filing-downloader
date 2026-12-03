@@ -692,6 +692,31 @@ def payload(rows, notes, asof, generated_at, intraday, watchlist):
                       "skipped": skipped_line(rows)})
 
 
+EXTRA_MAX = 80      # 额外的票最多算这么多只：每只约 10 秒，整表刷新限时 30 分钟（pe_rank_service.TIMEOUT）
+
+
+def extra_tickers(known, limit=EXTRA_MAX):
+    """手机 app 的用户自己加的、票单以外的代码（看的人多的在前）。没有用户库就是空。
+
+    这些票的结果单独写一个文件（extra_stem），不进主表：主表是网页 /watchlist.html
+    那张，别人加的票不该出现在上面。读不到名单不能拖垮主表，所以整段兜住。"""
+    try:
+        from app import mobile_store
+        if not mobile_store.db_path().exists():
+            return []
+        have = {str(t).upper() for t in known}
+        names = mobile_store.watched_tickers(limit + len(have))
+        return [t for t in names if t not in have][:limit]
+    except Exception as e:                                  # noqa: BLE001
+        print(f"读不到手机用户的名单，这次不算额外的票：{e}", file=sys.stderr)
+        return []
+
+
+def extra_stem(asof):
+    """额外的票的结果文件名。和主表、--tickers 的部分表都不重名，网页不读。纯函数。"""
+    return f"pe_rank_extra_{asof}"
+
+
 def out_stem(asof, manual):
     """结果文件名（不含扩展名）。--tickers 的部分表加 -manual 后缀：网页只认
     pe_rank_YYYY-MM-DD.json（app/pe_rank_service.RESULT），不加的话部分表会
@@ -711,6 +736,8 @@ def main():
     ap.add_argument("--tickers", help="逗号分隔，覆盖票单")
     ap.add_argument("--watchlist", default=str(DEFAULT_WATCHLIST))
     ap.add_argument("--out-dir", default=str(OUT_DIR))
+    ap.add_argument("--no-extras", action="store_true",
+                    help="不算手机 app 用户自己加的、票单以外的票")
     a = ap.parse_args()
     # Windows 控制台默认 cp1252，打印中文表会 UnicodeEncodeError（文件已写完也会丢终端输出）
     for s in (sys.stdout, sys.stderr):
@@ -719,10 +746,13 @@ def main():
     email = contact_email()
     intraday = us_market_open()
     tickers = load_watchlist(a.watchlist, a.tickers)
+    # --tickers 是只看几只的手工跑法，不带额外的票
+    extras = [] if (a.tickers or a.no_extras) else extra_tickers([t for t, _ in tickers])
+    total = len(tickers) + len(extras)
     rows = []
     for i, (t, kind) in enumerate(tickers, 1):
         # 「[i/n] 票」是 app/pe_rank_service.py 解析进度的格式，改这里要同步改那边
-        print(f"[{i}/{len(tickers)}] {t}", file=sys.stderr, flush=True)
+        print(f"[{i}/{total}] {t}", file=sys.stderr, flush=True)
         rows.append(collect(t, kind, email))
 
     asof = date.today().isoformat()
@@ -742,6 +772,21 @@ def main():
     print(text)
     print(f"已写出 {out / stem}.md / .csv / .json"
           + ("（--tickers 部分表，网页不读）" if a.tickers else ""), file=sys.stderr)
+
+    # 额外的票排在主表写完之后：它们再慢、再出错，主表也已经在盘上了
+    if extras:
+        xrows = []
+        for j, t in enumerate(extras, len(tickers) + 1):
+            print(f"[{j}/{total}] {t}", file=sys.stderr, flush=True)
+            xrows.append(collect(t, "stock", email))     # 不知道是不是 ETF：是的话 collect 自己会回 skip
+        try:
+            _text, xnotes = render(xrows, asof, intraday)
+        except Exception:                                # noqa: BLE001 — 脚注做不出来不影响数
+            xnotes = []
+        write_atomic(out / f"{extra_stem(asof)}.json", json.dumps(
+            payload(xrows, xnotes, asof, gen, intraday, a.watchlist), ensure_ascii=False))
+        print(f"额外的票 {len(xrows)} 只，已写出 {out / extra_stem(asof)}.json（只有手机接口读）",
+              file=sys.stderr)
 
 
 if __name__ == "__main__":

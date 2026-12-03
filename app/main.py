@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
@@ -12,7 +13,18 @@ from pydantic import BaseModel, Field
 
 from . import edgar
 
-app = FastAPI(title="SEC Filing Downloader", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # 手机推送的轮询：MOBILE_PUSH=1 才起，默认什么都不做（见 app/mobile_push.py）
+    from . import mobile_push
+    task = mobile_push.start()
+    try:
+        yield
+    finally:
+        await mobile_push.stop(task)
+
+
+app = FastAPI(title="SEC Filing Downloader", version="0.1.0", lifespan=lifespan)
 
 
 class DownloadRequest(BaseModel):
@@ -99,6 +111,7 @@ from . import pe_rank_service  # noqa: E402
 from . import insider_service  # noqa: E402
 from . import offering_service  # noqa: E402
 from . import ticker_card_service  # noqa: E402
+from . import mobile_service  # noqa: E402
 
 if VALUATION_ENABLED:
     from . import valuation_service  # noqa: E402
@@ -109,6 +122,15 @@ app.include_router(pe_rank_service.router)
 app.include_router(insider_service.router)
 app.include_router(offering_service.router)
 app.include_router(ticker_card_service.router)
+app.include_router(mobile_service.router)
+
+# 手机 app 本身不受 CORS 限制；只有用浏览器调试 app 的网页版 (expo start --web) 时才需要。
+# 逗号分隔的来源，默认不开。
+_cors = [o.strip() for o in os.environ.get("MOBILE_CORS_ORIGINS", "").split(",") if o.strip()]
+if _cors:
+    from fastapi.middleware.cors import CORSMiddleware
+    app.add_middleware(CORSMiddleware, allow_origins=_cors, allow_methods=["*"],
+                       allow_headers=["Authorization", "Content-Type"])
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")

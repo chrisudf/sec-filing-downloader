@@ -1,0 +1,664 @@
+# -*- coding: utf-8 -*-
+"""手机接口的按用户数据：用户、登录 token、各自的 watchlist 和价值区。
+
+SQLite 一个文件（默认 jobs/mobile/mobile.db，compose 里 jobs 是持久卷）。每张按人的表
+都带 user_id —— 现在只有一个用户，以后加人不用改表。
+
+两种进门方式：
+  - 服务器上用命令行建用户、发 token（自己用最省事）
+  - 发邀请码，对方在 app 里用邀请码注册、自己设用户名和密码，之后用密码登录
+
+    python -m app.mobile_store add-user alice --owner   # 打印一次 token，之后查不回来
+    python -m app.mobile_store new-token alice          # 再发一个（换手机 / 丢了）
+    python -m app.mobile_store set-password alice       # 给命令行建的用户设密码（之后也能用密码登录）
+    python -m app.mobile_store add-invite [备注]      # 发一个邀请码（一次性，30 天内有效）
+    python -m app.mobile_store list-invites
+    python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
+    python -m app.mobile_store list-users
+
+token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐）。库被拿走也登不进来。
+"""
+from __future__ import annotations
+
+import getpass
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MAX_WATCHLIST = 100
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id       INTEGER PRIMARY KEY,
+    name     TEXT NOT NULL UNIQUE,
+    is_owner INTEGER NOT NULL DEFAULT 0,
+    created  REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created    REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watchlist (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker  TEXT NOT NULL,
+    pos     INTEGER NOT NULL,
+    PRIMARY KEY (user_id, ticker)
+);
+CREATE TABLE IF NOT EXISTS zones (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker  TEXT NOT NULL,
+    lo      REAL NOT NULL,
+    hi      REAL NOT NULL,
+    updated TEXT NOT NULL,
+    PRIMARY KEY (user_id, ticker)
+);
+-- 密码：只有自己注册的、或用命令行 set-password 设过的用户才有这一行
+CREATE TABLE IF NOT EXISTS credentials (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    salt    BLOB NOT NULL,
+    hash    BLOB NOT NULL,
+    updated REAL NOT NULL
+);
+-- 邀请码：一次性。used_by 不设外键 —— 用的人后来删号了，这个码也不能复活
+CREATE TABLE IF NOT EXISTS invites (
+    code_hash TEXT PRIMARY KEY,
+    note      TEXT NOT NULL DEFAULT '',
+    created   REAL NOT NULL,
+    used_by   TEXT,
+    used_at   REAL
+);
+-- 密码连错几次就先锁一阵：按用户名记
+CREATE TABLE IF NOT EXISTS login_failures (
+    name  TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    last  REAL NOT NULL
+);
+-- 推送：一台设备一行。token 是主键 —— 同一台手机换了登录用户，这一行跟着换人
+CREATE TABLE IF NOT EXISTS devices (
+    token    TEXT PRIMARY KEY,
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    updated  REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notify_prefs (
+    user_id  INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    state    INTEGER NOT NULL,
+    filing   INTEGER NOT NULL,
+    insider  INTEGER NOT NULL,
+    calendar INTEGER NOT NULL
+);
+-- 静音时段：这段时间里不推，攒到结束再推。没有行 = 没设。时间是用户所在时区的 HH:MM
+CREATE TABLE IF NOT EXISTS notify_quiet (
+    user_id   INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    start     TEXT NOT NULL,
+    end       TEXT NOT NULL,
+    tz        TEXT NOT NULL
+);
+-- 推送轮询的记账：处理到哪一份扫描、上一次尾盘每只票的状态和位置、哪些事已经报过
+CREATE TABLE IF NOT EXISTS push_cursor (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    scan    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_snapshot (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker     TEXT NOT NULL,
+    state      TEXT,
+    zone_where TEXT,
+    PRIMARY KEY (user_id, ticker)
+);
+-- 发出去、还没查回执的通知。Expo 收下只代表它收到了，送没送到手机要过一阵查回执
+CREATE TABLE IF NOT EXISTS push_tickets (
+    id    TEXT PRIMARY KEY,
+    token TEXT NOT NULL,
+    sent  REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_seen (
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    created  REAL NOT NULL,
+    PRIMARY KEY (user_id, event_id)
+);
+"""
+
+PREF_KEYS = ("state", "filing", "insider", "calendar")
+# 日历（财报 / 除息）默认不推：它是已知的日程，不是新发生的事
+PREF_DEFAULTS = {"state": True, "filing": True, "insider": True, "calendar": False}
+MAX_DEVICES = 10
+INVITE_DAYS = 30
+MAX_FAILURES = 5            # 密码连错这么多次
+LOCK_SECONDS = 15 * 60      # 就锁这么久
+PASSWORD_MIN, PASSWORD_MAX = 8, 200
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{2,31}$")
+SEEN_KEEP_DAYS = 90
+
+
+def db_path() -> Path:
+    return Path(os.environ.get("MOBILE_DB") or ROOT / "jobs" / "mobile" / "mobile.db")
+
+
+@contextmanager
+def connect(path: Path | None = None):
+    """一次调用一个连接：成功提交、异常回滚、用完就关。请求量很小，不做连接池。"""
+    p = path or db_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(p), timeout=5)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute("PRAGMA foreign_keys = ON")
+        con.executescript(SCHEMA)
+        yield con
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------
+# 用户与 token
+# --------------------------------------------------------------------------
+
+def add_user(name: str, *, owner: bool = False, path: Path | None = None) -> tuple[int, str]:
+    """建用户并发第一个 token，返回 (user_id, 明文 token)。重名抛 ValueError。
+    用户名和注册、密码登录同一个口径（normalize_name：去空白、转小写），否则 `add-user Alice`
+    建的号用密码登录时查的是 alice，永远登不进。"""
+    name = normalize_name(name)
+    if not name:
+        raise ValueError("用户名不能为空")
+    with connect(path) as con:
+        try:
+            uid = con.execute("INSERT INTO users (name, is_owner, created) VALUES (?, ?, ?)",
+                              (name, int(owner), time.time())).lastrowid
+        except sqlite3.IntegrityError:
+            raise ValueError(f"用户 {name} 已存在") from None
+        return uid, _issue(con, uid)
+
+
+def new_token(name: str, *, path: Path | None = None) -> str:
+    with connect(path) as con:
+        row = con.execute("SELECT id FROM users WHERE name = ?", (normalize_name(name),)).fetchone()
+        if row is None:
+            raise ValueError(f"没有用户 {name}")
+        return _issue(con, row["id"])
+
+
+def revoke_tokens(name: str, *, path: Path | None = None) -> int:
+    """作废这个用户的全部登录 token，并删掉他登记的推送设备 —— 手机丢了的时候用，
+    登不进来的同时也不该再收到通知。"""
+    with connect(path) as con:
+        con.execute("DELETE FROM devices WHERE user_id = (SELECT id FROM users WHERE name = ?)",
+                    (normalize_name(name),))
+        return con.execute(
+            "DELETE FROM tokens WHERE user_id = (SELECT id FROM users WHERE name = ?)",
+            (normalize_name(name),)).rowcount
+
+
+def revoke_token(token: str, *, path: Path | None = None) -> None:
+    """作废这一个 token（退出登录）。"""
+    with connect(path) as con:
+        con.execute("DELETE FROM tokens WHERE token_hash = ?", (_hash(token),))
+
+
+# --------------------------------------------------------------------------
+# 账号：邀请码注册、密码登录
+# --------------------------------------------------------------------------
+
+class AccountError(ValueError):
+    """给用户看的原因；locked=True 表示是连错太多被锁住了。"""
+
+    def __init__(self, msg: str, locked: bool = False):
+        super().__init__(msg)
+        self.locked = locked
+
+
+def _scrypt(password: str, salt: bytes) -> bytes:
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+
+
+def normalize_name(name: str) -> str:
+    """用户名不分大小写：一律存小写。"""
+    return name.strip().lower()
+
+
+def check_new_account(name: str, password: str) -> None:
+    if not _NAME_RE.match(name):
+        raise AccountError("用户名要 3–32 位，只能用字母、数字和 . _ -，以字母或数字开头")
+    check_password(password)
+
+
+def check_password(password: str) -> None:
+    if not PASSWORD_MIN <= len(password) <= PASSWORD_MAX:
+        raise AccountError(f"密码要 {PASSWORD_MIN}–{PASSWORD_MAX} 位")
+
+
+def _set_password(con, uid: int, password: str) -> None:
+    salt = secrets.token_bytes(16)
+    con.execute(
+        "INSERT INTO credentials (user_id, salt, hash, updated) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT (user_id) DO UPDATE SET salt = excluded.salt, hash = excluded.hash, "
+        "updated = excluded.updated", (uid, salt, _scrypt(password, salt), time.time()))
+
+
+def _password_ok(con, uid: int, password: str) -> bool:
+    row = con.execute("SELECT salt, hash FROM credentials WHERE user_id = ?", (uid,)).fetchone()
+    if row is None:
+        # 没有这个用户 / 没设过密码也照样算一次：不然从响应快慢就能看出用户名存不存在
+        _scrypt(password, b"\0" * 16)
+        return False
+    return hmac.compare_digest(_scrypt(password, row["salt"]), row["hash"])
+
+
+def add_invite(note: str = "", *, path: Path | None = None) -> str:
+    """发一个邀请码，返回明文（只这一次）。"""
+    code = secrets.token_urlsafe(9)
+    with connect(path) as con:
+        con.execute("INSERT INTO invites (code_hash, note, created) VALUES (?, ?, ?)",
+                    (_hash(code), note.strip(), time.time()))
+    return code
+
+
+def list_invites(*, path: Path | None = None) -> list[dict]:
+    with connect(path) as con:
+        return [dict(r) for r in con.execute(
+            "SELECT note, created, used_by, used_at FROM invites ORDER BY created")]
+
+
+def register(invite: str, name: str, password: str, *, now: float | None = None,
+             path: Path | None = None) -> tuple[int, str]:
+    """用邀请码注册，返回 (user_id, 明文 token)。出错抛 AccountError，什么都不留下。"""
+    now = time.time() if now is None else now
+    name = normalize_name(name)
+    check_new_account(name, password)
+    with connect(path) as con:
+        row = con.execute("SELECT created, used_by FROM invites WHERE code_hash = ?",
+                          (_hash(invite.strip()),)).fetchone()
+        # 不存在、用过了、过期了给同一句话：不让人靠报错去试哪些码是真的
+        if row is None or row["used_by"] is not None or now - row["created"] > INVITE_DAYS * 86400:
+            raise AccountError("邀请码不对，或者已经用过、过期了")
+        try:
+            uid = con.execute("INSERT INTO users (name, is_owner, created) VALUES (?, 0, ?)",
+                              (name, now)).lastrowid
+        except sqlite3.IntegrityError:
+            raise AccountError("这个用户名已经有人用了") from None
+        _set_password(con, uid, password)
+        con.execute("UPDATE invites SET used_by = ?, used_at = ? WHERE code_hash = ?",
+                    (name, now, _hash(invite.strip())))
+        return uid, _issue(con, uid)
+
+
+def login(name: str, password: str, *, now: float | None = None,
+          path: Path | None = None) -> tuple[dict, str]:
+    """密码登录，返回 (用户, 新发的明文 token)。每登录一次发一个 token（一台设备一个）。
+
+    用户名不存在和密码不对给同一句话。同一个用户名连错 MAX_FAILURES 次锁 LOCK_SECONDS；
+    锁着的时候连密码都不验（不给继续试的机会）。"""
+    now = time.time() if now is None else now
+    name = normalize_name(name)
+    with connect(path) as con:
+        fail = con.execute("SELECT count, last FROM login_failures WHERE name = ?",
+                           (name,)).fetchone()
+        if fail and fail["count"] >= MAX_FAILURES and now - fail["last"] < LOCK_SECONDS:
+            wait = int((LOCK_SECONDS - (now - fail["last"])) // 60) + 1
+            raise AccountError(f"密码连错太多次，{wait} 分钟后再试", locked=True)
+        user = con.execute("SELECT id, name, is_owner FROM users WHERE name = ?",
+                           (name,)).fetchone()
+        if _password_ok(con, user["id"] if user is not None else -1, password):
+            con.execute("DELETE FROM login_failures WHERE name = ?", (name,))
+            return ({"id": user["id"], "name": user["name"], "is_owner": bool(user["is_owner"])},
+                    _issue(con, user["id"]))
+        # 锁过期后重新从 1 数
+        count = 1 if not fail or now - fail["last"] >= LOCK_SECONDS else fail["count"] + 1
+        con.execute(
+            "INSERT INTO login_failures (name, count, last) VALUES (?, ?, ?) "
+            "ON CONFLICT (name) DO UPDATE SET count = excluded.count, last = excluded.last",
+            (name, count, now))
+        con.commit()                    # 记下这次失败，再抛（抛了会回滚）
+        raise AccountError("用户名或密码不对")
+
+
+def has_password(uid: int, *, path: Path | None = None) -> bool:
+    with connect(path) as con:
+        return con.execute("SELECT 1 FROM credentials WHERE user_id = ?", (uid,)).fetchone() is not None
+
+
+def change_password(uid: int, old: str, new: str, *, keep_token: str | None = None,
+                    path: Path | None = None) -> None:
+    """改密码，并作废这个用户别的 token（别的设备要重新登录）；keep_token 是当前这台的。"""
+    check_password(new)
+    with connect(path) as con:
+        if not _password_ok(con, uid, old):
+            raise AccountError("原密码不对")
+        _set_password(con, uid, new)
+        con.execute("DELETE FROM tokens WHERE user_id = ? AND token_hash != ?",
+                    (uid, _hash(keep_token) if keep_token else ""))
+
+
+def set_password(name: str, password: str, *, path: Path | None = None) -> None:
+    """命令行用：给已有用户设 / 重设密码。"""
+    check_password(password)
+    with connect(path) as con:
+        row = con.execute("SELECT id FROM users WHERE name = ?", (normalize_name(name),)).fetchone()
+        if row is None:
+            raise ValueError(f"没有用户 {name}")
+        _set_password(con, row["id"], password)
+        con.execute("DELETE FROM login_failures WHERE name = ?", (normalize_name(name),))
+
+
+def delete_account(uid: int, password: str, *, path: Path | None = None) -> None:
+    """删号：用户、token、名单、价值区、设备、通知设置、推送记账全部删掉（外键级联）。
+    要再输一次密码。没设过密码的账号（命令行建的）不能在 app 里删，用命令行。"""
+    with connect(path) as con:
+        if not _password_ok(con, uid, password):
+            raise AccountError("密码不对")
+        name = con.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()["name"]
+        con.execute("DELETE FROM push_tickets WHERE token IN "
+                    "(SELECT token FROM devices WHERE user_id = ?)", (uid,))
+        con.execute("DELETE FROM login_failures WHERE name = ?", (name,))
+        con.execute("DELETE FROM users WHERE id = ?", (uid,))
+
+
+def _issue(con, uid: int) -> str:
+    token = secrets.token_urlsafe(32)
+    con.execute("INSERT INTO tokens (token_hash, user_id, created) VALUES (?, ?, ?)",
+                (_hash(token), uid, time.time()))
+    return token
+
+
+def user_for_token(token: str, *, path: Path | None = None) -> dict | None:
+    if not token:
+        return None
+    with connect(path) as con:
+        row = con.execute(
+            "SELECT u.id, u.name, u.is_owner FROM tokens t JOIN users u ON u.id = t.user_id "
+            "WHERE t.token_hash = ?", (_hash(token),)).fetchone()
+    return {"id": row["id"], "name": row["name"], "is_owner": bool(row["is_owner"])} if row else None
+
+
+def list_users(*, path: Path | None = None) -> list[dict]:
+    with connect(path) as con:
+        return [dict(r) for r in con.execute(
+            "SELECT u.id, u.name, u.is_owner, "
+            "(SELECT COUNT(*) FROM tokens t WHERE t.user_id = u.id) AS tokens "
+            "FROM users u ORDER BY u.id")]
+
+
+# --------------------------------------------------------------------------
+# watchlist：没有行 = 跟随默认名单；第一次改动时把整份名单写进来
+# --------------------------------------------------------------------------
+
+def get_watchlist(uid: int, *, path: Path | None = None) -> list[str] | None:
+    """用户自己的名单（按顺序）；None = 没改过，跟随默认。"""
+    with connect(path) as con:
+        rows = con.execute("SELECT ticker FROM watchlist WHERE user_id = ? ORDER BY pos",
+                           (uid,)).fetchall()
+    return [r["ticker"] for r in rows] or None
+
+
+def set_watchlist(uid: int, tickers: list[str], *, path: Path | None = None) -> list[str]:
+    """整份替换（去重保序）。空名单不合法：要回到默认用 clear_watchlist。"""
+    seen: list[str] = []
+    for t in tickers:
+        if t not in seen:
+            seen.append(t)
+    if not seen:
+        raise ValueError("名单不能为空")
+    if len(seen) > MAX_WATCHLIST:
+        raise ValueError(f"最多 {MAX_WATCHLIST} 只")
+    with connect(path) as con:
+        con.execute("DELETE FROM watchlist WHERE user_id = ?", (uid,))
+        con.executemany("INSERT INTO watchlist (user_id, ticker, pos) VALUES (?, ?, ?)",
+                        [(uid, t, i) for i, t in enumerate(seen)])
+    return seen
+
+
+def watched_tickers(limit: int, *, path: Path | None = None) -> list[str]:
+    """所有用户自己的名单里出现过的代码，看的人多的在前。给 scanner 用。"""
+    with connect(path) as con:
+        rows = con.execute("SELECT ticker FROM watchlist GROUP BY ticker "
+                           "ORDER BY COUNT(*) DESC, ticker LIMIT ?", (limit,)).fetchall()
+    return [r["ticker"] for r in rows]
+
+
+def clear_watchlist(uid: int, *, path: Path | None = None) -> None:
+    with connect(path) as con:
+        con.execute("DELETE FROM watchlist WHERE user_id = ?", (uid,))
+
+
+# --------------------------------------------------------------------------
+# 价值区
+# --------------------------------------------------------------------------
+
+def get_zones(uid: int, *, path: Path | None = None) -> dict[str, dict]:
+    with connect(path) as con:
+        rows = con.execute("SELECT ticker, lo, hi, updated FROM zones WHERE user_id = ?",
+                           (uid,)).fetchall()
+    return {r["ticker"]: {"lo": r["lo"], "hi": r["hi"], "asof": r["updated"]} for r in rows}
+
+
+def set_zone(uid: int, ticker: str, lo: float, hi: float, today: str, *,
+             path: Path | None = None) -> None:
+    with connect(path) as con:
+        con.execute(
+            "INSERT INTO zones (user_id, ticker, lo, hi, updated) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (user_id, ticker) DO UPDATE SET lo = excluded.lo, hi = excluded.hi, "
+            "updated = excluded.updated", (uid, ticker, lo, hi, today))
+
+
+def delete_zone(uid: int, ticker: str, *, path: Path | None = None) -> None:
+    with connect(path) as con:
+        con.execute("DELETE FROM zones WHERE user_id = ? AND ticker = ?", (uid, ticker))
+
+
+# --------------------------------------------------------------------------
+# 推送：设备和通知偏好
+# --------------------------------------------------------------------------
+
+def add_device(uid: int, token: str, platform: str, *, path: Path | None = None) -> int:
+    """登记一台设备（已存在就更新，换了用户就换人），返回这个用户现在有几台。"""
+    with connect(path) as con:
+        con.execute(
+            "INSERT INTO devices (token, user_id, platform, updated) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (token) DO UPDATE SET user_id = excluded.user_id, "
+            "platform = excluded.platform, updated = excluded.updated",
+            (token, uid, platform, time.time()))
+        # 超了就丢最久没更新的（换过很多台手机、旧 token 又没被推送服务判失效）
+        con.execute(
+            "DELETE FROM devices WHERE user_id = ? AND token NOT IN "
+            "(SELECT token FROM devices WHERE user_id = ? ORDER BY updated DESC LIMIT ?)",
+            (uid, uid, MAX_DEVICES))
+        return con.execute("SELECT COUNT(*) FROM devices WHERE user_id = ?", (uid,)).fetchone()[0]
+
+
+def remove_device(token: str, *, uid: int | None = None, path: Path | None = None) -> int:
+    """删一台设备。uid 给了就只删这个用户名下的（接口用）；不给是推送服务判它失效时用。"""
+    with connect(path) as con:
+        if uid is None:
+            return con.execute("DELETE FROM devices WHERE token = ?", (token,)).rowcount
+        return con.execute("DELETE FROM devices WHERE token = ? AND user_id = ?",
+                           (token, uid)).rowcount
+
+
+def get_devices(uid: int, *, path: Path | None = None) -> list[dict]:
+    with connect(path) as con:
+        return [dict(r) for r in con.execute(
+            "SELECT token, platform FROM devices WHERE user_id = ? ORDER BY updated", (uid,))]
+
+
+def users_with_devices(*, path: Path | None = None) -> list[dict]:
+    with connect(path) as con:
+        rows = con.execute(
+            "SELECT u.id, u.name, u.is_owner FROM users u "
+            "WHERE EXISTS (SELECT 1 FROM devices d WHERE d.user_id = u.id) ORDER BY u.id").fetchall()
+    return [{"id": r["id"], "name": r["name"], "is_owner": bool(r["is_owner"])} for r in rows]
+
+
+def get_prefs(uid: int, *, path: Path | None = None) -> dict[str, bool]:
+    with connect(path) as con:
+        row = con.execute("SELECT state, filing, insider, calendar FROM notify_prefs "
+                          "WHERE user_id = ?", (uid,)).fetchone()
+    return {k: bool(row[k]) for k in PREF_KEYS} if row else dict(PREF_DEFAULTS)
+
+
+def set_prefs(uid: int, changes: dict[str, bool], *, path: Path | None = None) -> dict[str, bool]:
+    """只改给了的那几项，其余保持。"""
+    prefs = {**get_prefs(uid, path=path),
+             **{k: bool(v) for k, v in changes.items() if k in PREF_KEYS and v is not None}}
+    with connect(path) as con:
+        con.execute(
+            "INSERT INTO notify_prefs (user_id, state, filing, insider, calendar) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET state = excluded.state, "
+            "filing = excluded.filing, insider = excluded.insider, calendar = excluded.calendar",
+            (uid, *(int(prefs[k]) for k in PREF_KEYS)))
+    return prefs
+
+
+def get_quiet(uid: int, *, path: Path | None = None) -> dict | None:
+    """{"start": "22:00", "end": "07:30", "tz": "Australia/Brisbane"}；没设是 None。"""
+    with connect(path) as con:
+        row = con.execute("SELECT start, end, tz FROM notify_quiet WHERE user_id = ?",
+                          (uid,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_quiet(uid: int, quiet: dict | None, *, path: Path | None = None) -> None:
+    """quiet=None 是取消静音时段。格式由调用方先验过。"""
+    with connect(path) as con:
+        if quiet is None:
+            con.execute("DELETE FROM notify_quiet WHERE user_id = ?", (uid,))
+        else:
+            con.execute(
+                "INSERT INTO notify_quiet (user_id, start, end, tz) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (user_id) DO UPDATE SET start = excluded.start, "
+                "end = excluded.end, tz = excluded.tz",
+                (uid, quiet["start"], quiet["end"], quiet["tz"]))
+
+
+# --------------------------------------------------------------------------
+# 推送：轮询的记账
+# --------------------------------------------------------------------------
+
+def get_push_state(uid: int, *, path: Path | None = None) -> dict:
+    """{"cursor": 处理到的那份扫描 | None, "snapshot": {ticker: {state, where}}, "seen": {id}}"""
+    with connect(path) as con:
+        cur = con.execute("SELECT scan FROM push_cursor WHERE user_id = ?", (uid,)).fetchone()
+        snap = con.execute("SELECT ticker, state, zone_where FROM push_snapshot "
+                           "WHERE user_id = ?", (uid,)).fetchall()
+        seen = con.execute("SELECT event_id FROM push_seen WHERE user_id = ?", (uid,)).fetchall()
+    return {"cursor": cur["scan"] if cur else None,
+            "snapshot": {r["ticker"]: {"state": r["state"], "where": r["zone_where"]}
+                         for r in snap},
+            "seen": {r["event_id"] for r in seen}}
+
+
+def save_push_state(uid: int, *, cursor: str, snapshot: dict[str, dict] | None,
+                    seen: set[str], path: Path | None = None) -> None:
+    """一次事务里记下：处理到哪份扫描、新报过的事、（给了才换）整份快照。"""
+    now = time.time()
+    with connect(path) as con:
+        con.execute("INSERT INTO push_cursor (user_id, scan) VALUES (?, ?) "
+                    "ON CONFLICT (user_id) DO UPDATE SET scan = excluded.scan", (uid, cursor))
+        con.executemany("INSERT OR IGNORE INTO push_seen (user_id, event_id, created) "
+                        "VALUES (?, ?, ?)", [(uid, e, now) for e in seen])
+        con.execute("DELETE FROM push_seen WHERE user_id = ? AND created < ?",
+                    (uid, now - SEEN_KEEP_DAYS * 86400))
+        if snapshot is not None:
+            con.execute("DELETE FROM push_snapshot WHERE user_id = ?", (uid,))
+            con.executemany(
+                "INSERT INTO push_snapshot (user_id, ticker, state, zone_where) VALUES (?, ?, ?, ?)",
+                [(uid, t, v.get("state"), v.get("where")) for t, v in snapshot.items()])
+
+
+def add_tickets(tickets: list[tuple[str, str]], sent: float, *, path: Path | None = None) -> None:
+    """记下这批通知的 (回执 id, 设备 token)，等会儿查回执。"""
+    with connect(path) as con:
+        con.executemany("INSERT OR IGNORE INTO push_tickets (id, token, sent) VALUES (?, ?, ?)",
+                        [(tid, token, sent) for tid, token in tickets])
+
+
+def due_tickets(before: float, limit: int, *, path: Path | None = None) -> dict[str, str]:
+    """sent 早于 before 的 {回执 id: 设备 token}，最老的在前。"""
+    with connect(path) as con:
+        rows = con.execute("SELECT id, token FROM push_tickets WHERE sent <= ? "
+                           "ORDER BY sent LIMIT ?", (before, limit)).fetchall()
+    return {r["id"]: r["token"] for r in rows}
+
+
+def drop_tickets(ids, *, older_than: float | None = None, path: Path | None = None) -> None:
+    """查过的删掉；older_than 给了就顺手清掉早于它的（Expo 只留 24 小时，再查也查不到）。"""
+    with connect(path) as con:
+        con.executemany("DELETE FROM push_tickets WHERE id = ?", [(i,) for i in ids])
+        if older_than is not None:
+            con.execute("DELETE FROM push_tickets WHERE sent < ?", (older_than,))
+
+
+def set_snapshot_row(uid: int, ticker: str, row: dict | None, *,
+                     path: Path | None = None) -> None:
+    """改一只票的快照；row=None 是删掉（下一次尾盘只重新记，不报变化）。"""
+    with connect(path) as con:
+        con.execute("DELETE FROM push_snapshot WHERE user_id = ? AND ticker = ?", (uid, ticker))
+        if row is not None:
+            con.execute(
+                "INSERT INTO push_snapshot (user_id, ticker, state, zone_where) VALUES (?, ?, ?, ?)",
+                (uid, ticker, row.get("state"), row.get("where")))
+
+
+# --------------------------------------------------------------------------
+# 命令行
+# --------------------------------------------------------------------------
+
+def main(argv: list[str]) -> int:
+    usage = ("用法: python -m app.mobile_store "
+             "add-user NAME [--owner] | new-token NAME | revoke-tokens NAME | list-users | "
+             "set-password NAME | add-invite [备注] | list-invites")
+    try:
+        if len(argv) >= 2 and argv[0] == "add-user":
+            _, token = add_user(argv[1], owner="--owner" in argv[2:])
+            print(f"用户 {argv[1]} 已建。token（只显示这一次）:\n{token}")
+        elif len(argv) == 2 and argv[0] == "new-token":
+            print(f"新 token（只显示这一次）:\n{new_token(argv[1])}")
+        elif len(argv) == 2 and argv[0] == "revoke-tokens":
+            print(f"已作废 {revoke_tokens(argv[1])} 个 token")
+        elif len(argv) == 2 and argv[0] == "set-password":
+            # 密码从终端读，不回显、不进 shell 历史
+            password = getpass.getpass("新密码: ")
+            if getpass.getpass("再输一次: ") != password:
+                raise ValueError("两次输入不一样")
+            set_password(argv[1], password)
+            print(f"用户 {argv[1]} 的密码已设")
+        elif argv and argv[0] == "add-invite":
+            code = add_invite(" ".join(argv[1:]))
+            print(f"邀请码（只显示这一次，{INVITE_DAYS} 天内有效，只能用一次）:\n{code}")
+        elif argv == ["list-invites"]:
+            for i in list_invites():
+                made = time.strftime("%Y-%m-%d", time.localtime(i["created"]))
+                state = f"已用（{i['used_by']}）" if i["used_by"] else "未用"
+                print(f"{made}  {state:<16} {i['note']}")
+        elif argv == ["list-users"]:
+            for u in list_users():
+                print(f"{u['id']:>3}  {u['name']:<20} {'owner' if u['is_owner'] else '':<6} "
+                      f"token×{u['tokens']}")
+        else:
+            print(usage, file=sys.stderr)
+            return 2
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

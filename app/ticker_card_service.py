@@ -71,12 +71,19 @@ def _pct(r: float | None) -> str:
 
 def valuation_block(ticker: str, out_dir: Path | None = None) -> dict | None:
     f = pe_rank_service.latest_file(out_dir)
-    d = _read_json(f) if f else None
+    return valuation_from(_read_json(f) if f else None, ticker)
+
+
+NOT_IN_TABLE = "不在 watchlist PE 表里"
+
+
+def valuation_from(d: dict | None, ticker: str) -> dict | None:
+    """已读进来的 PE 批量表 -> 这只票的估值块 (手机接口一次读表、逐票取行)。"""
     if not d:
         return None
     row = next((r for r in d.get("rows", []) if r.get("ticker") == ticker), None)
     if row is None:
-        return {"asof": d.get("asof"), "missing": "不在 watchlist PE 表里"}
+        return {"asof": d.get("asof"), "missing": NOT_IN_TABLE}
     if row.get("skip"):
         return {"asof": d.get("asof"), "missing": row["skip"]}
     g = row.get("gaap") or {}
@@ -90,7 +97,9 @@ def valuation_block(ticker: str, out_dir: Path | None = None) -> dict | None:
     else:
         ttm_pe, r10, r3 = g.get("pe"), g.get("r10"), g.get("r3")
     return {
-        "asof": d.get("asof"), "px_date": row.get("px_date"), "close": row.get("close"),
+        # 行自己带 asof 的是从另一份文件并进来的（手机用户加的票），日期可能和主表不同
+        "asof": row.get("asof") or d.get("asof"),
+        "px_date": row.get("px_date"), "close": row.get("close"),
         "ttm_pe": ttm_pe,
         "ttm_clean": bool(one),
         "ttm_loss": bool(one) and ttm_pe is None,
@@ -140,8 +149,6 @@ def scanner_block(ticker: str, scanner_dir: Path | None = None) -> dict | None:
         return {"generated_et": d.get("generated_et"), "mode": d.get("mode"),
                 "missing": "不在 scanner 的 watchlist 里"}
     tech = r.get("tech") or {}
-    k8 = r.get("8k") or {}
-    ins = (r.get("insider") or {}).get("summary") or {}
     return {
         "generated_et": d.get("generated_et"), "mode": d.get("mode"),
         "manual": d.get("manual", False),
@@ -154,6 +161,19 @@ def scanner_block(ticker: str, scanner_dir: Path | None = None) -> dict | None:
         "zone": _zone(sdir, ticker), "zone_dist_pct": r.get("zone_dist_pct"),
         "below_floor": bool(r.get("below_floor")),
         "earnings": r.get("earnings") or None, "exdiv": r.get("exdiv"),
+        **events_block(r),
+        "notes": r.get("notes") or [],
+        "has_ticket": bool(r.get("csp") or r.get("leap") or r.get("spread")),
+        "vp": _vp(tech.get("vp")),
+    }
+
+
+def events_block(r: dict) -> dict:
+    """一条 scanner 结果里的申报和内部人买入 -> 卡片上那两块。主名单的票和手机用户
+    自己加的票 (extra_results) 是同一个形状, 都从这里出。"""
+    k8 = r.get("8k") or {}
+    ins = (r.get("insider") or {}).get("summary") or {}
+    return {
         "events": [{"tier": e.get("tier"), "mark": TIER_MARK.get(e.get("tier"), ""),
                     "form": e.get("form"), "filed": e.get("filed"),
                     "labels": " · ".join(f"{i} {n}".strip() for i, n, _l in e.get("labels", [])),
@@ -164,9 +184,6 @@ def scanner_block(ticker: str, scanner_dir: Path | None = None) -> dict | None:
                      "value": ins.get("value"), "avg_price": ins.get("avg_price"),
                      "cluster": ins.get("cluster"), "window_days": ins.get("window_days")}
                     if ins.get("n") else None),
-        "notes": r.get("notes") or [],
-        "has_ticket": bool(r.get("csp") or r.get("leap") or r.get("spread")),
-        "vp": _vp(tech.get("vp")),
     }
 
 

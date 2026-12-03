@@ -19,6 +19,9 @@ services:
       SEC_MAX_FILES: "10"          # zip 在内存里打，1GB 机器扛不住 60 份
       TZ: Australia/Brisbane       # pe_rank 文件名日期与本机一致
       IBKR_DIR: /ibkr              # 单票概况卡的持仓块（ticker_card_service），见下方挂载
+      # 手机接口的注册 / 登录限流按来源 IP 数。这个服务只 expose 给 proxy 网络、外面只能经
+      # Caddy 进来，所以可以信 Caddy 写的 X-Forwarded-For；不开的话所有人都算成 Caddy 一个 IP
+      MOBILE_TRUST_PROXY: "1"
     volumes:
       - jobs:/app/jobs             # insider / segments 磁盘缓存
       - reports:/app/reports       # pe_rank 结果（watchlist 页读最近一份）

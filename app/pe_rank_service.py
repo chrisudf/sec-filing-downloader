@@ -37,6 +37,16 @@ _state: dict = {"status": "idle"}
 _bg_tasks: set = set()
 
 
+EXTRA_RESULT = re.compile(r"^pe_rank_extra_\d{4}-\d{2}-\d{2}\.json$")
+
+
+def latest_extra_file(out_dir: Path | None = None) -> Path | None:
+    """手机用户自己加的票的那份（pe_rank.extra_stem）。网页不读它，只有手机接口读。"""
+    d = out_dir or OUT_DIR
+    files = sorted(p for p in d.glob("pe_rank_extra_*.json") if EXTRA_RESULT.match(p.name))
+    return files[-1] if files else None
+
+
 def latest_file(out_dir: Path | None = None) -> Path | None:
     """文件名即日期，字典序 = 时间序；临时文件（.pe_rank_*.tmp）与 md/csv 不算。"""
     d = out_dir or OUT_DIR

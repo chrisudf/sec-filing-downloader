@@ -334,6 +334,22 @@ def _supplement_note(facts: dict) -> dict | None:
             "label": period_label(sup["report_date"])}
 
 
+def _split_note(facts: dict, freq: str, ends: list[str]) -> dict | None:
+    """窗口里有被换算到最新拆股口径的期间时，说明是哪几次拆股、换算了哪些期。
+
+    每股收益和股本在 fetch_facts 里已经换算好（detect_splits）；图表要说出来 ——
+    NVDA FY2022 的年报上印的是 3.85，这里画的是 0.39。没有换算返回 None。纯函数。"""
+    adjusted = set((facts.get("split_adjusted") or {}).get(f"eps_diluted_{freq}") or ()) \
+        | set((facts.get("split_adjusted") or {}).get(f"shares_diluted_{freq}") or ())
+    hit = [e for e in ends if e in adjusted]
+    if not hit:
+        return None
+    # 分界日在窗口第一期之后的拆股才可能动到窗口里的数
+    events = [{"ratio": e["ratio"], "filed": e["filed"]}
+              for e in facts.get("splits") or [] if e["filed"] > hit[0]]
+    return {"events": events, "periods": hit}
+
+
 def _adr_ratio(facts: dict) -> float | None:
     """外国发行人 1 ADS = ? 普通股（foreign_band 里人工核过 20-F 封面的那张表）。
     XBRL 的 EPS / 股数都是每普通股：TSM FY2025 NT$65.47 折 $1.99，而 Yahoo 看到的是每 ADS
@@ -529,6 +545,7 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
         "ttm": ttm,
         "taxonomy": facts.get("taxonomy") or "us-gaap",
         "adr_ratio": _adr_ratio(facts),
+        "splits": _split_note(facts, freq, ends),
     }
     out["gaps"] = _ifrs_gaps(out) if out["taxonomy"] != "us-gaap" else []
     return out

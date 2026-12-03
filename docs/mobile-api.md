@@ -1,0 +1,256 @@
+# 手机接口（`/api/m/*`）
+
+给手机 app 用的一组接口：每屏一个请求，全部按登录用户取数。代码在
+`app/mobile_service.py`（路由）、`app/mobile_view.py`（按用户的价值区重贴状态，纯函数）、
+`app/mobile_store.py`（用户、token、各自的名单和价值区，SQLite）。
+
+除最后两个财务接口外，只读 scanner 和 PE 批量表已经落盘的文件，不联网。
+
+财务接口会去 SEC 取数，和网页端 `/api/financials`、`/api/segments` 共用同一份缓存和同一套口径
+（`financials_service._reshape`、`segments_service.segments`），这里只裁掉手机用不到的字段、
+加上登录。口径要改就改那两个服务，手机和网页一起变。只有年度数据的外国发行人按季度要会回
+404 + `code: "annual_only"`，app 收到后自动改要年度。
+
+## 接口
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/m/me` | 我是谁、最近一份扫描的时间 |
+| GET | `/api/m/me/watchlist` | 自选页：名单、每只票一行、市场状态 |
+| PUT | `/api/m/me/watchlist` | 整份替换名单 `{"tickers": [...]}` |
+| DELETE | `/api/m/me/watchlist` | 回到默认名单 |
+| PUT | `/api/m/me/zones/{ticker}` | 填自己的价值区 `{"lo": .., "hi": ..}` |
+| DELETE | `/api/m/me/zones/{ticker}` | 清掉自己填的，回到默认区间 |
+| GET | `/api/m/ticker/{ticker}` | 个股卡片 |
+| GET | `/api/m/feed` | 动态：最近一份扫描里和我名单有关的事 |
+| GET | `/api/m/quotes?tickers=A,B` | 实时报价：现价、涨跌、盘前 / 盘后价、交易时段（见下面「实时报价」） |
+| GET | `/api/m/me/notify` | 推送：服务器开没开、我登记了几台设备、各类别开关 |
+| PUT | `/api/m/me/notify` | 改类别开关和静音时段，只改给了的项 `{"calendar": true}`、`{"quiet": {"start": "22:00", "end": "07:30", "tz": "Australia/Brisbane"}}`；`{"quiet": null}` 取消 |
+| PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}` |
+| DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
+| GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
+| GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒） |
+
+| GET | `/api/m/logo/{ticker}` | 标的图标，128×128 PNG。**不用登录**；没有回 404 |
+
+请求头带 `Authorization: Bearer <token>`，没有或不对一律 401（注册、密码登录和图标三个接口除外）。
+
+账号相关：
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/m/auth/register` | 用邀请码注册 `{"invite", "username", "password"}` → `{"token", "user"}` |
+| POST | `/api/m/auth/login` | 密码登录 `{"username", "password"}` → `{"token", "user"}` |
+| POST | `/api/m/auth/logout` | 作废当前这个 token |
+| POST | `/api/m/me/password` | 改密码 `{"old", "new"}`；别的设备的 token 一并作废 |
+| POST | `/api/m/me/delete` | 删除账号 `{"password"}`；这个人的所有数据一并删掉 |
+
+## 用户、token 和密码
+
+两种进门方式，可以并存：
+
+**自己用**：在服务器上用命令行建用户、发 token，app 里选「用 token」登录。
+
+**给别人用**：发一个邀请码，对方在 app 里用邀请码注册、自己设用户名和密码，之后用密码登录。
+
+```bash
+python -m app.mobile_store add-user alice --owner   # 打印一次 token，之后查不回来
+python -m app.mobile_store new-token alice          # 再发一个
+python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
+python -m app.mobile_store set-password alice       # 给命令行建的用户设密码（从终端读，不回显）
+python -m app.mobile_store add-invite 给朋友      # 发一个邀请码：一次性，30 天内有效
+python -m app.mobile_store list-invites
+python -m app.mobile_store list-users
+```
+
+（容器里就是 `docker compose exec sec-downloader python -m app.mobile_store ...`。）
+
+规则：
+
+- 用户名 3–32 位，字母、数字和 `. _ -`，不分大小写。密码 8–200 位，不强求大小写和符号。
+- token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐）。
+- 每登录一次发一个新 token（一台设备一个）。退出登录作废当前这一个；改密码作废别的设备的。
+- 同一个用户名密码连错 5 次，锁 15 分钟（锁着的时候密码对也不行）。用户名不存在和密码不对
+  回同一句话，邀请码不存在 / 用过 / 过期也回同一句话。
+- 删号要再输一次密码，删掉这个人的名单、价值区、设备、通知设置和推送记账。命令行建的、
+  没设过密码的账号不能在 app 里删。
+
+为什么是邀请码而不是开放注册：现在没有邮箱验证、没有找回密码，开放注册等于谁都能来占服务器
+的 SEC 配额。忘了密码只能由管理员 `set-password` 重设。真要上架面向公众，还得补邮箱验证和
+找回密码（要接发信服务），那时再把注册放开。
+
+库文件默认在 `jobs/mobile/mobile.db`（compose 里 `jobs` 是持久卷），可以用环境变量 `MOBILE_DB` 改。
+
+## 名单和价值区的规则
+
+- **名单**：用户没改过就跟随默认名单（`watchlist.toml` 里的顺序），改 toml 后自动跟着变；
+  第一次在 app 里改动时整份存成自己的。不在扫描名单里的票可以加，但只有空行。
+- **价值区**：用户自己填的 > 默认（`watchlist.toml` 的 `value_zone`）> 没有。
+  scanner 检出拆股后作废的默认区间（`zone_invalid`）不再给。
+- **状态标签**按生效的价值区重贴。默认区间直接用 scanner 的结果；自己填的区间只在
+  「收盘在 20 日线下、且不是右侧止损当天」时把 `PULLBACK` 改成 `LEFT_ZONE` / `NEAR_ZONE`，
+  和 `scanner.next_state` 同一套判定。**改 scanner 的状态机或 `zone_position` 文案时要同步改
+  `mobile_view.py`。**
+
+## 别的用户加的票
+
+用户可以加默认名单（`watchlist.toml`）以外的票。要让这些票有数据，scanner 得知道它们：
+
+1. 这边配 `MOBILE_SCANNER_KEY`（一串随机字符），`GET /api/m/scan-tickers` 才存在。它回所有用户
+   自己名单里、默认名单以外的代码（看的人多的在前，最多 200 个），只有代码，没有是谁加的。
+2. watchlist-scanner 那边配 `SCAN_EXTRA_TICKERS_URL`（这个接口的完整地址）和
+   `SCAN_EXTRA_TICKERS_KEY`（同一串），每次扫描前来取，给这些票各算一份轻量结果
+   （价格、状态、财报日、成交量分布；不拉期权链），写进 `latest-*.json` 的 `extra_results`。
+   名单最前面的 40 只另外查近 7 天的申报和内部人买入，形状和主名单的一样。
+   它们不进 scanner 的邮件报告。
+3. 这边读扫描结果时把 `extra_results` 并进来（同一个代码以主名单的为准），所以加了这只票的
+   用户在自选、卡片、动态里都能看到它；价值区由用户自己填。卡片上的申报和内部人直接从这只票的
+   结果里取（`ticker_card_service.events_block`，主名单和额外的票同一段代码）。
+
+新加的票要等下一次扫描才有数据。两边任何一边没配，一切照旧，只是这些票一直是空行。
+
+**PE 分位** 是另一条线：`valuation/pe_rank.py` 跑完主表之后，接着给这些票算（直接读用户库，
+不走上面的接口；最多 80 只，看的人多的在前），结果单独写 `reports/pe_rank/pe_rank_extra_日期.json`。
+主表 `pe_rank_日期.json` 不变 —— 那是网页 `/watchlist.html` 那张，别人加的票不出现在上面。
+手机接口读的时候把两份并起来（`mobile_service.merge_pe`，同一个代码以主表为准）。
+`--no-extras` 关掉；`--tickers` 的手工跑法不带。ETF 在这份里是一条「取不到」的说明。
+PE 每周更新一次，所以新加的票在下一次跑表之前显示「还没算过这只票的 PE」。
+
+## 实时报价
+
+代码在 `app/mobile_quotes.py`。自选页在前台时每 15 秒来取一次，休市时 5 分钟一次，app 切到后台就停。
+扫描结果一天只有几份，这个接口让价格、涨跌和价值区的位置跟着行情走；状态标签、PE、财报日还是扫描里的。
+
+- 数据源是 Yahoo 的图表接口（不用 cookie）。一只票取两份：1 分钟线（现价、盘前盘后、时段，缓存 15 秒）
+  和近 5 天日线（昨收，缓存 10 分钟）。1 分钟线 meta 里的 `previousClose` 不准，昨收只认日线
+- 缓存是所有用户共用的：多少人开着自选页，每只票每 15 秒最多问上游一次。取不到的票 1 分钟内不再问
+- 去上游另有全局上限（每分钟 600 次），超了这一轮回 null，app 显示扫描里的价
+- 一次最多 60 只；`BRK.B` 这种按 Yahoo 的写法换成 `BRK-B` 去取
+
+```json
+{"quotes": {"NVDA": {"price": 151.72, "prev_close": 156.67, "change": -4.95, "change_pct": -3.16,
+                     "time": 1796245200, "market": "pre",
+                     "ext": {"session": "pre", "price": 147.39, "change_pct": -2.85, "time": 1796304197}},
+            "ZZZZQ": null},
+ "source": "yahoo"}
+```
+
+Yahoo 这个接口不是正式开放的，条款只允许个人使用。自己用没问题；开放给别人之前要换成有授权的源，
+只改 `mobile_quotes.py` 里取数那两个函数，接口和 app 都不用动。
+
+## 标的图标
+
+代码在 `app/mobile_logo.py`。app 不直接去图标站取，都找这个接口要：
+
+- 上游只看得到服务器在取哪些代码，看不出是哪台手机、谁的名单。
+- 上游的图不整齐（有的带底色，有的透明底，白色标志放白底上看不见）。这里统一整理成
+  128×128 不透明方图：透明底的标志缩到中间，按标志深浅配白底或深底；本来带底色的铺满。
+  整理要用 Pillow（`requirements.txt` 里加了）；没装的话原样转发。
+- 取到的存在用户库旁边的 `logos/` 目录，30 天后重取；上游明确没有的记 3 天，超时或出错的
+  5 分钟内不再问。上游挂了不影响别的接口，app 那边显示字母方块。
+
+这个接口不用登录（网页上的图片标签带不了 token，图标也不是谁的数据），所以有两道闸：
+按来源 IP 每分钟 600 次；所有人加起来每分钟最多去上游取 120 次。
+
+**图标是各家公司的商标。** 默认上游是一个公开的免费地址，没有授权条款，自己用没问题，
+对外分发前要换成有授权的源，`MOBILE_LOGO_URL` 改成它的地址模板即可（`{ticker}` 换成代码），
+例如 logo.dev 的 `https://img.logo.dev/ticker/{ticker}?token=...&format=png&size=128`。
+设成空就整个关掉。
+
+## 推送
+
+代码在 `app/mobile_push.py`。**默认不启动**，`MOBILE_PUSH=1` 才在服务启动时起一个轮询
+（每分钟一轮）。只支持单进程部署，多个 worker 会各推一遍。
+
+每来一份新扫描，按用户比出新发生的事，**一个用户一份扫描只推一条**：一件事时标题是代码、
+点进去是那只票；多件事时合成「尾盘扫描：N 件新事」、点进去是动态页。
+
+| 类别 | 报什么 | 默认 |
+|---|---|---|
+| `state` | 跌破 20 日线（右侧止损）、状态变了、进入价值区、跌破价值区下沿 | 开 |
+| `filing` | 近 7 天 8-K 里要紧的两档 | 开 |
+| `insider` | 内部人买入汇总的笔数或人数变了 | 开 |
+| `calendar` | 财报 / 除息在 2 天内 | 关 |
+
+几条规则：
+
+- 状态和价值区位置是拿这次尾盘和**上一次尾盘记下的快照**比出来的，按用户自己的价值区算。
+  所以自己填的区间也能报「进入价值区」（动态页不存历史，做不到）。开盘扫描不比状态。
+- 用户刚登记设备的第一轮只记账不推。
+- 用户关掉的类别照样记账，之后打开不补推旧事。
+- 用户改了某只票的价值区，快照里这只票当场对齐到新区间，不会把「改区间导致的标签变化」
+  当成行情推出去。
+- **静音时段**：用户设的一段本地时间（可以跨午夜，按用户给的时区算，夏令时跟着当地走）。
+  这段时间里有事要推就先不处理这份扫描，静音一结束照常发；中间又来了新扫描，攒下来的事
+  合在一条里。没事可推的扫描照常记账。静音结束后最多晚一轮（一分钟）发出。
+- **回执**：Expo 当下回的只是「收下了」。发出去满 15 分钟后再向 Expo 查一次真正的投递结果，
+  查出设备已失效的删掉，别的错（证书不对、消息太大）写进日志。Expo 只留 24 小时。
+- Expo 说设备失效（`DeviceNotRegistered`）就删掉这台设备。网络不通、429、5xx 不记账，
+  下一轮整份重来；Expo 明确拒绝的请求不重试。
+
+发送走 Expo 推送服务，不需要密钥（除非在 Expo 后台开了 enhanced push security，那时配
+`EXPO_ACCESS_TOKEN`）。**通知内容（代码和事件标题）会经过 Expo 的服务器。**
+
+## 不往外给的东西
+
+scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `optflow`、市场状态里的
+`gate_lines` / `halt_csp`，以及持仓快照，都不出现在任何一个手机接口的返回里
+（`tests/test_mobile_service.py::test_option_tickets_and_holdings_never_leave` 钉住这一条）。
+
+## 限流
+
+超了回 429 和要等几秒。代码在 `app/mobile_limit.py`。
+
+| 档 | 按什么数 | 上限 | 管哪些请求 |
+|---|---|---|---|
+| 注册 / 登录 | 来源 IP | 每分钟 20 次 | `/auth/register`、`/auth/login` |
+| 普通 | 用户 | 每分钟 240 次 | 登录后的所有请求 |
+| 取数 | 用户 | 每分钟 30 次 | 财务、分部、内部人、增发（要去 SEC 的那几个） |
+| 图标 | 来源 IP | 每分钟 600 次 | `/logo/{ticker}` |
+
+取数那一档单独数、上限低：服务器对 SEC 用的是同一个联系邮箱、同一份 10 次 / 秒的额度，
+一个人刷不能连累所有人。密码登录另有按用户名的连错锁定，和按 IP 的这道各管各的。
+
+## 环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `MOBILE_DB` | `jobs/mobile/mobile.db` | 用户库路径 |
+| `MOBILE_PUBLIC_DEFAULT_ZONES` | `1` | 设成 `0` 后，非 owner 用户看不到默认价值区，只剩自己填的 |
+| `MOBILE_TRUST_PROXY` | 空 | 设成 `1` 后限流按 `X-Forwarded-For` 认来源 IP。只有服务只能经反向代理访问时才能开（compose 里已开） |
+| `MOBILE_CORS_ORIGINS` | 空 | 逗号分隔的来源。只有用浏览器调试 app 的网页版时才需要 |
+| `MOBILE_SCANNER_KEY` | 空（不启用） | watchlist-scanner 来取「别的用户加的票」用的密钥 |
+| `MOBILE_LOGO_URL` | 一个公开的免费地址 | 图标上游的地址模板，`{ticker}` 换成代码。设成空 = 不给图标 |
+| `MOBILE_PUSH` | 空（不推） | 设成 `1` 才起推送轮询 |
+| `MOBILE_PUSH_INTERVAL` | `60` | 轮询间隔（秒），最小 10 |
+| `EXPO_ACCESS_TOKEN` | 空 | 只有在 Expo 后台开了 enhanced push security 才需要 |
+
+## 部署要改的一处
+
+站点现在整个在 Caddy 的 `basic_auth` 后面。一个请求只能带一个 `Authorization` 头，app 带的是
+Bearer token，所以 Caddy 要对 `/api/m/*` 放行（这组接口自己验 token），其余路径照旧：
+
+```caddyfile
+@mobile path /api/m/*
+handle @mobile {
+    reverse_proxy sec-downloader:8756
+}
+handle {
+    basic_auth { ... }
+    reverse_proxy sec-downloader:8756
+}
+```
+
+这段在 ibkr-portfolio 那套 Caddyfile 里改，不在本仓库。写法按现有 Caddyfile 的结构调整，
+上面只是示意，没有在线上验证过。
+
+## 已知限制
+
+- 动态不存历史，换一份扫描就换一批。
+- 用户自己填的价值区没有「上一次的位置」可比，所以「进入价值区」这类事件只有默认区间能报。
+- 没有邮箱验证和找回密码。
+- 限流的计数在进程内存里：单进程部署没问题，多进程要换成共享存储。
+- 实时报价用的 Yahoo 接口只限个人使用，也没有服务保证；被限流时那一轮显示扫描里的价。
+- 图标的默认上游没有授权条款，图的质量也参差（个别 ETF 给的是发行商的标志）。
+- 额外的票多了以后跑表会变慢：PE 每只约 10 秒（上限 80 只），申报和内部人第一次要翻一年的
+  Form 4（上限 40 只）。超出上限的票没有这几项，不会报错。
