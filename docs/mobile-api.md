@@ -89,6 +89,21 @@ python -m app.mobile_store list-users
   和 `scanner.next_state` 同一套判定。**改 scanner 的状态机或 `zone_position` 文案时要同步改
   `mobile_view.py`。**
 
+## 别的用户加的票
+
+用户可以加默认名单（`watchlist.toml`）以外的票。要让这些票有数据，scanner 得知道它们：
+
+1. 这边配 `MOBILE_SCANNER_KEY`（一串随机字符），`GET /api/m/scan-tickers` 才存在。它回所有用户
+   自己名单里、默认名单以外的代码（看的人多的在前，最多 200 个），只有代码，没有是谁加的。
+2. watchlist-scanner 那边配 `SCAN_EXTRA_TICKERS_URL`（这个接口的完整地址）和
+   `SCAN_EXTRA_TICKERS_KEY`（同一串），每次扫描前来取，给这些票各算一份轻量结果
+   （只有价格、状态、财报日、成交量分布；不拉期权链，不查 8-K 和内部人），写进
+   `latest-*.json` 的 `extra_results`。它们不进 scanner 的邮件报告。
+3. 这边读扫描结果时把 `extra_results` 并进来（同一个代码以主名单的为准），所以加了这只票的
+   用户在自选、卡片、动态里都能看到它；价值区由用户自己填。
+
+新加的票要等下一次扫描才有数据。两边任何一边没配，一切照旧，只是这些票一直是空行。
+
 ## 推送
 
 代码在 `app/mobile_push.py`。**默认不启动**，`MOBILE_PUSH=1` 才在服务启动时起一个轮询
@@ -150,6 +165,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_PUBLIC_DEFAULT_ZONES` | `1` | 设成 `0` 后，非 owner 用户看不到默认价值区，只剩自己填的 |
 | `MOBILE_TRUST_PROXY` | 空 | 设成 `1` 后限流按 `X-Forwarded-For` 认来源 IP。只有服务只能经反向代理访问时才能开（compose 里已开） |
 | `MOBILE_CORS_ORIGINS` | 空 | 逗号分隔的来源。只有用浏览器调试 app 的网页版时才需要 |
+| `MOBILE_SCANNER_KEY` | 空（不启用） | watchlist-scanner 来取「别的用户加的票」用的密钥 |
 | `MOBILE_PUSH` | 空（不推） | 设成 `1` 才起推送轮询 |
 | `MOBILE_PUSH_INTERVAL` | `60` | 轮询间隔（秒），最小 10 |
 | `EXPO_ACCESS_TOKEN` | 空 | 只有在 Expo 后台开了 enhanced push security 才需要 |

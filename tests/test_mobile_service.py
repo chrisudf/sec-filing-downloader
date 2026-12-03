@@ -485,3 +485,60 @@ def test_company_lookup(env, monkeypatch):
     assert d == {"ticker": "AAA", "name": None, "found": False, "in_scan": True,
                  "table_loaded": False}
     assert client.get("/api/m/me/watchlist", headers=h).status_code == 200
+
+
+# --------------------------------------------------------------------------
+# 别的用户加的票：给 scanner 的名单，和 scanner 算回来的结果
+# --------------------------------------------------------------------------
+
+def test_scan_tickers_needs_its_own_key(env, monkeypatch):
+    client, login, _ = env
+    a, b = login("a"), login("b")
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAA", "PLTR", "SHOP"]}, headers=a)
+    client.put("/api/m/me/watchlist", json={"tickers": ["SHOP", "BBB", "NET"]}, headers=b)
+    assert client.get("/api/m/scan-tickers").status_code == 404           # 没配密钥 = 没有这个接口
+    monkeypatch.setenv("MOBILE_SCANNER_KEY", "scanner-secret")
+    assert client.get("/api/m/scan-tickers").status_code == 401
+    assert client.get("/api/m/scan-tickers", headers=a).status_code == 401   # 用户 token 不行
+    r = client.get("/api/m/scan-tickers", headers={"Authorization": "Bearer scanner-secret"})
+    # 默认名单里已有的（AAA、BBB）不要；两个人都看的排前面；只有代码，没有是谁加的
+    assert r.json() == {"tickers": ["SHOP", "NET", "PLTR"]}
+    assert "a" not in r.json() and len(r.json()) == 1
+
+
+def test_extra_results_show_up_for_users_who_added_them(env):
+    client, login, sdir = env
+    scan = json.loads((sdir / "reports" / "latest-close.json").read_text(encoding="utf-8"))
+    scan["extra_results"] = [
+        {"symbol": "PLTR", "state": "PULLBACK", "prev_state": "UPTREND", "extra": True,
+         "error": None, "earnings": "2027-02-03", "notes": [],
+         "tech": {"close": 150.0, "as_of": "2026-11-27", "change_pct": -2.0, "sma20": 160.0,
+                  "sma200": 120.0, "vs_sma20_pct": -6.2, "vs_sma200_pct": 25.0,
+                  "from_52w_high_pct": -20.0,
+                  "vp": {"3M": {"bars": 63, "partial": False, "start": "2026-08-27",
+                                "end": "2026-11-27", "low": 140.0, "high": 190.0, "poc": 165.0,
+                                "val": 155.0, "vah": 175.0, "position": "below", "close": 150.0,
+                                "dense_below": None, "dense_above": 165.0, "shares": [1, 2, 3]}}}},
+        # 同一个代码主名单里也有：以主名单的为准
+        {"symbol": "AAA", "state": "NO_DATA", "extra": True, "error": "x", "tech": None}]
+    (sdir / "reports" / "latest-close.json").write_text(json.dumps(scan), encoding="utf-8")
+    h = login("alice")
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAA", "PLTR"]}, headers=h)
+    d = client.get("/api/m/me/watchlist", headers=h).json()
+    p = _row(d, "PLTR")
+    assert p["in_scan"] is True and p["close"] == 150.0 and p["state"] == "PULLBACK"
+    assert p["zone"] is None and p["earnings"] == "2027-02-03"
+    assert _row(d, "AAA")["state"] == "LEFT_ZONE"                         # 主名单的结果没被盖掉
+
+    # 自己填价值区，状态跟着重贴（150 在 140–155 里、又在 20 日线下）
+    c = client.put("/api/m/me/zones/PLTR", json={"lo": 140, "hi": 155}, headers=h).json()
+    assert c["row"]["state"] == "LEFT_ZONE" and c["row"]["zone"]["source"] == "user"
+    assert c["tech"]["vs_sma20_pct"] == -6.2
+    assert c["vp"]["3M"]["poc"] == 165.0 and c["events"] == [] and c["insider"] is None
+
+    # 动态里也有它（状态变了）；没加它的人看不到
+    kinds = {(i["kind"], i["ticker"]) for i in client.get("/api/m/feed", headers=h).json()["items"]}
+    assert ("state", "PLTR") in kinds
+    other = login("other")
+    assert "PLTR" not in client.get("/api/m/me/watchlist", headers=other).text
+    assert client.get("/api/m/company/PLTR", headers=other).json()["in_scan"] is True

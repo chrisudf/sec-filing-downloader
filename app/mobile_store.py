@@ -423,6 +423,14 @@ def set_watchlist(uid: int, tickers: list[str], *, path: Path | None = None) -> 
     return seen
 
 
+def watched_tickers(limit: int, *, path: Path | None = None) -> list[str]:
+    """所有用户自己的名单里出现过的代码，看的人多的在前。给 scanner 用。"""
+    with connect(path) as con:
+        rows = con.execute("SELECT ticker FROM watchlist GROUP BY ticker "
+                           "ORDER BY COUNT(*) DESC, ticker LIMIT ?", (limit,)).fetchall()
+    return [r["ticker"] for r in rows]
+
+
 def clear_watchlist(uid: int, *, path: Path | None = None) -> None:
     with connect(path) as con:
         con.execute("DELETE FROM watchlist WHERE user_id = ?", (uid,))

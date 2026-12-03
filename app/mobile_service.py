@@ -10,6 +10,8 @@
     GET    /api/m/ticker/{ticker}       个股卡片
     GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
     GET    /api/m/company/{ticker}      加票前查一下：SEC 的代码表里有没有、公司叫什么
+    GET    /api/m/scan-tickers          给 watchlist-scanner 用：用户们加的、默认名单以外的票
+                                        （不是用户 token，是 MOBILE_SCANNER_KEY）
     GET    /api/m/me/notify             推送：服务器开没开、我登记了几台设备、各类别的开关
     PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..}
                                         和静音时段 {"quiet": {"start": "22:00", "end": "07:30", "tz": ".."} | null}
@@ -42,6 +44,7 @@ notes / csp / leap / spread / ladder / rr25 / optflow 都不往外给 —— 手
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import tomllib
 from datetime import date, timedelta
@@ -175,7 +178,11 @@ class Shared:
         self.sdir = scanner_dir or tc.SCANNER_DIR
         self.cfg = _config(self.sdir)
         self.scan = tc._latest_scan(self.sdir)
-        self.results = {r.get("symbol"): r for r in (self.scan or {}).get("results", [])}
+        # extra_results：用户们加的、默认名单以外的票，scanner 只给它们算了价格和状态
+        # （watchlist-scanner 的 extras.py）。同一个代码两边都有时以主名单的为准
+        self.results = {r.get("symbol"): r
+                        for key in ("extra_results", "results")
+                        for r in (self.scan or {}).get(key) or []}
         f = pe_rank_service.latest_file(pe_dir)
         self.pe = tc._read_json(f) if f else None
 
@@ -363,7 +370,8 @@ def card(ctx: _Ctx, ticker: str) -> dict:
         "events": (s or {}).get("events") or [],
         "events_error": (s or {}).get("events_error"),
         "insider": (s or {}).get("insider"),
-        "vp": (s or {}).get("vp"),
+        # 额外的票不在 scanner_block 认的 results 里，成交量分布直接从它的行情块里取
+        "vp": (s or {}).get("vp") or tc._vp(tech.get("vp")),
     }
 
 
@@ -853,3 +861,28 @@ async def m_insider(ticker: str, user: dict = Depends(sec_user)):
 @router.get("/offering/{ticker}")
 async def m_offering(ticker: str, user: dict = Depends(sec_user)):
     return offering_summary(await offering_service.offering(validate_ticker(ticker)))
+
+
+# --------------------------------------------------------------------------
+# 给 watchlist-scanner：用户们加的、默认名单以外的票
+# --------------------------------------------------------------------------
+
+SCAN_TICKERS_MAX = 200      # 和 scanner 那边 extras.MAX_EXTRA 一致
+
+
+@router.get("/scan-tickers", dependencies=[Depends(auth_gate)])
+def scan_tickers(authorization: str | None = Header(default=None)):
+    """scanner 每次扫描前来取。只回代码，不回是谁加的。
+
+    用单独的密钥（MOBILE_SCANNER_KEY），不是用户 token：scanner 不是某个用户，
+    密钥泄露了也只能看到一份代码列表。没配密钥 = 这个接口不存在。"""
+    key = os.environ.get("MOBILE_SCANNER_KEY", "").strip()
+    if not key:
+        raise edgar.EdgarError(404, "未启用")
+    scheme, _, given = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip(), key):
+        raise edgar.EdgarError(401, "密钥不对")
+    known = set(_config(tc.SCANNER_DIR)["tickers"])
+    # 多取一些再去掉默认名单里已有的，免得被它们占满名额
+    tickers = [t for t in store.watched_tickers(SCAN_TICKERS_MAX + len(known)) if t not in known]
+    return {"tickers": tickers[:SCAN_TICKERS_MAX]}
