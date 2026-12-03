@@ -1,0 +1,339 @@
+# -*- coding: utf-8 -*-
+"""手机 app 的接口：每屏一个请求，全部按登录用户取数。
+
+    GET    /api/m/me                    我是谁 + 最近一份扫描的时间
+    GET    /api/m/me/watchlist          Watchlist 页（名单 + 每只票一行 + 市场状态）
+    PUT    /api/m/me/watchlist          整份替换名单 {"tickers": [...]}
+    DELETE /api/m/me/watchlist          回到默认名单
+    PUT    /api/m/me/zones/{ticker}     填自己的价值区 {"lo": .., "hi": ..}
+    DELETE /api/m/me/zones/{ticker}     清掉自己填的，回到默认区间
+    GET    /api/m/ticker/{ticker}       个股卡片
+    GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
+
+登录：请求头 Authorization: Bearer <token>，token 用 `python -m app.mobile_store` 发。
+站点前面的 Caddy basic_auth 要对 /api/m/* 放行（一个请求只能带一个 Authorization）。
+
+只读 scanner 和 PE 批量表已经落盘的文件，不联网。字段按白名单取：scanner 结果里的
+notes / csp / leap / spread / ladder / rr25 / optflow 都不往外给 —— 手机端不出期权票，
+也不显示持仓。
+
+价值区：用户自己填的 > 默认（watchlist.toml 里的区间）> 没有。MOBILE_PUBLIC_DEFAULT_ZONES=0
+时非 owner 用户看不到默认区间，只剩自己填的。状态标签按生效的价值区重贴，见 mobile_view。
+"""
+from __future__ import annotations
+
+import os
+import tomllib
+from datetime import date, timedelta
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, Header
+from pydantic import BaseModel
+
+from . import edgar, mobile_store as store, pe_rank_service
+from . import ticker_card_service as tc
+from .common import validate_ticker
+from .mobile_view import (NEAR_PCT_DEFAULT, RIGHT_SIDE, ZONE_STATES, base_state,
+                          effective_zone, user_state, valid_zone, zone_pos)
+
+router = APIRouter(prefix="/api/m")
+
+STAGE_LABEL = {"NORMAL": "正常结构", "STAGE1": "倒挂", "STAGE1_DEEP": "倒挂 >1.1",
+               "STAGE2_WINDOW": "倒挂解除窗口"}
+SOON_DAYS = 7           # 财报 / 除息在这么多天内才进动态
+TIER_ORDER = {"urgent": 0, "important": 1, "headline": 2}
+
+
+# --------------------------------------------------------------------------
+# 登录
+# --------------------------------------------------------------------------
+
+def current_user(authorization: str | None = Header(default=None)) -> dict:
+    scheme, _, token = (authorization or "").partition(" ")
+    user = store.user_for_token(token.strip()) if scheme.lower() == "bearer" else None
+    if user is None:
+        raise edgar.EdgarError(401, "未登录或 token 无效")
+    return user
+
+
+def _defaults_allowed(user: dict) -> bool:
+    public = os.environ.get("MOBILE_PUBLIC_DEFAULT_ZONES", "1").strip().lower() not in (
+        "0", "false", "no")
+    return user["is_owner"] or public
+
+
+# --------------------------------------------------------------------------
+# 读文件：scanner 配置、最近一份扫描、PE 批量表
+# --------------------------------------------------------------------------
+
+def _config(scanner_dir: Path) -> dict:
+    """watchlist.toml -> 默认名单（文件里的顺序）、每只票的默认价值区和 near_zone_pct。"""
+    try:
+        cfg = tomllib.loads((scanner_dir / "watchlist.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    settings = cfg.get("settings") or {}
+    near = settings.get("near_zone_pct", NEAR_PCT_DEFAULT)
+    tickers: dict[str, dict] = {}
+    for sym, t in (cfg.get("tickers") or {}).items():
+        if not isinstance(t, dict):
+            continue
+        z = valid_zone(t.get("value_zone") or ())
+        tickers[sym.upper()] = {
+            "zone": {"lo": z[0], "hi": z[1], "asof": t.get("zone_asof")} if z else None,
+            "near_pct": t.get("near_zone_pct", near),
+        }
+    return {"tickers": tickers, "near_pct": near}
+
+
+def _scan_meta(scan: dict | None) -> dict | None:
+    if not scan:
+        return None
+    rg = scan.get("regime") or {}
+    return {
+        "generated_et": scan.get("generated_et"), "mode": scan.get("mode"),
+        "manual": bool(scan.get("manual")),
+        "regime": ({"vix": rg.get("vix"), "vix3m": rg.get("vix3m"), "ratio": rg.get("ratio"),
+                    "stage": rg.get("stage"),
+                    "stage_label": STAGE_LABEL.get(rg.get("stage"), rg.get("stage")),
+                    "as_of": rg.get("as_of")} if rg else None),
+    }
+
+
+class _Ctx:
+    """一次请求里要用到的全部输入，各读一次。"""
+
+    def __init__(self, user: dict, scanner_dir: Path | None = None,
+                 pe_dir: Path | None = None):
+        sdir = scanner_dir or tc.SCANNER_DIR
+        self.user = user
+        self.sdir = sdir
+        self.cfg = _config(sdir)
+        self.scan = tc._latest_scan(sdir)
+        self.results = {r.get("symbol"): r for r in (self.scan or {}).get("results", [])}
+        f = pe_rank_service.latest_file(pe_dir)
+        self.pe = tc._read_json(f) if f else None
+        self.user_zones = store.get_zones(user["id"])
+        self.allow_default = _defaults_allowed(user)
+        own = store.get_watchlist(user["id"])
+        self.custom = own is not None
+        self.tickers = own or list(self.cfg["tickers"]) or list(self.results)
+
+    def default_zone(self, ticker: str) -> dict | None:
+        """默认区间；scanner 检出拆股 / 合股后把它作废了 (zone_invalid) 就不再给。"""
+        if (self.results.get(ticker) or {}).get("zone_invalid"):
+            return None
+        d = (self.cfg["tickers"].get(ticker) or {}).get("zone")
+        return effective_zone(d, None, allow_default=self.allow_default)
+
+    def zone(self, ticker: str) -> dict | None:
+        return effective_zone(self.default_zone(ticker), self.user_zones.get(ticker))
+
+    def near_pct(self, ticker: str) -> float:
+        return (self.cfg["tickers"].get(ticker) or {}).get("near_pct", self.cfg["near_pct"])
+
+    def row(self, ticker: str) -> dict:
+        res = self.results.get(ticker)
+        tech = (res or {}).get("tech") or {}
+        close = tech.get("close")
+        zone = self.zone(ticker)
+        state = (user_state(res.get("state"), res.get("prev_state"), close, zone,
+                            self.near_pct(ticker)) if res else None)
+        pos = zone_pos(close, zone)
+        v = tc.valuation_from(self.pe, ticker)
+        has_pe = bool(v) and not v.get("missing")
+        return {
+            "ticker": ticker,
+            "in_scan": res is not None,
+            "error": bool(res and res.get("error")),
+            "close": close, "change_pct": tech.get("change_pct"), "as_of": tech.get("as_of"),
+            "state": state, "state_label": tc.STATE_LABEL.get(state, state),
+            # 重贴过的标签没有自己的起始日，不拿 scanner 那个冒充
+            "state_since": res.get("state_since") if res and state == res.get("state") else None,
+            "zone": zone, "zone_pos": pos,
+            "below_floor": bool(pos and pos["where"] == "below"),
+            "earnings": (res or {}).get("earnings") or None,
+            "exdiv": (res or {}).get("exdiv") or None,
+            "pe": ({"ttm_pe": v.get("ttm_pe"), "r10": v.get("r10"),
+                    "fy2_pe": v.get("fy2_pe"), "asof": v.get("asof")} if has_pe else None),
+        }
+
+    def watchlist(self) -> dict:
+        return {"scan": _scan_meta(self.scan), "custom": self.custom,
+                "rows": [self.row(t) for t in self.tickers]}
+
+
+# --------------------------------------------------------------------------
+# 动态
+# --------------------------------------------------------------------------
+
+def _soon(day: str | None, today: date) -> bool:
+    try:
+        d = date.fromisoformat(day or "")
+    except ValueError:
+        return False
+    return today <= d <= today + timedelta(days=SOON_DAYS)
+
+
+def feed_items(ctx: _Ctx) -> list[dict]:
+    """最近一份扫描里和这个用户名单有关的事。不存历史：换一份扫描就换一批。
+
+    「进入价值区」这类要和上一次比的事件，只有默认区间能给（scanner 存了 prev_state）；
+    用户自己填的区间没有上一次的位置可比，只报不依赖价值区的状态变化。"""
+    scan = ctx.scan or {}
+    gen = (scan.get("generated_et") or "")[:10]
+    try:
+        today = date.fromisoformat(gen)
+    except ValueError:
+        return []
+    items: list[dict] = []
+
+    def add(kind, ticker, day, title, *, detail=None, tier="headline", url=None, key=""):
+        items.append({"id": f"{kind}:{ticker}:{day}:{key}", "kind": kind, "ticker": ticker,
+                      "date": day, "title": title, "detail": detail, "tier": tier, "url": url})
+
+    for t in ctx.tickers:
+        res = ctx.results.get(t)
+        if not res:
+            continue
+        row = ctx.row(t)
+        day = row["as_of"] or gen
+        zone, prev, cur = row["zone"], res.get("prev_state"), row["state"]
+        label = tc.STATE_LABEL.get
+
+        # 状态机只在尾盘扫描推进；开盘那份的 state 是盘中价算的，不当成状态变化报
+        closing = scan.get("mode") == "close"
+        if closing and prev in RIGHT_SIDE and res.get("state") == "PULLBACK":
+            add("stop", t, day, "收盘跌破 20 日线，右侧状态结束", tier="urgent")
+        elif closing and prev and cur:
+            by_default = bool(zone) and zone["source"] == "default"
+            changed = (prev != cur) if by_default else (base_state(prev) != base_state(cur))
+            if changed:
+                shown_prev = prev if by_default else base_state(prev)
+                add("state", t, day, f"{label(shown_prev, shown_prev)} → {label(cur, cur)}",
+                    tier="important" if cur in ZONE_STATES + RIGHT_SIDE else "headline")
+
+        if row["below_floor"]:
+            add("floor", t, day, f"低于价值区下沿 {-row['zone_pos']['pct']:.0f}%",
+                detail=f"价值区 {zone['lo']:g}–{zone['hi']:g}"
+                       f"（{'自己填的' if zone['source'] == 'user' else '默认'}）",
+                tier="important")
+
+        for e in (res.get("8k") or {}).get("events", []):
+            labels = " · ".join(f"{i} {n}".strip() for i, n, _l in e.get("labels", []))
+            add("filing", t, e.get("filed") or day, f"{e.get('form') or '申报'}：{labels}",
+                detail=e.get("snippet"), tier=e.get("tier") or "headline", url=e.get("url"),
+                key=e.get("url") or labels)
+
+        ins = (res.get("insider") or {}).get("summary") or {}
+        if ins.get("n"):
+            value = ins.get("value")
+            add("insider", t, day,
+                f"近 {ins.get('window_days')} 天 {ins.get('n_buyers')} 名内部人买入"
+                + (f"，合计 ${value / 1e6:.1f}M" if value else ""),
+                tier="important" if ins.get("cluster") else "headline")
+
+        if _soon(row["earnings"], today):
+            add("earnings", t, row["earnings"], "财报")
+        if _soon(row["exdiv"], today):
+            add("exdiv", t, row["exdiv"], "除息日")
+
+    # 先按日期新到旧，同一天里要紧的在前
+    items.sort(key=lambda i: TIER_ORDER.get(i["tier"], 3))
+    items.sort(key=lambda i: i["date"] or "", reverse=True)
+    return items
+
+
+# --------------------------------------------------------------------------
+# 个股卡片
+# --------------------------------------------------------------------------
+
+def card(ctx: _Ctx, ticker: str) -> dict:
+    res = ctx.results.get(ticker)
+    tech = (res or {}).get("tech") or {}
+    s = tc.scanner_block(ticker, ctx.sdir) if res else None
+    v = tc.valuation_from(ctx.pe, ticker)
+    return {
+        "ticker": ticker,
+        "scan": _scan_meta(ctx.scan),
+        "in_watchlist": ticker in ctx.tickers,
+        "row": ctx.row(ticker),
+        "default_zone": ctx.default_zone(ticker),
+        # scanner 检出拆股后默认区间作废的原因，如 "拆股 3:1 @ 2026-11-05"
+        "zone_invalid": (res or {}).get("zone_invalid"),
+        "tech": ({k: tech.get(k) for k in ("sma20", "sma200", "vs_sma20_pct", "vs_sma200_pct",
+                                            "from_52w_high_pct")} if res else None),
+        "valuation": v,
+        "events": (s or {}).get("events") or [],
+        "events_error": (s or {}).get("events_error"),
+        "insider": (s or {}).get("insider"),
+        "vp": (s or {}).get("vp"),
+    }
+
+
+# --------------------------------------------------------------------------
+# 路由（同步函数：SQLite 和读文件都在线程池里跑，不占事件循环）
+# --------------------------------------------------------------------------
+
+class WatchlistBody(BaseModel):
+    tickers: list[str]
+
+
+class ZoneBody(BaseModel):
+    lo: float
+    hi: float
+
+
+@router.get("/me")
+def me(user: dict = Depends(current_user)):
+    ctx = _Ctx(user)
+    return {"user": {"name": user["name"], "is_owner": user["is_owner"]},
+            "scan": _scan_meta(ctx.scan), "default_zones": ctx.allow_default}
+
+
+@router.get("/me/watchlist")
+def get_watchlist(user: dict = Depends(current_user)):
+    return _Ctx(user).watchlist()
+
+
+@router.put("/me/watchlist")
+def put_watchlist(body: WatchlistBody, user: dict = Depends(current_user)):
+    try:
+        store.set_watchlist(user["id"], [validate_ticker(t) for t in body.tickers])
+    except ValueError as e:
+        raise edgar.EdgarError(400, str(e)) from None
+    return _Ctx(user).watchlist()
+
+
+@router.delete("/me/watchlist")
+def reset_watchlist(user: dict = Depends(current_user)):
+    store.clear_watchlist(user["id"])
+    return _Ctx(user).watchlist()
+
+
+@router.put("/me/zones/{ticker}")
+def put_zone(ticker: str, body: ZoneBody, user: dict = Depends(current_user)):
+    ticker = validate_ticker(ticker)
+    z = valid_zone((body.lo, body.hi))
+    if z is None:
+        raise edgar.EdgarError(400, "价值区要两个正数，下沿小于上沿")
+    store.set_zone(user["id"], ticker, z[0], z[1], date.today().isoformat())
+    return card(_Ctx(user), ticker)
+
+
+@router.delete("/me/zones/{ticker}")
+def delete_zone(ticker: str, user: dict = Depends(current_user)):
+    ticker = validate_ticker(ticker)
+    store.delete_zone(user["id"], ticker)
+    return card(_Ctx(user), ticker)
+
+
+@router.get("/ticker/{ticker}")
+def ticker_card(ticker: str, user: dict = Depends(current_user)):
+    return card(_Ctx(user), validate_ticker(ticker))
+
+
+@router.get("/feed")
+def feed(user: dict = Depends(current_user)):
+    ctx = _Ctx(user)
+    return {"scan": _scan_meta(ctx.scan), "items": feed_items(ctx)}

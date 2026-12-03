@@ -71,7 +71,11 @@ def _pct(r: float | None) -> str:
 
 def valuation_block(ticker: str, out_dir: Path | None = None) -> dict | None:
     f = pe_rank_service.latest_file(out_dir)
-    d = _read_json(f) if f else None
+    return valuation_from(_read_json(f) if f else None, ticker)
+
+
+def valuation_from(d: dict | None, ticker: str) -> dict | None:
+    """已读进来的 PE 批量表 -> 这只票的估值块 (手机接口一次读表、逐票取行)。"""
     if not d:
         return None
     row = next((r for r in d.get("rows", []) if r.get("ticker") == ticker), None)
