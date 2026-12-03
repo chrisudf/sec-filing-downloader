@@ -36,9 +36,12 @@ except ImportError:  # pragma: no cover
 # fill=只补缺不覆盖的回退、override=报表主线口径覆盖。
 # 曾经的五个平行注册表（TAGS/INSTANT/FILL/OVERRIDE/YTD_FLOW）会漏改：
 # 新时点科目忘加 INSTANT 不报错、只静默产出空序列
-def _item(tags, i=False, y=False, fill=(), override=(), no_q4=False):
+# split=随拆股变的科目：+1 是股数（拆股后变多，老口径要乘比例），−1 是每股科目
+# （老口径要除以比例）。其余科目是金额，拆股不影响。见 detect_splits
+def _item(tags, i=False, y=False, fill=(), override=(), no_q4=False, split=0):
     return {"tags": list(tags), "instant": i, "ytd_flow": y,
-            "fill": list(fill), "override": list(override), "no_q4": no_q4}
+            "fill": list(fill), "override": list(override), "no_q4": no_q4,
+            "split": split}
 
 
 SPEC = {
@@ -96,7 +99,7 @@ SPEC = {
     "net_income": _item(["NetIncomeLoss"],
                         fill=["ProfitLoss",
                               "NetIncomeLossAvailableToCommonStockholdersBasic"]),
-    "eps_diluted": _item(["EarningsPerShareDiluted"]),
+    "eps_diluted": _item(["EarningsPerShareDiluted"], split=-1),
     "cfo": _item(["NetCashProvidedByUsedInOperatingActivities"], y=True),
     "capex": _item(["PaymentsToAcquirePropertyPlantAndEquipment",
                     "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
@@ -219,7 +222,7 @@ SPEC = {
     # 加权平均股本是均值不可加减：Q4=年度-前三季 会推出 -30B 的负股数
     # （原仓库就有的 bug，估值管道取序列末值时可能踩中）
     "shares_diluted": _item(["WeightedAverageNumberOfDilutedSharesOutstanding"],
-                            no_q4=True),
+                            no_q4=True, split=+1),
 }
 
 # IFRS 外国发行人（20-F）：概念名映射到与 standard 相同的输出键，下游无感知。
@@ -238,7 +241,7 @@ SPEC_IFRS = {
     "dividends": _item(["DividendsPaidClassifiedAsFinancingActivities", "DividendsPaid"],
                        no_q4=True),
     "net_income": _item(["ProfitLossAttributableToOwnersOfParent", "ProfitLoss"]),
-    "eps_diluted": _item(["DilutedEarningsLossPerShare"], no_q4=True),
+    "eps_diluted": _item(["DilutedEarningsLossPerShare"], no_q4=True, split=-1),
     "cfo": _item(["CashFlowsFromUsedInOperatingActivities"], no_q4=True),
     "capex": _item(["PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
                     "PurchaseOfPropertyPlantAndEquipment",
@@ -251,7 +254,7 @@ SPEC_IFRS = {
     # 战略持股上限核对（0033）：IFRS 只有权益法这一项有稳定的标准概念
     "inv_equity_method": _item(["InvestmentsAccountedForUsingEquityMethod"], i=True),
     "shares_diluted": _item(["AdjustedWeightedAverageShares", "WeightedAverageShares"],
-                            no_q4=True),
+                            no_q4=True, split=+1),
 }
 
 # 兼容视图：估值管道、图表服务与测试引用的旧接口，全部由 SPEC 推导
@@ -308,7 +311,13 @@ def _is_proxy(form: str) -> bool:
 
 
 def pick(facts: dict, tag_names, kind, prefer_max=False, units=USD_UNITS, fx=1.0):
-    """多候选 tag 合并：同期取 filed 最新值。
+    """多候选 tag 合并：同期取 filed 最新值。只要值；要连 filed 日一起用 pick_rows。"""
+    return {k: v["val"] for k, v in
+            pick_rows(facts, tag_names, kind, prefer_max, units, fx).items()}
+
+
+def pick_rows(facts: dict, tag_names, kind, prefer_max=False, units=USD_UNITS, fx=1.0):
+    """多候选 tag 合并：同期取 filed 最新值，返回 {期: {"val", "filed"}}。
 
     prefer_max（仅营收使用）：同期同 filed 日打平时取较大者——总营收 tag 与其
     分项 tag（合同收入）可能同时申报（CRCL：Revenues $2,747M vs
@@ -347,7 +356,7 @@ def pick(facts: dict, tag_names, kind, prefer_max=False, units=USD_UNITS, fx=1.0
                     or (prefer_max and filed == rows[key]["filed"]
                         and val > rows[key]["val"])):
                 rows[key] = {"val": val, "filed": filed}
-    return {k: v["val"] for k, v in sorted(rows.items())}
+    return dict(sorted(rows.items()))
 
 
 def quarterly_from_ytd(facts: dict, tag_names, units=USD_UNITS, fx=1.0) -> dict:
@@ -403,22 +412,183 @@ def ttm_via_ytd(facts: dict, tag_names, annual, fy_end="", units=USD_UNITS, fx=1
             "note": f"FY({a_end_s}) + YTD至{e} - 上年同期YTD"}
 
 
+# --------------------------------------------------------------------------
+# 拆股口径
+# --------------------------------------------------------------------------
+# 「同期取 filed 最新值」对每股科目和股数不够：拆股后的申报只重述它自己列报的那几期
+# （10-K 三年、10-Q 去年同季），更早的期间再没人提起，永远停在拆前口径。NVDA 年度 EPS
+# 曾是 FY2022 3.85（拆前）紧挨着 FY2023 0.17（拆后）；25 家实测里拆过股的 15 家全中。
+#
+# 拆股信息从申报自己身上取，不另找数据源：同一期在先后两份申报里的加权稀释股数
+# 差了一个拆股量级的倍数，就是这两份申报之间拆过股。会计准则（ASC 260 / IAS 33）要求
+# 拆股后发出的报告对所有列报期间追溯重述，而每份定期报告都带上年同期的比较数——
+# 所以**拆股后的第一份定期报告一定会重述某个以前报过的期间**，它的 filed 日就是
+# 口径分界：某一期的最新 filed 早于这一天，它就还是拆前口径。
+SPLIT_MIN = 1.2      # 比值超过它（或小于它的倒数）才算拆股 / 合股量级
+SPLIT_MAX = 200.0    # 再大是量纲错（漏标千 / 百万），那归 _fix_share_scale 管
+_NICE_RATIOS = sorted({float(n) for n in range(2, 101)} | {1.25, 1.5, 2.5})
+
+
+def _split_like(r: float) -> bool:
+    return SPLIT_MIN <= r <= SPLIT_MAX or 1 / SPLIT_MAX <= r <= 1 / SPLIT_MIN
+
+
+def _snap_ratio(r: float, tol: float) -> float | None:
+    """贴到最近的「整」拆股比例（2:1、3:2、1:8 …），贴不上返回 None。"""
+    mag = r if r >= 1 else 1 / r
+    best = min(_NICE_RATIOS, key=lambda n: abs(n / mag - 1))
+    if abs(best / mag - 1) > tol:
+        return None
+    return best if r >= 1 else 1 / best
+
+
+# 找拆股比例用的股数概念，按这个顺序取：基本股数最干净 —— 稀释股数会因为会计口径变化
+# 被额外重述（DXCM 2022 年 1 拆 4，同时改用新的可转债稀释算法，稀释股数重述了 4.29 倍，
+# 基本股数正好 4.00 倍）。亏损期公司只报「基本和稀释」合一的那个概念，转盈利后改报两个，
+# 比较数也跟着换概念（PANW 2022），所以三个概念要放在一起、按期间对齐
+_SPLIT_SHARE_TAGS = ("WeightedAverageNumberOfSharesOutstandingBasic",
+                     "WeightedAverageNumberOfShareOutstandingBasicAndDiluted",
+                     "WeightedAverageShares")
+
+
+def _restatement_ratios(facts: dict, tags, unit_ok, per_share: bool, min_abs: float):
+    """同一期在相邻两份申报里的值之比 -> [(旧申报 filed, 新申报 filed, 比值)]。
+
+    tags 有先后：同一期、同一份申报里几个概念都有值时取排在前面的。
+    比值一律按「股数变成原来的几倍」的方向给：股数是 新/旧，每股科目是 旧/新。"""
+    periods: dict = {}
+    for rank, tag in enumerate(tags):
+        for unit, rows in ((facts.get(tag) or {}).get("units") or {}).items():
+            if not unit_ok(unit):
+                continue
+            for f in rows:
+                if (f.get("start") is None or not f.get("filed") or not f.get("val")
+                        or _is_proxy(f.get("form") or "")):
+                    continue
+                by_filed = periods.setdefault((unit, f["start"], f["end"]), {})
+                if f["filed"] not in by_filed or rank < by_filed[f["filed"]][0]:
+                    by_filed[f["filed"]] = (rank, f["val"])
+    out = []
+    for by_filed in periods.values():
+        seq = sorted((filed, v) for filed, (_rank, v) in by_filed.items())
+        for (f0, v0), (f1, v1) in zip(seq, seq[1:]):
+            if v0 * v1 <= 0 or min(abs(v0), abs(v1)) < min_abs:
+                continue
+            r = v0 / v1 if per_share else v1 / v0
+            if 1 / SPLIT_MAX <= r <= SPLIT_MAX:
+                out.append((f0, f1, r))
+    return out
+
+
+def _share_filing_dates(facts: dict, tags) -> list:
+    return sorted({f["filed"] for tag in tags
+                   for rows in ((facts.get(tag) or {}).get("units") or {}).values()
+                   for f in rows if f.get("filed") and f.get("start") is not None})
+
+
+def detect_splits(facts: dict, spec=None) -> list[dict]:
+    """从重述痕迹里找出拆股 / 合股：[{"filed": 口径分界日, "ratio": 股数变成几倍,
+    "support": 佐证的期数, "source": "shares" | "eps"}]，按分界日升序。纯函数。
+
+    先看加权股数（重述是精确的倍数），再看稀释 EPS（两位小数，比值有舍入噪声，
+    只用来佐证，或在没有股数的发行人身上补位 —— GOOGL 双类股的股数带维度，
+    companyfacts 里 2019–2022 年没有）。逐条证据处理、新口径申报日早的在前：
+
+      - 这条证据跨过的已知拆股，比例连乘起来正好解释它 → 佐证 +1
+      - 解释不了、它跨过的区间里又没有已知拆股 → 新发现一次，分界日 = 新口径申报日
+        （按日期排过序，所以是第一份出现新口径的申报）
+      - 解释不了、区间里已有拆股 → 丢掉。这是隔了很多年才再次列报的期间碰上别的
+        重述，硬解成一次拆股会把夹在中间的期间乘两遍
+
+    留下的条件（宁可漏、不可错 —— 漏了只是维持原样）：
+      - 比例是整的（2:1、3:2、1:8 …，误差 2% 内）且佐证 ≥2 期。并购换股、SPAC 合并
+        也会追溯重述股数，但比例不整（SIRI 2024 是 0.0931），那不是这里要处理的
+      - 只有 EPS 证据的，还要求分界日前两年内这家公司没报过任何加权股数。报了股数而
+        股数没变，那 EPS 的变化就不是拆股：富国银行 2021 年改会计政策，2020 年各季
+        EPS 重述了约 1.5 倍，股数一股没变"""
+    spec = SPEC if spec is None else spec
+    share_tags = list(dict.fromkeys(_SPLIT_SHARE_TAGS + tuple(spec["shares_diluted"]["tags"])))
+    sh = _restatement_ratios(facts, share_tags, lambda u: u == "shares", False, 1.0)
+    # EPS 太小时舍入误差盖过比例：0.82 → 0.08 算出来是 10.25，0.02 → 0.00 没法算
+    eps = _restatement_ratios(facts, spec["eps_diluted"]["tags"],
+                              lambda u: u.endswith("/shares"), True, 0.1)
+    events: list[dict] = []
+    for source, items, tol in (("shares", sh, 0.03), ("eps", eps, 0.12)):
+        for old, new, ratio in sorted(items, key=lambda x: (x[1], x[0])):
+            inside = [e for e in events if old < e["filed"] <= new]
+            known = 1.0
+            for e in inside:
+                known *= e["ratio"]
+            resid = ratio / known
+            if abs(resid - 1) <= tol:
+                for e in inside:
+                    e["support"] += 1
+                    if e["source"] == source:          # 同一来源的比值才放一起取中位数
+                        e["seen"].append(ratio / (known / e["ratio"]))
+            elif not inside and _split_like(resid):
+                events.append({"filed": new, "ratio": resid, "support": 1,
+                               "source": source, "seen": [resid]})
+    share_dates = _share_filing_dates(facts, share_tags)
+    out = []
+    for e in sorted(events, key=lambda e: e["filed"]):
+        seen = sorted(e.pop("seen"))
+        snapped = _snap_ratio(seen[len(seen) // 2], 0.02 if e["source"] == "shares" else 0.06)
+        if snapped is None or e["support"] < 2:
+            continue
+        if e["source"] == "eps":
+            since = (date.fromisoformat(e["filed"]) - timedelta(days=730)).isoformat()
+            if any(since <= d < e["filed"] for d in share_dates):
+                continue
+        e["ratio"] = snapped
+        out.append(e)
+    return out
+
+
+def _to_latest_basis(rows: dict, splits, direction: int) -> list:
+    """把还停在拆前口径的期间换算到最新口径，返回换算过的期。
+
+    一期的最新 filed 早于某次拆股的分界日，它就没被那次拆股重述过；早于两次就吃两个比例。"""
+    touched = []
+    for key, row in rows.items():
+        factor = 1.0
+        for e in splits:
+            if row["filed"] and row["filed"] < e["filed"]:
+                factor *= e["ratio"]
+        if factor != 1.0:
+            row["val"] = row["val"] * factor if direction > 0 else row["val"] / factor
+            touched.append(key)
+    return touched
+
+
 def assemble_series(facts: dict, name: str, spec=None, units=USD_UNITS,
-                    fx=1.0) -> tuple[dict, dict]:
+                    fx=1.0, splits=None, split_log=None) -> tuple[dict, dict]:
     """单科目的 年度/季度 序列组装：候选合并（同期取 filed 最新）→
     现金流 YTD 差分 → 只补缺回退 → 主线口径覆盖 → 营收子集守卫 →
-    Q4 推导。纯函数，护栏规则全部在此，测试直接喂手写 facts。"""
+    Q4 推导。纯函数，护栏规则全部在此，测试直接喂手写 facts。
+
+    splits（detect_splits 的结果）：每股科目和股数在取数这一步就换算到最新拆股口径，
+    必须赶在 Q4 推导之前 —— Q4 = 年度 − 前三季 要求四个数同口径。换算过哪些期记进
+    split_log[科目_频率]。"""
     item = (SPEC if spec is None else spec)[name]
     tags, prefer_max = item["tags"], name == "revenue"
-    annual = pick(facts, tags, "annual", prefer_max, units, fx)
-    quarterly = pick(facts, tags, "quarterly", prefer_max, units, fx)
+
+    def get(tag_names, kind, pm=False):
+        rows = pick_rows(facts, tag_names, kind, pm, units, fx)
+        if splits and item.get("split"):
+            touched = _to_latest_basis(rows, splits, item["split"])
+            if touched and split_log is not None:
+                split_log.setdefault(f"{name}_{kind}", set()).update(touched)
+        return {k: v["val"] for k, v in rows.items()}
+
+    annual = get(tags, "annual", prefer_max)
+    quarterly = get(tags, "quarterly", prefer_max)
     if item["ytd_flow"]:
         for k, v in quarterly_from_ytd(facts, tags, units, fx).items():
             quarterly.setdefault(k, v)
     for fill_tag in item["fill"]:
-        for k, v in pick(facts, [fill_tag], "annual", units=units, fx=fx).items():
+        for k, v in get([fill_tag], "annual").items():
             annual.setdefault(k, v)
-        for k, v in pick(facts, [fill_tag], "quarterly", units=units, fx=fx).items():
+        for k, v in get([fill_tag], "quarterly").items():
             quarterly.setdefault(k, v)
         # 现金流科目的 10-Q 是 YTD 累计口径：回退标签若只标 YTD 帧，
         # 不差分就一期也补不进来（PFE 的 PaymentsOfOrdinaryDividends 即如此，
@@ -432,8 +602,8 @@ def assemble_series(facts: dict, name: str, spec=None, units=USD_UNITS,
             for k, v in quarterly_from_ytd(facts, [fill_tag], units, fx).items():
                 quarterly.setdefault(k, v)
     for ov_tag in item["override"]:
-        annual.update(pick(facts, [ov_tag], "annual", units=units, fx=fx))
-        quarterly.update(pick(facts, [ov_tag], "quarterly", units=units, fx=fx))
+        annual.update(get([ov_tag], "annual"))
+        quarterly.update(get([ov_tag], "quarterly"))
     if name == "revenue" and "Revenues" in facts:
         # 子集守卫：保险等行业把 ASC 606 附注子集标在 RFCWC 下
         # （MET 曾因此少报 31.6 倍），同期 Revenues 显著更大时以其为准
@@ -1003,14 +1173,21 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
            # 银行报表格式（损益表第一行是 Total net revenue）：
            # 没有毛利概念，图表端据此不硬算毛利率
            "bank_format": "RevenuesNetOfInterestExpense" in facts}
+    # 拆股：每股科目和股数换算到最新口径（见 detect_splits）。检测到的拆股和换算过的期
+    # 都留在输出里，图表据此注明
+    splits = detect_splits(facts, spec)
+    split_log: dict = {}
     for name, item in spec.items():
         if item["instant"]:
             out[name + "_instant"] = pick(facts, item["tags"], "instant",
                                           units=units, fx=fx)
             continue
-        annual, quarterly = assemble_series(facts, name, spec, units, fx)
+        annual, quarterly = assemble_series(facts, name, spec, units, fx,
+                                            splits=splits, split_log=split_log)
         out[name + "_annual"] = annual
         out[name + "_quarterly"] = quarterly
+    out["splits"] = splits
+    out["split_adjusted"] = {k: sorted(v) for k, v in sorted(split_log.items())}
 
     # 量纲校正必须在 Q4 EPS 守卫之前：守卫拿年度股数算隐含 EPS
     _fix_share_scale(out)
