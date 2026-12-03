@@ -30,7 +30,9 @@
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
 | GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒） |
 
-请求头带 `Authorization: Bearer <token>`，没有或不对一律 401（注册和密码登录两个接口除外）。
+| GET | `/api/m/logo/{ticker}` | 标的图标，128×128 PNG。**不用登录**；没有回 404 |
+
+请求头带 `Authorization: Bearer <token>`，没有或不对一律 401（注册、密码登录和图标三个接口除外）。
 
 账号相关：
 
@@ -104,6 +106,25 @@ python -m app.mobile_store list-users
 
 新加的票要等下一次扫描才有数据。两边任何一边没配，一切照旧，只是这些票一直是空行。
 
+## 标的图标
+
+代码在 `app/mobile_logo.py`。app 不直接去图标站取，都找这个接口要：
+
+- 上游只看得到服务器在取哪些代码，看不出是哪台手机、谁的名单。
+- 上游的图不整齐（有的带底色，有的透明底，白色标志放白底上看不见）。这里统一整理成
+  128×128 不透明方图：透明底的标志缩到中间，按标志深浅配白底或深底；本来带底色的铺满。
+  整理要用 Pillow（`requirements.txt` 里加了）；没装的话原样转发。
+- 取到的存在用户库旁边的 `logos/` 目录，30 天后重取；上游明确没有的记 3 天，超时或出错的
+  5 分钟内不再问。上游挂了不影响别的接口，app 那边显示字母方块。
+
+这个接口不用登录（网页上的图片标签带不了 token，图标也不是谁的数据），所以有两道闸：
+按来源 IP 每分钟 600 次；所有人加起来每分钟最多去上游取 120 次。
+
+**图标是各家公司的商标。** 默认上游是一个公开的免费地址，没有授权条款，自己用没问题，
+对外分发前要换成有授权的源，`MOBILE_LOGO_URL` 改成它的地址模板即可（`{ticker}` 换成代码），
+例如 logo.dev 的 `https://img.logo.dev/ticker/{ticker}?token=...&format=png&size=128`。
+设成空就整个关掉。
+
 ## 推送
 
 代码在 `app/mobile_push.py`。**默认不启动**，`MOBILE_PUSH=1` 才在服务启动时起一个轮询
@@ -153,6 +174,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | 注册 / 登录 | 来源 IP | 每分钟 20 次 | `/auth/register`、`/auth/login` |
 | 普通 | 用户 | 每分钟 240 次 | 登录后的所有请求 |
 | 取数 | 用户 | 每分钟 30 次 | 财务、分部、内部人、增发（要去 SEC 的那几个） |
+| 图标 | 来源 IP | 每分钟 600 次 | `/logo/{ticker}` |
 
 取数那一档单独数、上限低：服务器对 SEC 用的是同一个联系邮箱、同一份 10 次 / 秒的额度，
 一个人刷不能连累所有人。密码登录另有按用户名的连错锁定，和按 IP 的这道各管各的。
@@ -166,6 +188,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_TRUST_PROXY` | 空 | 设成 `1` 后限流按 `X-Forwarded-For` 认来源 IP。只有服务只能经反向代理访问时才能开（compose 里已开） |
 | `MOBILE_CORS_ORIGINS` | 空 | 逗号分隔的来源。只有用浏览器调试 app 的网页版时才需要 |
 | `MOBILE_SCANNER_KEY` | 空（不启用） | watchlist-scanner 来取「别的用户加的票」用的密钥 |
+| `MOBILE_LOGO_URL` | 一个公开的免费地址 | 图标上游的地址模板，`{ticker}` 换成代码。设成空 = 不给图标 |
 | `MOBILE_PUSH` | 空（不推） | 设成 `1` 才起推送轮询 |
 | `MOBILE_PUSH_INTERVAL` | `60` | 轮询间隔（秒），最小 10 |
 | `EXPO_ACCESS_TOKEN` | 空 | 只有在 Expo 后台开了 enhanced push security 才需要 |
@@ -195,3 +218,4 @@ handle {
 - 用户自己填的价值区没有「上一次的位置」可比，所以「进入价值区」这类事件只有默认区间能报。
 - 没有邮箱验证和找回密码。
 - 限流的计数在进程内存里：单进程部署没问题，多进程要换成共享存储。
+- 图标的默认上游没有授权条款，图的质量也参差（个别 ETF 给的是发行商的标志）。

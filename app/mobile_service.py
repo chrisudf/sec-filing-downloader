@@ -51,10 +51,11 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from . import edgar, financials_service, insider_service, mobile_store as store
-from . import mobile_limit, offering_service, pe_rank_service, segments_service
+from . import mobile_limit, mobile_logo, offering_service, pe_rank_service, segments_service
 from . import ticker_card_service as tc
 from .common import FREQ_PATTERN, YEARS_MAX, YEARS_MIN, validate_ticker
 from .mobile_view import (NEAR_PCT_DEFAULT, RIGHT_SIDE, ZONE_STATES, base_state,
@@ -866,6 +867,21 @@ async def m_offering(ticker: str, user: dict = Depends(sec_user)):
 # --------------------------------------------------------------------------
 # 给 watchlist-scanner：用户们加的、默认名单以外的票
 # --------------------------------------------------------------------------
+
+LOGO_MAX_AGE = 7 * 86400
+
+
+@router.get("/logo/{ticker}")
+async def m_logo(ticker: str, request: Request):
+    """标的图标，128×128 PNG。**不用登录**：网页上的图片标签带不了 token，图标也不是谁的数据。
+    按来源 IP 限流；去上游取图另有全局上限（见 mobile_logo）。没有图标回 404，app 显示字母方块。"""
+    _throttle(mobile_limit.LOGO, mobile_limit.client_ip(request))
+    data = await mobile_logo.get(validate_ticker(ticker))
+    if data is None:
+        raise edgar.EdgarError(404, "没有图标")
+    return Response(data, media_type=mobile_logo.media_type(data),
+                    headers={"Cache-Control": f"public, max-age={LOGO_MAX_AGE}"})
+
 
 SCAN_TICKERS_MAX = 200      # 和 scanner 那边 extras.MAX_EXTRA 一致
 

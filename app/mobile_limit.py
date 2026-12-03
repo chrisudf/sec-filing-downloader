@@ -20,6 +20,7 @@ from collections import deque
 AUTH = ("auth", 20, 60.0)       # 每个 IP 每分钟 20 次注册 / 登录
 USER = ("user", 240, 60.0)      # 每个用户每分钟 240 次请求
 SEC = ("sec", 30, 60.0)         # 每个用户每分钟 30 次要去 SEC 取数的请求
+LOGO = ("logo", 600, 60.0)      # 每个 IP 每分钟 600 次图标（不用登录；一屏名单几十个）
 
 _MAX_KEYS = 20_000
 
@@ -48,7 +49,7 @@ class Limiter:
 
     def _prune(self, now: float) -> None:
         """key 太多时清掉已经没有近期记录的（一堆不同 IP 各来一次的情况）。"""
-        longest = max(AUTH[2], USER[2], SEC[2])
+        longest = max(AUTH[2], USER[2], SEC[2], LOGO[2])
         for key in [k for k, q in self._hits.items() if not q or now - q[-1] >= longest]:
             del self._hits[key]
 
