@@ -135,3 +135,12 @@ def test_bad_params_and_upstream_errors(stub, monkeypatch):
     monkeypatch.setattr(edgar, "contact_email",
                         lambda: (_ for _ in ()).throw(edgar.EdgarError(500, "未配置 SEC 联系邮箱")))
     assert client.get("/api/m/financials/ABC", headers=h).status_code == 500
+
+
+def test_split_note_wording():
+    d = ms.trim_financials({**WEB, "splits": {"events": [{"ratio": 10.0, "filed": "2024-08-28"},
+                                                    {"ratio": 0.125, "filed": "2021-10-26"}],
+                                         "periods": ["2022-01-30", "2023-01-29"]}})
+    assert d["notes"] == ["每股收益已换算到现在的股本口径（2024 年 1 拆 10、2021 年 8 合 1）；"
+                          "换算过的 2 期和当年申报上印的数不一样"]
+    assert ms.trim_financials({**WEB, "splits": None})["notes"] == []

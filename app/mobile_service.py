@@ -457,6 +457,13 @@ def trim_financials(d: dict) -> dict:
     sup = d.get("supplement")
     if sup:
         notes.append(f"{sup.get('label')} 这一期取自 {sup.get('form')} 申报原文（SEC 汇总接口还没收录）")
+    if d.get("splits"):
+        how = "、".join(
+            f"{e['filed'][:4]} 年 " + (f"1 拆 {e['ratio']:g}" if e["ratio"] >= 1
+                                     else f"{1 / e['ratio']:g} 合 1")
+            for e in d["splits"]["events"])
+        notes.append(f"每股收益已换算到现在的股本口径（{how}）；"
+                     f"换算过的 {len(d['splits']['periods'])} 期和当年申报上印的数不一样")
     if d.get("gaps"):
         notes.append("这家公司的申报里没有：" + "、".join(d["gaps"]))
     if bank:
