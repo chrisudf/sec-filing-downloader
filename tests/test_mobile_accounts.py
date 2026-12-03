@@ -222,3 +222,11 @@ def test_token_never_appears_in_responses(env):  # noqa: F811
     token = h["Authorization"].split()[1]
     for path in ("/api/m/me", "/api/m/me/watchlist", "/api/m/feed", "/api/m/ticker/AAA", "/api/m/me/notify"):
         assert token not in client.get(path, headers=h).text, path
+
+
+def test_cli_user_names_match_login(db):
+    """命令行建的用户、设的密码、发的 token 和登录用同一套用户名规则（大小写不分）。"""
+    store.add_user("Alice", path=db)
+    store.set_password("ALICE", PW, path=db)
+    assert store.login("alice", PW, path=db)
+    assert store.new_token("aLiCe", path=db)

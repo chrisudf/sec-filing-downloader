@@ -27,6 +27,7 @@ from urllib.parse import quote
 import httpx
 
 from . import mobile_limit, mobile_store as store
+from .common import bounded_lock
 
 DEFAULT_URL = "https://financialmodelingprep.com/image-stock/{ticker}.png"
 SIZE = 128
@@ -41,6 +42,7 @@ MAX_BYTES = 1_000_000
 TIMEOUT = 6.0
 # 所有人加起来，每分钟最多去上游取这么多次：接口不用登录，别让人拿它当跳板刷上游
 FETCH = ("logo_fetch", 120, 60.0)
+RETRY_MAX = 2000
 
 _locks: dict[str, asyncio.Lock] = {}
 _retry_at: dict[str, float] = {}
@@ -161,7 +163,7 @@ async def get(ticker: str) -> bytes | None:
     stale = _read(hit)                                      # 过期的旧图：取不到新的时先用着
     if _fresh(miss, MISS_TTL, now) or _retry_at.get(name, 0) > now:
         return stale
-    async with _locks.setdefault(name, asyncio.Lock()):
+    async with bounded_lock(_locks, name):
         if _fresh(hit, HIT_TTL, time.time()):               # 等锁的时候别人已经取好了
             return _read(hit)
         if mobile_limit.limiter.allow(FETCH, "all"):
@@ -169,6 +171,12 @@ async def get(ticker: str) -> bytes | None:
         try:
             raw = await _download(url.replace("{ticker}", quote(ticker, safe="")))
         except Transient:
+            if len(_retry_at) >= RETRY_MAX:          # 只留还没到期的：接口不用登录，别让它无限长
+                now = time.time()
+                for k in [k for k, v in _retry_at.items() if v <= now]:
+                    del _retry_at[k]
+                if len(_retry_at) >= RETRY_MAX:
+                    _retry_at.clear()
             _retry_at[name] = time.time() + RETRY_AFTER
             return stale
         data = normalize(raw) if raw else None

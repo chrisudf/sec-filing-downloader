@@ -223,3 +223,28 @@ def test_global_upstream_budget(monkeypatch):
 
     assert asyncio.run(mq._fetch(Boom(), "AAA")) is None
     mobile_limit.limiter.reset()
+
+
+def test_premarket_change_is_against_the_day_before_price():
+    """盘前：price 是上一交易日（12/02）的收盘，涨跌对 12/01；按「现在」找昨收会变成对自己，涨跌 0。"""
+    from app import mobile_limit
+    mobile_limit.limiter.reset()
+    client = FakeClient(_chart(price=151.72, reg_time=CLOSE, bars=[(CLOSE + 86400 - 18000, 147.39)]),
+                        DAILY)
+    q = asyncio.run(mq._fetch(client, "NVDA"))
+    assert q["prev_close"] == 156.67 and q["change"] == pytest.approx(-4.95)
+
+
+def test_lock_table_stays_bounded(monkeypatch):
+    from app import common
+
+    async def fake(client, t):
+        return {"price": 1.0}
+
+    async def run():
+        for i in range(40):
+            await mq.get_quotes([f"T{chr(65 + i // 26)}{chr(65 + i % 26)}"], fetch=fake)
+
+    monkeypatch.setattr(mq, "bounded_lock", lambda locks, key: common.bounded_lock(locks, key, 5))
+    asyncio.run(run())
+    assert len(mq._locks) <= 5

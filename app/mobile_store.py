@@ -173,8 +173,10 @@ def _hash(token: str) -> str:
 # --------------------------------------------------------------------------
 
 def add_user(name: str, *, owner: bool = False, path: Path | None = None) -> tuple[int, str]:
-    """建用户并发第一个 token，返回 (user_id, 明文 token)。重名抛 ValueError。"""
-    name = name.strip()
+    """建用户并发第一个 token，返回 (user_id, 明文 token)。重名抛 ValueError。
+    用户名和注册、密码登录同一个口径（normalize_name：去空白、转小写），否则 `add-user Alice`
+    建的号用密码登录时查的是 alice，永远登不进。"""
+    name = normalize_name(name)
     if not name:
         raise ValueError("用户名不能为空")
     with connect(path) as con:
@@ -188,7 +190,7 @@ def add_user(name: str, *, owner: bool = False, path: Path | None = None) -> tup
 
 def new_token(name: str, *, path: Path | None = None) -> str:
     with connect(path) as con:
-        row = con.execute("SELECT id FROM users WHERE name = ?", (name.strip(),)).fetchone()
+        row = con.execute("SELECT id FROM users WHERE name = ?", (normalize_name(name),)).fetchone()
         if row is None:
             raise ValueError(f"没有用户 {name}")
         return _issue(con, row["id"])
@@ -199,10 +201,10 @@ def revoke_tokens(name: str, *, path: Path | None = None) -> int:
     登不进来的同时也不该再收到通知。"""
     with connect(path) as con:
         con.execute("DELETE FROM devices WHERE user_id = (SELECT id FROM users WHERE name = ?)",
-                    (name.strip(),))
+                    (normalize_name(name),))
         return con.execute(
             "DELETE FROM tokens WHERE user_id = (SELECT id FROM users WHERE name = ?)",
-            (name.strip(),)).rowcount
+            (normalize_name(name),)).rowcount
 
 
 def revoke_token(token: str, *, path: Path | None = None) -> None:
@@ -349,7 +351,7 @@ def set_password(name: str, password: str, *, path: Path | None = None) -> None:
     """命令行用：给已有用户设 / 重设密码。"""
     check_password(password)
     with connect(path) as con:
-        row = con.execute("SELECT id FROM users WHERE name = ?", (name.strip(),)).fetchone()
+        row = con.execute("SELECT id FROM users WHERE name = ?", (normalize_name(name),)).fetchone()
         if row is None:
             raise ValueError(f"没有用户 {name}")
         _set_password(con, row["id"], password)

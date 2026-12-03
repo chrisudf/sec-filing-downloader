@@ -35,6 +35,25 @@ def validate_ticker(ticker: str) -> str:
     return ticker
 
 
+LOCKS_MAX = 1024
+
+
+def bounded_lock(locks: dict, key, max_size: int = LOCKS_MAX) -> asyncio.Lock:
+    """按键取一把锁（同一个键同时只让一个协程去上游取）。锁表到上限时先清掉没人拿着的锁，
+    免得每个出现过的代码都永久留一把锁、表无限长。
+
+    调用方拿到锁后紧接着 `async with`（中间没有 await），所以刚建的锁不会在被拿住之前被清掉。
+    清理只看 locked()：刚被释放、等着的协程还没醒的那一瞬间也算空闲 —— 这时被清掉的后果
+    只是同一个键多取一次，不会出错。"""
+    lock = locks.get(key)
+    if lock is None:
+        if len(locks) >= max_size:
+            for k in [k for k, v in locks.items() if not v.locked()]:
+                del locks[k]
+        lock = locks[key] = asyncio.Lock()
+    return lock
+
+
 async def get_or_fetch(cache: dict, locks: dict, key: str,
                        ttl: float, max_size: int, fetch):
     """双检查 TTL 缓存 + 按键锁（同键防惊群、不同键并行）+

@@ -33,6 +33,7 @@ from urllib.parse import quote
 import httpx
 
 from . import mobile_limit
+from .common import bounded_lock
 
 URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 PARAMS = {"range": "1d", "interval": "1m", "includePrePost": "true"}
@@ -91,7 +92,12 @@ def _day(ts: float, offset: int) -> int:
 
 
 def prev_close_from_daily(payload: dict, reg_time: float) -> float | None:
-    """近几天日线里，常规时段最后一笔（reg_time）那天之前最近一天的收盘。"""
+    """近几天日线里，常规时段最后一笔（reg_time）那天之前最近一天的收盘。
+
+    故意按 reg_time 而不是「现在」找：昨收是 price（= regularMarketPrice）的参照。盘前时
+    price 还是上一个交易日的收盘，它的涨跌就该对再前一天 —— 和 TradingView 盘前显示的一样
+    （2026-12-03 盘前 NVDA 151.72 / −4.95，对 12-01 的 156.67）。盘前相对 price 的涨跌在 ext 里。
+    按「现在」找的话盘前会拿 price 自己当昨收，涨跌恒为 0。"""
     try:
         result = payload["chart"]["result"][0]
         offset = int(result["meta"].get("gmtoffset") or 0)
@@ -191,7 +197,7 @@ async def get_quotes(tickers: list[str], fetch=None) -> dict[str, dict | None]:
         if hit and time.time() < hit[0]:
             out[t] = hit[1]
             return
-        lock = _locks.setdefault(t, asyncio.Lock())
+        lock = bounded_lock(_locks, t)
         async with lock:
             hit = _cache.get(t)
             if hit and time.time() < hit[0]:
