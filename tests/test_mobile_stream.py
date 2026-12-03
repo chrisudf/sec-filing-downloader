@@ -1,0 +1,362 @@
+# -*- coding: utf-8 -*-
+"""推送报价：解码上游消息、把成交叠到报价上、中枢的订阅 / 分发 / 踢人、WebSocket 接口。
+
+全部不联网：上游推送流和 get_quotes 都换成假的。时间是编的一天（2026-12-02，美东 EST）。"""
+import asyncio
+import base64
+import json
+
+import pytest
+from starlette.websockets import WebSocketDisconnect
+
+from app import mobile_stream as ms
+from tests.test_mobile_service import env  # noqa: F401 —— fixture
+
+PRE, OPEN, CLOSE = 1796288400, 1796308200, 1796331600     # 12/02 04:00 09:30 16:00 美东
+DAY = 86400
+
+
+def raw(sym, price, ts, hours=None):
+    """上游一帧：JSON 外壳 + base64 的 protobuf。hours=None 就不写这个字段（盘前就是这样）。"""
+    from yfinance.pricing_pb2 import PricingData
+    p = PricingData(id=sym, price=price, time=int(ts * 1000))
+    if hours is not None:
+        p.market_hours = hours
+    return json.dumps({"type": "pricing",
+                       "message": base64.b64encode(p.SerializeToString()).decode()})
+
+
+def quote(price=151.72, prev=156.67, t=CLOSE, ext=None, market="closed"):
+    return {"price": price, "prev_close": prev, "change": round(price - prev, 4),
+            "change_pct": round((price / prev - 1) * 100, 2), "time": t, "ext": ext, "market": market}
+
+
+# --------------------------------------------------------------------------
+# 解码
+# --------------------------------------------------------------------------
+
+def test_decode_sessions():
+    assert ms.decode(raw("NVDA", 147.61, PRE + DAY + 60)) == {
+        "id": "NVDA", "price": 147.61, "time": PRE + DAY + 60, "session": "pre"}
+    assert ms.decode(raw("NVDA", 150, OPEN, 1))["session"] == "regular"
+    assert ms.decode(raw("NVDA", 150, CLOSE + 60, 2))["session"] == "post"
+
+
+@pytest.mark.parametrize("frame", [
+    "not json", json.dumps({"message": "%%%"}), json.dumps({}),
+    raw("NVDA", 150, OPEN, 3),          # 不认识的时段
+    raw("NVDA", 0, OPEN, 1), raw("", 150, OPEN, 1), raw("NVDA", 150, 0, 1)])
+def test_decode_rejects(frame):
+    assert ms.decode(frame) is None
+
+
+# --------------------------------------------------------------------------
+# 叠成交
+# --------------------------------------------------------------------------
+
+def test_premarket_tick_goes_to_ext_only():
+    q = ms.apply_tick(quote(), {"price": 147.39, "time": PRE + DAY + 60, "session": "pre"})
+    assert q["price"] == 151.72 and q["change"] == pytest.approx(-4.95)        # 常规价不动
+    assert q["ext"] == {"session": "pre", "price": 147.39, "change_pct": -2.85,
+                        "time": PRE + DAY + 60}
+    assert q["market"] == "pre"
+
+
+def test_regular_tick_on_a_new_day_rolls_prev_close():
+    # 底子是 12/03 盘前取的：price = 12/02 收盘，prev_close = 12/01 收盘。12/03 开盘第一笔：
+    # 昨收要变成 12/02 的 151.72，不能还对 12/01
+    pre = quote(ext={"session": "pre", "price": 147.39, "change_pct": -2.85, "time": PRE + DAY})
+    q = ms.apply_tick(pre, {"price": 150.0, "time": OPEN + DAY + 5, "session": "regular"})
+    assert q["prev_close"] == 151.72 and q["change"] == pytest.approx(-1.72)
+    assert q["change_pct"] == pytest.approx(-1.13, abs=0.01)
+    assert q["ext"] is None and q["market"] == "regular" and q["time"] == OPEN + DAY + 5
+    # 同一天里接着来的一笔：昨收不再动
+    q2 = ms.apply_tick(q, {"price": 151.0, "time": OPEN + DAY + 9, "session": "regular"})
+    assert q2["prev_close"] == 151.72 and q2["change"] == pytest.approx(-0.72)
+
+
+def test_stale_ticks_and_missing_base_are_ignored():
+    base = quote(t=OPEN + 100, market="regular")
+    assert ms.apply_tick(base, {"price": 1.0, "time": OPEN + 50, "session": "regular"}) is None
+    with_ext = quote(ext={"session": "post", "price": 152, "change_pct": 0.2, "time": CLOSE + 600})
+    assert ms.apply_tick(with_ext, {"price": 1.0, "time": CLOSE + 300, "session": "post"}) is None
+    assert ms.apply_tick(None, {"price": 1.0, "time": OPEN, "session": "regular"}) is None
+
+
+def test_merge_keeps_the_newer_price():
+    streamed = quote(price=150.0, t=OPEN + 600, market="regular")
+    older = quote(price=149.0, t=OPEN + 300, market="post")
+    assert ms.merge(streamed, older) == {**streamed, "market": "post"}     # 只拿交易时段
+    newer = quote(price=148.0, t=OPEN + 900, market="regular")
+    assert ms.merge(streamed, newer) == newer
+    assert ms.merge(streamed, None) == streamed                            # 取不到留着
+    assert ms.merge(None, older) == older
+
+
+# --------------------------------------------------------------------------
+# 中枢
+# --------------------------------------------------------------------------
+
+class FakeUpstream:
+    """假推送流：记下发上去的订阅；push() 往下游塞一帧。"""
+
+    def __init__(self):
+        self.sent, self.opened = [], 0
+        self.q = None
+
+    def __call__(self, url):
+        return self
+
+    async def __aenter__(self):
+        self.opened += 1
+        self.q = asyncio.Queue()
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def send(self, text):
+        self.sent.append(json.loads(text))
+
+    def push(self, frame):
+        self.q.put_nowait(frame)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.q.get()
+
+
+def snapshot_of(prices):
+    calls = []
+
+    async def snap(tickers):
+        calls.append(list(tickers))
+        return {t: (quote(price=prices[t], prev=prices[t], t=OPEN + 60, market="regular")
+                    if t in prices else None) for t in tickers}
+    snap.calls = calls
+    return snap
+
+
+class Inbox:
+    def __init__(self, user_id=1):
+        self.msgs, self.user = [], {"id": user_id}
+
+    async def send(self, m):
+        self.msgs.append(m)
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def test_hub_subscribes_union_pushes_only_changes_and_cleans_up():
+    up = FakeUpstream()
+    hub = ms.Hub(connect=up, snapshot=snapshot_of({"AAA": 10.0, "BRK.B": 500.0}))
+
+    async def run():
+        a, b = Inbox(1), Inbox(2)
+        ca, cb = ms.Client(a.send, a.user), ms.Client(b.send, b.user)
+        hub.join(ca)
+        hub.join(cb)
+        await hub.set_tickers(ca, ["AAA", "BRK.B"])
+        await hub.set_tickers(cb, ["BRK.B", "ZZZ"])
+        await _settle()
+        # 换名单先回一份全量；ZZZ 取不到是 null
+        assert a.msgs[0]["type"] == "quotes" and set(a.msgs[0]["quotes"]) == {"AAA", "BRK.B"}
+        assert b.msgs[0]["quotes"]["ZZZ"] is None
+        # 上游按 Yahoo 的写法订阅并集
+        subscribed = {s for m in up.sent for s in m.get("subscribe", [])}
+        assert subscribed == {"AAA", "BRK-B", "ZZZ"} and hub.live
+        # BRK-B 来了一笔：两台都关心，只推这一只；AAA 没变不推
+        up.push(raw("BRK-B", 505.0, OPEN + 120, 1))
+        await _settle()
+        a.msgs.clear()
+        b.msgs.clear()
+        await hub.flush()
+        assert [m["type"] for m in a.msgs] in (["status", "quotes"], ["quotes"])
+        qa = next(m for m in a.msgs if m["type"] == "quotes")
+        assert list(qa["quotes"]) == ["BRK.B"] and qa["quotes"]["BRK.B"]["price"] == 505.0
+        assert next(m for m in b.msgs if m["type"] == "quotes")["quotes"]["BRK.B"]["price"] == 505.0
+        # 没变化就什么都不发
+        a.msgs.clear()
+        await hub.flush()
+        assert a.msgs == []
+        # b 走了：ZZZ 没人要了，退订、状态里清掉
+        await hub.leave(cb)
+        assert {"unsubscribe": ["ZZZ"]} in up.sent and "ZZZ" not in hub.state
+        # 最后一台走了：后台全停
+        await hub.leave(ca)
+        assert hub._tasks == [] and hub.state == {} and not hub.live
+
+    asyncio.run(run())
+
+
+def test_hub_refresh_fills_in_when_stream_is_down():
+    prices = {"AAA": 10.0}
+    snap = snapshot_of(prices)
+    hub = ms.Hub(connect=FakeUpstream(), snapshot=snap)
+
+    async def run():
+        a = Inbox()
+        c = ms.Client(a.send, a.user)
+        hub.join(c)
+        await hub.set_tickers(c, ["AAA"])
+        prices["AAA"] = 11.0
+        snap.calls.clear()
+        await hub.refresh()
+        assert snap.calls == [["AAA"]] and "AAA" in hub.dirty
+        # 时间戳一样（推送流比校准快的情况）：留着现有的价
+        hub.state["AAA"] = {**hub.state["AAA"], "price": 12.0, "time": OPEN + 999}
+        await hub.refresh()
+        assert hub.state["AAA"]["price"] == 12.0
+        await hub.stop()
+
+    asyncio.run(run())
+
+
+def test_hub_limits_and_kicks_broken_clients():
+    hub = ms.Hub(connect=FakeUpstream(), snapshot=snapshot_of({"AAA": 1.0}))
+
+    async def run():
+        for _ in range(ms.MAX_PER_USER):
+            hub.join(ms.Client(Inbox(7).send, {"id": 7}))
+        with pytest.raises(ms.Full):
+            hub.join(ms.Client(Inbox(7).send, {"id": 7}))
+        hub.clients.clear()
+
+        closed = []
+
+        async def broken(m):
+            raise ConnectionError("gone")
+
+        async def close():
+            closed.append(True)
+        good = Inbox(2)
+        cb = ms.Client(broken, {"id": 1}, close=close)
+        cg = ms.Client(good.send, good.user)
+        hub.join(cb)
+        hub.join(cg)
+        await hub.set_tickers(cg, ["AAA"])
+        cb.tickers = ["AAA"]            # 直接挂上名单，跳过 set_tickers 的那份全量
+        hub.dirty.add("AAA")
+        await hub.flush()
+        assert closed == [True] and hub.clients == [cg]
+        assert any(m["type"] == "quotes" for m in good.msgs[1:])   # 好的那台照收
+        await hub.stop()
+
+    asyncio.run(run())
+
+
+def test_upstream_reconnects_and_resubscribes(monkeypatch):
+    monkeypatch.setattr(ms, "BACKOFF_MIN", 0.01)
+    monkeypatch.setattr(ms, "BACKOFF_MAX", 0.01)
+
+    class Flaky(FakeUpstream):
+        async def __anext__(self):
+            if self.opened == 1:
+                raise ConnectionError("dropped")
+            return await self.q.get()
+
+    up = Flaky()
+    hub = ms.Hub(connect=up, snapshot=snapshot_of({"AAA": 1.0}))
+
+    async def run():
+        a = Inbox()
+        c = ms.Client(a.send, a.user)
+        hub.join(c)
+        await hub.set_tickers(c, ["AAA"])
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if up.opened >= 2 and hub.live:
+                break
+        assert up.opened >= 2 and hub.live
+        assert [m for m in up.sent if m.get("subscribe") == ["AAA"]]   # 重连后整份重订
+        await hub.stop()
+
+    asyncio.run(run())
+
+
+# --------------------------------------------------------------------------
+# 接口
+# --------------------------------------------------------------------------
+
+@pytest.fixture
+def fake_hub(monkeypatch):
+    hub = ms.Hub(connect=FakeUpstream(), snapshot=snapshot_of({"AAA": 10.0, "BBB": 20.0}))
+    monkeypatch.setattr(ms, "hub", hub)
+    return hub
+
+
+def _token(h):
+    return h["Authorization"].split()[1]
+
+
+def test_stream_endpoint(env, fake_hub):  # noqa: F811
+    client, login, _ = env
+    h = login("u")
+    with client.websocket_connect("/api/m/stream") as ws:
+        ws.send_json({"token": _token(h)})
+        ws.send_json({"tickers": ["aaa", "BBB", "aaa"]})
+        m = ws.receive_json()
+        assert m["type"] == "quotes" and list(m["quotes"]) == ["AAA", "BBB"]
+        assert m["quotes"]["AAA"]["price"] == 10.0
+        ws.send_json({"tickers": ["A$A"]})
+        assert ws.receive_json() == {"type": "error", "message": "股票代码格式不对"}
+        ws.send_json({"tickers": "AAA"})
+        assert ws.receive_json()["type"] == "error"
+        ws.send_json({"tickers": ["AAA"]})
+        assert list(ws.receive_json()["quotes"]) == ["AAA"]
+    assert fake_hub.clients == [] and fake_hub._tasks == []
+
+
+@pytest.mark.parametrize("first", [{"token": "nope"}, {}, ["x"]])
+def test_stream_rejects_bad_token(env, fake_hub, first):  # noqa: F811
+    client, _, _ = env
+    with client.websocket_connect("/api/m/stream") as ws:
+        ws.send_json(first)
+        with pytest.raises(WebSocketDisconnect) as e:
+            ws.receive_json()
+    assert e.value.code == 4401
+
+
+def test_stream_can_be_turned_off(env, fake_hub, monkeypatch):  # noqa: F811
+    client, _, _ = env
+    monkeypatch.setenv("MOBILE_STREAM", "0")
+    with client.websocket_connect("/api/m/stream") as ws:
+        with pytest.raises(WebSocketDisconnect) as e:
+            ws.receive_json()
+    assert e.value.code == 4403
+
+
+def test_stream_drops_revoked_token(env, fake_hub, monkeypatch):  # noqa: F811
+    from app import mobile_service, mobile_store
+    client, login, _ = env
+    h = login("u")
+    monkeypatch.setattr(mobile_service, "STREAM_RECHECK", 0.05)
+    with client.websocket_connect("/api/m/stream") as ws:
+        ws.send_json({"token": _token(h)})
+        ws.send_json({"tickers": ["AAA"]})
+        ws.receive_json()
+        mobile_store.revoke_tokens("u")
+        with pytest.raises(WebSocketDisconnect) as e:
+            while True:
+                ws.receive_json()
+    assert e.value.code == 4401
+
+
+def test_stream_per_user_limit(env, fake_hub, monkeypatch):  # noqa: F811
+    client, login, _ = env
+    monkeypatch.setattr(ms, "MAX_PER_USER", 1)
+    tok = _token(login("u"))
+    with client.websocket_connect("/api/m/stream") as ws1:
+        ws1.send_json({"token": tok})
+        ws1.send_json({"tickers": ["AAA"]})
+        ws1.receive_json()
+        with client.websocket_connect("/api/m/stream") as ws2:
+            ws2.send_json({"token": tok})
+            with pytest.raises(WebSocketDisconnect) as e:
+                ws2.receive_json()
+    assert e.value.code == 4429
