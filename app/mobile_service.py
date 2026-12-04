@@ -69,7 +69,7 @@ from pydantic import BaseModel
 from . import edgar, financials_service, insider_service, mobile_store as store
 from . import mobile_limit, mobile_logo, mobile_quotes, mobile_stream, offering_service
 from . import pe_ondemand, pe_rank_service
-from . import segments_service
+from . import segments_service, symbol_dir
 from . import ticker_card_service as tc
 from .common import FREQ_PATTERN, YEARS_MAX, YEARS_MIN, validate_ticker
 from .mobile_view import (NEAR_PCT_DEFAULT, RIGHT_SIDE, ZONE_STATES, base_state,
@@ -165,7 +165,8 @@ def _scan_meta(scan: dict | None) -> dict | None:
 
 
 # --------------------------------------------------------------------------
-# 公司名：SEC 的代码表（edgar 模块里缓存 24 小时的那份，一次请求拿到全部代码）
+# 公司名：SEC 的代码表（edgar 模块里缓存 24 小时的那份，一次请求拿到全部代码）；
+# SEC 表里没有的（ETF 之类）用 Nasdaq 的代码目录补（symbol_dir）
 # --------------------------------------------------------------------------
 
 NAMES_TIMEOUT = 4.0
@@ -178,17 +179,21 @@ async def _ensure_names() -> None:
         async def load():
             async with edgar._client(edgar.contact_email()) as client:
                 await edgar._ticker_map(client)
-        await asyncio.wait_for(load(), NAMES_TIMEOUT)
+        await asyncio.gather(asyncio.wait_for(load(), NAMES_TIMEOUT),
+                             symbol_dir.ensure(NAMES_TIMEOUT), return_exceptions=True)
     except Exception:  # noqa: BLE001
         pass
 
 
 def company_name(ticker: str) -> str | None:
-    """代码表里的公司名；表没加载、或表里没有这个代码（ETF、写错了）返回 None。不联网。"""
+    """公司名：先查 SEC 的代码表，没有再查 Nasdaq 代码目录（ETF 在这里）；都没有（写错了、
+    表没加载）返回 None。不联网。"""
     table = edgar._ticker_cache.get("map") or {}
     # SEC 的表对分级股用连字符（BRK-B），用户可能写成 BRK.B
     entry = table.get(ticker) or table.get(ticker.replace(".", "-"))
-    return (entry or {}).get("title") or None
+    if entry and entry.get("title"):
+        return entry["title"]
+    return (symbol_dir.lookup(ticker) or {}).get("name") or None
 
 
 def merge_pe(main: dict | None, extra: dict | None) -> dict | None:
@@ -651,14 +656,14 @@ def _watchlist_computing(ctx: _Ctx) -> dict:
 
 @router.get("/company/{ticker}")
 async def company(ticker: str, user: dict = Depends(current_user)):
-    """加票前查一下。ETF 和指数不在 SEC 的公司代码表里（QQQ、GLD 都查不到），所以查不到
-    不等于代码写错 —— 只告诉 app 查没查到，让不让加由用户定。"""
+    """加票前查一下。ETF 不在 SEC 的公司代码表里，靠 Nasdaq 代码目录补；指数（^VIX）两边都没有，
+    所以查不到不等于代码写错 —— 只告诉 app 查没查到，让不让加由用户定。"""
     ticker = validate_ticker(ticker)
     await _ensure_names()
     name = company_name(ticker)
     return {"ticker": ticker, "name": name, "found": name is not None,
             "in_scan": ticker in Shared().results,
-            "table_loaded": bool(edgar._ticker_cache.get("map"))}
+            "table_loaded": bool(edgar._ticker_cache.get("map")) or symbol_dir.loaded()}
 
 
 @router.put("/me/watchlist")
