@@ -12,7 +12,8 @@ pe_rank 自己的主表文件不变。
 口径（2026-12-04 原型与 FactSet Earnings Insight 11/20 对照：S&P 500 日历 2026 / 2027
 自下而上 EPS 366.76 / 428.14，合成 362.9 / 422.9，差 1–2%）:
   持仓 —— SPY：SSGA 每日持仓 xlsx 的 Shares Held；QQQ：Invesco 持仓接口的 units（含 ADR）。
-    两边都是 T−1（当天下载到的是前一交易日收盘的持仓）。用股数不用权重：权重按持仓日价格算，
+    两边都是 T−1（当天下载到的是前一交易日收盘的持仓）。QQQ 的 Invesco 接口不通时改用 Global X QYLD
+    的每日完整持仓（同一指数，见 SOURCES 上的对照）。用股数不用权重：权重按持仓日价格算，
     股数 × 今天的价格才和今天的 EPS 同一天；股数只在调仓 / 申赎时变，晚一两天几乎无影响。
     纳斯达克 100 是修正市值加权，不能按市值自己估权重（AAPL 会估成 13.5%，实际 8.6%）。
     下载失败沿用上一次成功的（reports/pe_rank/etf_holdings_<ETF>.json），再没有就用仓库里的种子
@@ -50,11 +51,17 @@ OUT_DIR = ROOT / "reports" / "pe_rank"
 UA = {"User-Agent": "Mozilla/5.0"}
 ET = ZoneInfo("America/New_York")
 
+# 每只 ETF 按顺序试这些来源，第一个拿到的算数（来源名会写进行里和脚注）。
+# QQQ 的 Invesco 接口 2026-12-04 起一直回 406（本机和 droplet 都是，不是 IP 的事），后面接 Global X
+# QYLD 的每日完整持仓：QYLD 买的就是纳斯达克 100 整篮（再卖指数看涨），12/02–12/03 对照两边股数
+# 合成的 CY2027 PE 18.237 vs 18.228、TTM 26.328 vs 26.326；小权重股的股数比例差 2–4%（申赎零股取整）。
+GLOBALX = "https://assets.globalxetfs.com/funds/holdings/{fund}_full-holdings_{ymd}.csv"
 SOURCES = {
-    "SPY": ("ssga", "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/"
-                    "etfs/us/holdings-daily-us-en-spy.xlsx"),
-    "QQQ": ("invesco", "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/QQQ/"
-                       "holdings/fund?idType=ticker&productType=ETF"),
+    "SPY": [("ssga", "SSGA SPY", "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/"
+                                "etfs/us/holdings-daily-us-en-spy.xlsx")],
+    "QQQ": [("invesco", "Invesco QQQ", "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/QQQ/"
+                                       "holdings/fund?idType=ticker&productType=ETF"),
+            ("globalx", "Global X QYLD（同一指数）", "qyld")],
 }
 SUPPORTED = frozenset(SOURCES)
 INDEX_NAME = {"SPY": "S&P 500", "QQQ": "纳斯达克 100"}
@@ -108,7 +115,49 @@ def parse_invesco(content: bytes) -> dict:
     return {"asof": d.get("effectiveDate"), "units": units}
 
 
-PARSERS = {"ssga": parse_ssga, "invesco": parse_invesco}
+def parse_globalx(content: bytes) -> dict:
+    """Global X 完整持仓 CSV -> 同上。第 2 行是「Fund Holdings Data as of MM/DD/YYYY」；
+    卖出的指数看涨期权、现金、应收应付没有代码，自然被丢掉。"""
+    import csv
+    rows = list(csv.reader(io.StringIO(content.decode("utf-8-sig"))))
+    asof, units, started = None, {}, False
+    for r in rows:
+        if r and "as of" in r[0]:
+            try:
+                asof = datetime.strptime(r[0].rsplit("as of", 1)[1].strip(), "%m/%d/%Y").date().isoformat()
+            except ValueError:
+                pass
+        if r and len(r) > 1 and r[1] == "Ticker":
+            i_t, i_n, started = r.index("Ticker"), r.index("Shares Held"), True
+            continue
+        if not started or len(r) <= max(i_t, i_n):
+            continue
+        t = _sym(r[i_t])
+        try:
+            n = float(r[i_n].replace(",", ""))
+        except ValueError:
+            continue
+        if t and n > 0:
+            units[t] = units.get(t, 0) + n
+    return {"asof": asof, "units": units}
+
+
+PARSERS = {"ssga": parse_ssga, "invesco": parse_invesco, "globalx": parse_globalx}
+GLOBALX_LOOKBACK = 7     # 文件名带日期，没有那天的回 404：从今天（纽约）往回找最近一份
+
+
+def _get_globalx(fund: str, get, today=None, check=None):
+    """返回最近一份能用的文件：每天的文件都先过 check（解析 + 只数）再收，坏文件接着往前找。"""
+    from datetime import timedelta
+    d = today or datetime.now(ET).date()
+    err = None
+    for i in range(GLOBALX_LOOKBACK + 1):
+        try:
+            raw = get(GLOBALX.format(fund=fund, ymd=(d - timedelta(days=i)).strftime("%Y%m%d")))
+            return check(raw) if check else raw
+        except Exception as e:                               # noqa: BLE001
+            err = e
+    raise RuntimeError(f"近 {GLOBALX_LOOKBACK} 天的 {fund} 持仓都取不到：{err}")
 
 
 def _get(url: str) -> bytes:
@@ -124,28 +173,40 @@ SEED_DIR = Path(__file__).resolve().parent / "etf_seed"
 STALE_HOLDINGS_DAYS = 45    # 持仓比这更旧就在脚注里警告（季度调仓之间最多约 13 周）
 
 
+def _checked(kind: str, raw: bytes) -> dict:
+    h = PARSERS[kind](raw)
+    if len(h["units"]) < 50:
+        raise ValueError(f"持仓只解析出 {len(h['units'])} 只")
+    return h
+
+
 def holdings(etf: str, out_dir: Path | None = None, get=_get, seed_dir: Path | None = None) -> dict:
     """下载最新持仓；失败（Invesco 会间歇回 406）就读上一次成功的缓存，再没有就读仓库里的种子。
 
     PE 只取决于成分股股数之间的比例，比例只在调仓时变（标普 / 纳指每季度第三个周五），
     所以晚几天的持仓几乎没影响；行里标出持仓日期，太旧时脚注警告。"""
-    kind, url = SOURCES[etf]
     cache = (out_dir or OUT_DIR) / f"etf_holdings_{etf}.json"
-    try:
-        h = PARSERS[kind](get(url))
-        if len(h["units"]) < 50:
-            raise ValueError(f"持仓只解析出 {len(h['units'])} 只")
+    errs = []
+    for kind, name, url in SOURCES[etf]:
+        try:
+            h = (_get_globalx(url, get, check=lambda raw: _checked(kind, raw)) if kind == "globalx"
+                 else _checked(kind, get(url)))
+        except Exception as e:                               # noqa: BLE001
+            errs.append(f"{name}: {str(e)[:80]}")
+            print(f"{etf} 持仓来源 {name} 失败：{str(e)[:80]}", file=sys.stderr)
+            continue
+        h = {**h, "src": name}
         cache.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache.with_name(f".{cache.name}.tmp")
         tmp.write_text(json.dumps(h), encoding="utf-8")
         os.replace(tmp, cache)
         return {**h, "stale": False}
-    except Exception as e:                                   # noqa: BLE001
-        for f in (cache, (seed_dir or SEED_DIR) / f"{etf}.json"):
-            if f.exists():
-                print(f"{etf} 持仓下载失败（{str(e)[:80]}），沿用 {f.name}", file=sys.stderr)
-                return {**json.loads(f.read_text(encoding="utf-8")), "stale": True}
-        raise RuntimeError(f"{etf} 持仓取不到：{e}") from e
+    for f, label in ((cache, "缓存"), ((seed_dir or SEED_DIR) / f"{etf}.json", "仓库种子")):
+        if f.exists():
+            print(f"{etf} 持仓下载都失败，沿用 {f.name}", file=sys.stderr)
+            old = json.loads(f.read_text(encoding="utf-8"))
+            return {**old, "src": old.get("src") or label, "stale": True}
+    raise RuntimeError(f"{etf} 持仓取不到：{'；'.join(errs)}")
 
 
 # --------------------------------------------------------------------------
@@ -383,6 +444,7 @@ def build_row(etf: str, h: dict, data: dict, fx: dict, quote: dict) -> dict:
     big = [f"{s} 占盈利 {e:.0%}（市值 {w:.1%}）" for s, e, w in main["contrib"][:3]]
     odd = [s for s, e, w in main["contrib"] if e >= 0.05 and e >= 2 * w]
     notes = [f"{INDEX_NAME[etf]} 成分股合成：持仓 {h.get('asof') or '?'}"
+             + (f"（取自 {h['src']}）" if h.get("src") and not h["src"].endswith(etf) else "")
              + ("（今天没下载到，沿用之前的）" if h.get("stale") else "")
              + f"，{len(units)} 只，覆盖市值 {main['cover']:.1%}；CY{Y + 1} 盈利最大的：" + "、".join(big)]
     age = _days(h.get("asof"), quote.get("px_date"))
@@ -408,7 +470,8 @@ def build_row(etf: str, h: dict, data: dict, fx: dict, quote: dict) -> dict:
         "rev": {"err": "ETF 不适用"},
         "fy_labels": [f"CY{Y}(至{Y}-12)", f"CY{Y + 1}(至{Y + 1}-12)"],
         "yh": {"tpe": quote.get("tpe")},
-        "etf": {"holdings_asof": h.get("asof"), "stale": bool(h.get("stale")), "n": len(units),
+        "etf": {"holdings_asof": h.get("asof"), "holdings_src": h.get("src"),
+                "stale": bool(h.get("stale")), "n": len(units),
                 "cover": main["cover"], "approx_w": main["approx_w"],
                 "contrib": [{"ticker": s, "earn": e, "weight": w} for s, e, w in main["contrib"]]},
     }
