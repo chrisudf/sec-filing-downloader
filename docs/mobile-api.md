@@ -45,6 +45,18 @@
 | POST | `/api/m/auth/logout` | 作废当前这个 token |
 | POST | `/api/m/me/password` | 改密码 `{"old", "new"}`；别的设备的 token 一并作废 |
 | POST | `/api/m/me/delete` | 删除账号 `{"password"}`；这个人的所有数据一并删掉 |
+| POST | `/api/m/auth/reset` | 凭管理员给的重置码设新密码 `{"username", "code", "password"}` → `{"token", "user"}`；别的设备全部退出 |
+
+管理员（`is_owner`）才能用的，别人调回 403：
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/m/admin/invites` | 邀请码列表，新的在前：`id`（摘要前 12 位）、`note`、`created`、`expires`、`used_by`、`used_at` |
+| POST | `/api/m/admin/invites` | 发一个邀请码 `{"note": "给妈妈"}`（备注最多 60 字）→ 同上一行的字段加 `code`。**明文只给这一次** |
+| DELETE | `/api/m/admin/invites/{id}` | 作废一个还没用的邀请码；用过的或找不到回 404 |
+| GET | `/api/m/admin/users` | 用户列表：`id`、`name`、`is_owner`、`created`、`last_seen`（最近用 token 的时间）、`sessions`（登录着的设备数）、`devices`（登记推送的设备数）、`has_password`、`me` |
+| POST | `/api/m/admin/users/{id}/reset-code` | 给这个人生成重置码 → `{"code", "name", "minutes"}`；之前没用的作废 |
+| POST | `/api/m/admin/users/{id}/sign-out` | 让这个人所有设备退出登录、删掉他的推送设备（手机丢了时用）；不能对自己用 |
 
 ## 用户、token 和密码
 
@@ -62,6 +74,7 @@ python -m app.mobile_store set-password alice       # 给命令行建的用户�
 python -m app.mobile_store add-invite 给朋友      # 发一个邀请码：一次性，30 天内有效
 python -m app.mobile_store list-invites
 python -m app.mobile_store list-users
+python -m app.mobile_store backup /app/jobs/backup-tmp/x.db   # 在线备份 + 完整性检查
 ```
 
 （容器里就是 `docker compose exec sec-downloader python -m app.mobile_store ...`。）
@@ -73,12 +86,21 @@ python -m app.mobile_store list-users
 - 每登录一次发一个新 token（一台设备一个）。退出登录作废当前这一个；改密码作废别的设备的。
 - 同一个用户名密码连错 5 次，锁 15 分钟（锁着的时候密码对也不行）。用户名不存在和密码不对
   回同一句话，邀请码不存在 / 用过 / 过期也回同一句话。
+- token 闲置 90 天（`MOBILE_TOKEN_IDLE_DAYS`）没用过就作废，要重新登录；用一次就续上。
+  「最近用过」一小时最多记一次。
+- **忘了密码**：管理员在 app 的设置 → 管理里给他生成一个重置码（8 位，去掉了 0/O/1/I/L 这类
+  容易看错的字符，不分大小写），发给他；他在登录页「忘记密码」里填用户名、重置码、新密码。
+  重置码 15 分钟有效、只能用一次，对他的用户名输错 5 次作废；一个人同时只有一个有效的。
+  重置成功后他别的设备全部退出，连错锁定清零。重置码只存 SHA-256。
 - 删号要再输一次密码，删掉这个人的名单、价值区、设备、通知设置和推送记账。命令行建的、
   没设过密码的账号不能在 app 里删。
 
-为什么是邀请码而不是开放注册：现在没有邮箱验证、没有找回密码，开放注册等于谁都能来占服务器
-的 SEC 配额。忘了密码只能由管理员 `set-password` 重设。真要上架面向公众，还得补邮箱验证和
-找回密码（要接发信服务），那时再把注册放开。
+为什么是邀请码而不是开放注册：没有邮箱验证，找回密码靠管理员发重置码，开放注册等于谁都能来占
+服务器的 SEC 配额和 Yahoo 的个人使用额度。给家人朋友用，邀请码 + 管理员重置就够了。真要上架面向
+公众，再补邮箱验证和自助找回（要接发信服务），那时再把注册放开。
+
+备份：`python -m app.mobile_store backup 路径` 在线备份一份（服务照跑）并做完整性检查；droplet 上
+每天怎么跑见 README「部署到 droplet」。
 
 库文件默认在 `jobs/mobile/mobile.db`（compose 里 `jobs` 是持久卷），可以用环境变量 `MOBILE_DB` 改。
 
@@ -246,6 +268,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `MOBILE_DB` | `jobs/mobile/mobile.db` | 用户库路径 |
+| `MOBILE_TOKEN_IDLE_DAYS` | `90` | token 闲置这么多天没用就作废；`0` = 永不过期 |
 | `MOBILE_PUBLIC_DEFAULT_ZONES` | `1` | 设成 `0` 后，非 owner 用户看不到默认价值区，只剩自己填的 |
 | `MOBILE_TRUST_PROXY` | 空 | 设成 `1` 后限流按 `X-Forwarded-For` 认来源 IP。只有服务只能经反向代理访问时才能开（compose 里已开） |
 | `MOBILE_CORS_ORIGINS` | 空 | 逗号分隔的来源。只有用浏览器调试 app 的网页版时才需要 |
@@ -279,7 +302,7 @@ handle {
 
 - 动态不存历史，换一份扫描就换一批。
 - 用户自己填的价值区没有「上一次的位置」可比，所以「进入价值区」这类事件只有默认区间能报。
-- 没有邮箱验证和找回密码。
+- 没有邮箱验证和自助找回密码（忘了要找管理员生成重置码）。
 - 限流的计数在进程内存里：单进程部署没问题，多进程要换成共享存储。
 - 实时报价用的 Yahoo 接口只限个人使用，也没有服务保证；被限流时那一轮显示扫描里的价。
 - 图标的默认上游没有授权条款，图的质量也参差（个别 ETF 给的是发行商的标志）。

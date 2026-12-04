@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS tokens (
     token_hash TEXT PRIMARY KEY,
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created    REAL NOT NULL
+    created    REAL NOT NULL,
+    last_used  REAL                 -- 老库没有这一列：connect 时补上（_migrate）
 );
 CREATE TABLE IF NOT EXISTS watchlist (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -76,6 +77,13 @@ CREATE TABLE IF NOT EXISTS invites (
     created   REAL NOT NULL,
     used_by   TEXT,
     used_at   REAL
+);
+-- 重置密码的一次性码：管理员在 app 里给某个人生成，那个人凭它设新密码。一个人同时只有一个有效的
+CREATE TABLE IF NOT EXISTS reset_codes (
+    user_id   INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    created   REAL NOT NULL,
+    failures  INTEGER NOT NULL DEFAULT 0
 );
 -- 密码连错几次就先锁一阵：按用户名记
 CREATE TABLE IF NOT EXISTS login_failures (
@@ -140,6 +148,11 @@ LOCK_SECONDS = 15 * 60      # 就锁这么久
 PASSWORD_MIN, PASSWORD_MAX = 8, 200
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{2,31}$")
 SEEN_KEEP_DAYS = 90
+RESET_MINUTES = 15          # 重置码有效期
+RESET_MAX_FAILURES = 5      # 对着一个用户名输错这么多次重置码，这个码就作废
+# 重置码要在手机上照着打：8 位，去掉 0/O/1/I/L 这些容易看错的字符（约 40 位熵，15 分钟、错 5 次作废）
+RESET_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+TOKEN_TOUCH_SECONDS = 3600  # last_used 一小时最多写一次，不让每个请求都写库
 
 
 def db_path() -> Path:
@@ -156,6 +169,7 @@ def connect(path: Path | None = None):
     try:
         con.execute("PRAGMA foreign_keys = ON")
         con.executescript(SCHEMA)
+        _migrate(con)
         yield con
         con.commit()
     except BaseException:
@@ -163,6 +177,22 @@ def connect(path: Path | None = None):
         raise
     finally:
         con.close()
+
+
+def _migrate(con) -> None:
+    """老库补列。只加列、不改已有数据的含义。"""
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(tokens)")}
+    if "last_used" not in cols:
+        con.execute("ALTER TABLE tokens ADD COLUMN last_used REAL")
+        con.execute("UPDATE tokens SET last_used = created")
+
+
+def token_idle_days() -> float:
+    """token 闲置多少天作废（MOBILE_TOKEN_IDLE_DAYS，默认 90；0 = 永不过期）。"""
+    try:
+        return max(0.0, float(os.environ.get("MOBILE_TOKEN_IDLE_DAYS", "90")))
+    except ValueError:
+        return 90.0
 
 
 def _hash(token: str) -> str:
@@ -237,6 +267,13 @@ def revoke_tokens(name: str, *, path: Path | None = None) -> int:
             (normalize_name(name),)).rowcount
 
 
+def sign_out_user(uid: int, *, path: Path | None = None) -> int:
+    """管理员用：作废这个人的全部 token、删掉他的推送设备（和 revoke-tokens 一样，按 id）。"""
+    with connect(path) as con:
+        con.execute("DELETE FROM devices WHERE user_id = ?", (uid,))
+        return con.execute("DELETE FROM tokens WHERE user_id = ?", (uid,)).rowcount
+
+
 def revoke_token(token: str, *, path: Path | None = None) -> None:
     """作废这一个 token（退出登录）。"""
     with connect(path) as con:
@@ -301,10 +338,31 @@ def add_invite(note: str = "", *, path: Path | None = None) -> str:
     return code
 
 
+def invite_id(code_hash: str) -> str:
+    """给 app 看的邀请码编号：摘要的前 12 位。明文码只在生成时给一次，之后靠它指认。"""
+    return code_hash[:12]
+
+
+def code_invite_id(code: str) -> str:
+    return invite_id(_hash(code.strip()))
+
+
 def list_invites(*, path: Path | None = None) -> list[dict]:
+    """全部邀请码，新的在后。expires 是到期时间；used_by 不为空就是用过了。"""
     with connect(path) as con:
-        return [dict(r) for r in con.execute(
-            "SELECT note, created, used_by, used_at FROM invites ORDER BY created")]
+        return [{"id": invite_id(r["code_hash"]), "note": r["note"], "created": r["created"],
+                 "expires": r["created"] + INVITE_DAYS * 86400,
+                 "used_by": r["used_by"], "used_at": r["used_at"]}
+                for r in con.execute("SELECT * FROM invites ORDER BY created")]
+
+
+def revoke_invite(iid: str, *, path: Path | None = None) -> bool:
+    """作废一个还没用的邀请码（删掉）。用过的留着当记录，不能删；找不到返回 False。"""
+    if len(iid) != 12:
+        return False
+    with connect(path) as con:
+        return con.execute("DELETE FROM invites WHERE substr(code_hash, 1, 12) = ? "
+                           "AND used_by IS NULL", (iid,)).rowcount > 0
 
 
 def register(invite: str, name: str, password: str, *, now: float | None = None,
@@ -388,6 +446,57 @@ def set_password(name: str, password: str, *, path: Path | None = None) -> None:
         con.execute("DELETE FROM login_failures WHERE name = ?", (normalize_name(name),))
 
 
+def new_reset_code(uid: int, *, now: float | None = None, path: Path | None = None) -> str:
+    """给这个人生成一个重置密码的一次性码（明文只返回这一次），之前没用的作废。
+    RESET_MINUTES 分钟内有效；对他的用户名输错 RESET_MAX_FAILURES 次也作废。"""
+    now = time.time() if now is None else now
+    code = "".join(secrets.choice(RESET_ALPHABET) for _ in range(8))
+    with connect(path) as con:
+        if con.execute("SELECT 1 FROM users WHERE id = ?", (uid,)).fetchone() is None:
+            raise ValueError("没有这个用户")
+        con.execute(
+            "INSERT INTO reset_codes (user_id, code_hash, created, failures) VALUES (?, ?, ?, 0) "
+            "ON CONFLICT (user_id) DO UPDATE SET code_hash = excluded.code_hash, "
+            "created = excluded.created, failures = 0", (uid, _hash(code), now))
+    return code
+
+
+def _norm_code(code: str) -> str:
+    """照着打的码：不分大小写，空格和横线忽略。"""
+    return re.sub(r"[\s-]", "", code).upper()
+
+
+def reset_password(name: str, code: str, password: str, *, now: float | None = None,
+                   path: Path | None = None) -> tuple[dict, str]:
+    """凭重置码设新密码。成功后：码作废、这个人别的 token 全作废（丢的手机上那份也登不了）、
+    连错锁定清零，返回 (用户, 新 token)。用户名不存在、没有码、码不对、过期了都给同一句话。"""
+    now = time.time() if now is None else now
+    check_password(password)
+    bad = AccountError("用户名或重置码不对，或者重置码已过期（找管理员重新生成）")
+    with connect(path) as con:
+        user = con.execute("SELECT id, name, is_owner FROM users WHERE name = ?",
+                           (normalize_name(name),)).fetchone()
+        row = con.execute("SELECT code_hash, created, failures FROM reset_codes WHERE user_id = ?",
+                          (user["id"] if user else -1,)).fetchone()
+        if row is None or now - row["created"] > RESET_MINUTES * 60:
+            raise bad
+        if not hmac.compare_digest(_hash(_norm_code(code)), row["code_hash"]):
+            if row["failures"] + 1 >= RESET_MAX_FAILURES:
+                con.execute("DELETE FROM reset_codes WHERE user_id = ?", (user["id"],))
+            else:
+                con.execute("UPDATE reset_codes SET failures = failures + 1 WHERE user_id = ?",
+                            (user["id"],))
+            con.commit()                # 记下这次错，再抛（抛了会回滚）
+            raise bad
+        uid = user["id"]
+        _set_password(con, uid, password)
+        con.execute("DELETE FROM reset_codes WHERE user_id = ?", (uid,))
+        con.execute("DELETE FROM tokens WHERE user_id = ?", (uid,))
+        con.execute("DELETE FROM login_failures WHERE name = ?", (user["name"],))
+        return ({"id": uid, "name": user["name"], "is_owner": bool(user["is_owner"])},
+                _issue(con, uid))
+
+
 def delete_account(uid: int, password: str, *, path: Path | None = None) -> None:
     """删号：用户、token、名单、价值区、设备、通知设置、推送记账全部删掉（外键级联）。
     要再输一次密码。没设过密码的账号（命令行建的）不能在 app 里删，用命令行。"""
@@ -403,26 +512,44 @@ def delete_account(uid: int, password: str, *, path: Path | None = None) -> None
 
 def _issue(con, uid: int) -> str:
     token = secrets.token_urlsafe(32)
-    con.execute("INSERT INTO tokens (token_hash, user_id, created) VALUES (?, ?, ?)",
-                (_hash(token), uid, time.time()))
+    now = time.time()
+    con.execute("INSERT INTO tokens (token_hash, user_id, created, last_used) VALUES (?, ?, ?, ?)",
+                (_hash(token), uid, now, now))
     return token
 
 
-def user_for_token(token: str, *, path: Path | None = None) -> dict | None:
+def user_for_token(token: str, *, now: float | None = None,
+                   path: Path | None = None) -> dict | None:
+    """token 对应的用户；不存在或闲置超过 token_idle_days() 天返回 None（过期的顺手删掉）。
+    用一次就刷新 last_used（一小时最多写一次）。"""
     if not token:
         return None
+    now = time.time() if now is None else now
+    idle = token_idle_days() * 86400
+    th = _hash(token)
     with connect(path) as con:
         row = con.execute(
-            "SELECT u.id, u.name, u.is_owner FROM tokens t JOIN users u ON u.id = t.user_id "
-            "WHERE t.token_hash = ?", (_hash(token),)).fetchone()
-    return {"id": row["id"], "name": row["name"], "is_owner": bool(row["is_owner"])} if row else None
+            "SELECT u.id, u.name, u.is_owner, t.last_used FROM tokens t "
+            "JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?", (th,)).fetchone()
+        if row is None:
+            return None
+        last = row["last_used"] or 0
+        if idle and now - last > idle:
+            con.execute("DELETE FROM tokens WHERE token_hash = ?", (th,))
+            return None
+        if now - last > TOKEN_TOUCH_SECONDS:
+            con.execute("UPDATE tokens SET last_used = ? WHERE token_hash = ?", (now, th))
+    return {"id": row["id"], "name": row["name"], "is_owner": bool(row["is_owner"])}
 
 
 def list_users(*, path: Path | None = None) -> list[dict]:
     with connect(path) as con:
         return [dict(r) for r in con.execute(
-            "SELECT u.id, u.name, u.is_owner, "
-            "(SELECT COUNT(*) FROM tokens t WHERE t.user_id = u.id) AS tokens "
+            "SELECT u.id, u.name, u.is_owner, u.created, "
+            "(SELECT COUNT(*) FROM tokens t WHERE t.user_id = u.id) AS tokens, "
+            "(SELECT MAX(t.last_used) FROM tokens t WHERE t.user_id = u.id) AS last_seen, "
+            "(SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id) AS devices, "
+            "EXISTS (SELECT 1 FROM credentials c WHERE c.user_id = u.id) AS has_password "
             "FROM users u ORDER BY u.id")]
 
 
