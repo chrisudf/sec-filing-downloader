@@ -723,6 +723,9 @@ TickerWing App 加上 `mobile_push`（Expo 推送）已经能做同样的事。
       - 记下每份的 tokens、耗时、成本，以及从 EDGAR 收到 8-K 到推送到手机花了多久
       - 预期对比的主路径要等一次真财报；观察 Yahoo 什么时候把 `0q` 换成下一季
       - 心跳：停一次容器，确认 healthchecks.io 的告警能到
+      - Docker 构建能过；droplet 内存够不够（`anthropic` SDK 常驻约 57MB）
+      - （#47 清单里 iPhone 添加到主屏幕、basic auth 弹密码框这两项只跟 `/pwa/` 手机页有关，
+        改走 TickerWing 后不用测）
       - 持仓风险提醒：容器之间的地址 `http://app:8000` 通不通（ibkr-portfolio 的
         `/api/risk/alerts` 已在 ibkr-portfolio#41 合并）
 - [ ] 当时已知的局限（详见那个分支 TODO.md 的「财报速报」一节）：营收不自动识别 GAAP 还是调整后口径；
