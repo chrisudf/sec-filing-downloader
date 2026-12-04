@@ -97,6 +97,50 @@ def test_holdings_falls_back_to_cache_then_seed(tmp_path):
         ep.holdings("SPY", tmp_path / "none", get=boom, seed_dir=tmp_path / "none")
 
 
+def _globalx_csv(n=60, asof="12/03/2026"):
+    nl = chr(10)
+    lines = ["Global X Nasdaq 100 Covered Call ETF", f"Fund Holdings Data as of {asof}",
+             "% of Net Assets,Ticker,Name,SEDOL,Market Price ($),Shares Held,Market Value ($)"]
+    lines += [f'1.0,T{i},NAME {i},X,10.00,"{i + 1:,}.00","1,000.00"' for i in range(n)]
+    lines += ['0.5,BRK/B,BERKSHIRE,X,1.00,"1,234.00",1.00',
+              '-1.2,,NDX US 12/19/26 C21000,X,1.00,"-130.00",1.00',
+              "0.1,,CASH,X,1.00,1.00,1.00"]
+    return (nl.join(lines) + nl).encode("utf-8-sig")
+
+
+def test_parse_globalx_reads_date_and_shares():
+    h = ep.parse_globalx(_globalx_csv())
+    assert h["asof"] == "2026-12-03"
+    assert h["units"]["T0"] == 1 and h["units"]["T59"] == 60
+    assert h["units"]["BRK-B"] == 1234                   # 代码统一成 Yahoo 写法
+    assert len(h["units"]) == 61                         # 期权、现金没有代码，丢掉
+
+
+def test_qqq_falls_back_to_globalx_walking_back_dates(tmp_path):
+    from datetime import date
+    asked = []
+
+    def get(url):
+        asked.append(url)
+        if "invesco" in url:
+            raise RuntimeError("406 Not Acceptable")
+        if url.endswith("20261202.csv"):                  # 今天、昨天的还没出
+            return _globalx_csv(asof="12/02/2026")
+        raise RuntimeError("404")
+
+    real = ep._get_globalx
+    ep._get_globalx = lambda fund, g, today=None: real(fund, g, today=date(2026, 12, 4))
+    try:
+        h = ep.holdings("QQQ", tmp_path, get=get, seed_dir=tmp_path)
+    finally:
+        ep._get_globalx = real
+    assert not h["stale"] and h["asof"] == "2026-12-02" and h["src"].startswith("Global X QYLD")
+    assert "invesco" in asked[0] and asked[1].endswith("qyld_full-holdings_20261204.csv")
+    assert json.loads((tmp_path / "etf_holdings_QQQ.json").read_text())["src"] == h["src"]
+    with pytest.raises(RuntimeError, match="近 7 天"):
+        ep._get_globalx("qyld", lambda u: (_ for _ in ()).throw(RuntimeError("404")), today=date(2026, 12, 4))
+
+
 def test_seed_files_ship_with_repo():
     for e in ep.SUPPORTED:
         h = json.loads((ep.SEED_DIR / f"{e}.json").read_text(encoding="utf-8"))
