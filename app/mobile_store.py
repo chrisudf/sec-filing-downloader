@@ -15,6 +15,7 @@ SQLite 一个文件（默认 jobs/mobile/mobile.db，compose 里 jobs 是持久�
     python -m app.mobile_store list-invites
     python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
     python -m app.mobile_store list-users
+    python -m app.mobile_store backup 目标路径.db          # 在线备份一份（服务照跑），并做完整性检查
 
 token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐）。库被拿走也登不进来。
 """
@@ -166,6 +167,35 @@ def connect(path: Path | None = None):
 
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def backup(dest: Path, *, path: Path | None = None) -> dict:
+    """把库在线备份到 dest（SQLite backup API：服务照跑，拿到的是一个一致的快照），再对备份做
+    integrity_check。dest 已存在就覆盖。返回 {"users": 人数, "bytes": 文件大小}，给备份脚本记日志。
+    备份文件里有密码的 scrypt 摘要和 token 的 SHA-256，没有明文，但还是只给 root 读。"""
+    src = Path(path or db_path())
+    if not src.is_file():
+        # 不能让 connect 顺手建一个空库再备份出去：卷挂错了、库被删了时，空库会顶掉 latest.db，
+        # 好的旧备份过了保留期也被删掉
+        raise ValueError(f"库文件不存在：{src}（不备份，免得空库顶掉好的备份）")
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    with connect(src) as con:
+        out = sqlite3.connect(str(tmp))
+        try:
+            con.backup(out)
+            ok = out.execute("PRAGMA integrity_check").fetchone()[0]
+            users = out.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        finally:
+            out.close()
+    if ok != "ok":
+        tmp.unlink(missing_ok=True)
+        raise ValueError(f"备份的完整性检查没过：{ok}")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dest)
+    return {"users": users, "bytes": dest.stat().st_size}
 
 
 # --------------------------------------------------------------------------
@@ -623,7 +653,7 @@ def set_snapshot_row(uid: int, ticker: str, row: dict | None, *,
 def main(argv: list[str]) -> int:
     usage = ("用法: python -m app.mobile_store "
              "add-user NAME [--owner] | new-token NAME | revoke-tokens NAME | list-users | "
-             "set-password NAME | add-invite [备注] | list-invites")
+             "set-password NAME | add-invite [备注] | list-invites | backup DEST")
     try:
         if len(argv) >= 2 and argv[0] == "add-user":
             _, token = add_user(argv[1], owner="--owner" in argv[2:])
@@ -647,6 +677,9 @@ def main(argv: list[str]) -> int:
                 made = time.strftime("%Y-%m-%d", time.localtime(i["created"]))
                 state = f"已用（{i['used_by']}）" if i["used_by"] else "未用"
                 print(f"{made}  {state:<16} {i['note']}")
+        elif len(argv) == 2 and argv[0] == "backup":
+            info = backup(Path(argv[1]))
+            print(f"已备份到 {argv[1]}：{info['users']} 个用户，{info['bytes']} 字节")
         elif argv == ["list-users"]:
             for u in list_users():
                 print(f"{u['id']:>3}  {u['name']:<20} {'owner' if u['is_owner'] else '':<6} "
