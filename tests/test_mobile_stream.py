@@ -331,6 +331,17 @@ def test_stream_can_be_turned_off(env, fake_hub, monkeypatch):  # noqa: F811
     assert e.value.code == 4403
 
 
+def test_stream_misconfigured_source_is_4403_not_1003(env, fake_hub, monkeypatch):  # noqa: F811
+    """选了 Finnhub 没给 token：当成服务器没开推送（app 退回轮询），不能当成手机发了坏 JSON。"""
+    client, login, _ = env
+    monkeypatch.setenv("MOBILE_STREAM_SOURCE", "finnhub")
+    monkeypatch.delenv("FINNHUB_TOKEN", raising=False)
+    with client.websocket_connect("/api/m/stream") as ws:
+        with pytest.raises(WebSocketDisconnect) as e:
+            ws.receive_json()
+    assert e.value.code == 4403
+
+
 def test_stream_drops_revoked_token(env, fake_hub, monkeypatch):  # noqa: F811
     from app import mobile_service, mobile_store
     client, login, _ = env
@@ -479,3 +490,98 @@ def test_stream_non_json_first_frame_is_1003(env, fake_hub):  # noqa: F811
         with pytest.raises(WebSocketDisconnect) as e:
             ws.receive_json()
     assert e.value.code == 1003
+
+
+# --------------------------------------------------------------------------
+# 上游换成 Finnhub
+# --------------------------------------------------------------------------
+
+def fh(*trades):
+    return json.dumps({"type": "trade", "data": [{"s": s, "p": p, "t": int(t * 1000), "v": 1}
+                                                  for s, p, t in trades]})
+
+
+def test_ny_session_by_clock():
+    assert ms.ny_session(PRE + 60) == "pre"
+    assert ms.ny_session(OPEN) == "regular"
+    assert ms.ny_session(CLOSE - 1) == "regular"
+    assert ms.ny_session(CLOSE + 60) == "post"
+    assert ms.ny_session(PRE - 60) is None                      # 夜盘
+    assert ms.ny_session(OPEN + 2 * DAY) is None                # 周六
+
+
+def test_finnhub_ticks_keep_latest_per_symbol_and_skip_noise():
+    src = ms.FinnhubSource("k")
+    got = src.ticks(fh(("NVDA", 150.0, OPEN + 1), ("NVDA", 150.5, OPEN + 3),
+                       ("NVDA", 149.0, OPEN + 2), ("AAPL", 200.0, CLOSE + 60),
+                       ("BINANCE:BTCUSDT", 90000.0, PRE - 3600), ("ZZZ", "x", OPEN)))
+    by = {t["id"]: t for t in got}
+    assert by["NVDA"] == {"id": "NVDA", "price": 150.5, "time": OPEN + 3, "session": "regular"}
+    assert by["AAPL"]["session"] == "post"
+    assert by["BINANCE:BTCUSDT"]["session"] == "regular"         # 加密货币不看钟点
+    assert "ZZZ" not in by
+    assert src.ticks(json.dumps({"type": "ping"})) == []
+    assert src.ticks("not json") == []
+
+
+def test_finnhub_needs_a_token(monkeypatch):
+    monkeypatch.setenv("MOBILE_STREAM_SOURCE", "finnhub")
+    monkeypatch.delenv("FINNHUB_TOKEN", raising=False)
+    with pytest.raises(ms.SourceConfigError, match="FINNHUB_TOKEN"):
+        ms.make_source()
+    assert not ms.Hub().ready()
+    monkeypatch.setenv("FINNHUB_TOKEN", "k")
+    assert isinstance(ms.make_source(), ms.FinnhubSource)
+    monkeypatch.setenv("MOBILE_STREAM_SOURCE", "yahoo")
+    assert isinstance(ms.make_source(), ms.YahooSource)
+
+
+def test_hub_on_finnhub_subscribes_per_symbol_and_applies_trades():
+    up = FakeUpstream()
+    urls = []
+
+    def connect(url):
+        urls.append(url)
+        return up
+
+    hub = ms.Hub(connect=connect, snapshot=snapshot_of({"AAA": 10.0, "BRK.B": 500.0}),
+                 source=ms.FinnhubSource("secret"))
+
+    async def run():
+        a = Inbox(1)
+        ca = ms.Client(a.send, a.user)
+        hub.join(ca)
+        await hub.set_tickers(ca, ["AAA", "BRK.B"])
+        await _settle()
+        assert urls == ["wss://ws.finnhub.io?token=secret"]
+        assert sorted(m["symbol"] for m in up.sent if m["type"] == "subscribe") == ["AAA", "BRK.B"]
+        up.push(fh(("BRK.B", 505.0, OPEN + 120)))
+        await _settle()
+        a.msgs.clear()
+        await hub.flush()
+        q = next(m for m in a.msgs if m["type"] == "quotes")["quotes"]
+        assert q == {"BRK.B": q["BRK.B"]} and q["BRK.B"]["price"] == 505.0
+        await hub.set_tickers(ca, ["AAA"])
+        assert {"type": "unsubscribe", "symbol": "BRK.B"} in up.sent
+        await hub.leave(ca)
+
+    asyncio.run(run())
+
+
+def test_finnhub_free_tier_symbol_cap():
+    hub = ms.Hub(connect=FakeUpstream(), snapshot=snapshot_of({}), source=ms.FinnhubSource("k"))
+
+    async def run():
+        c = ms.Client(Inbox().send, {"id": 1})
+        hub.join(c)
+        with pytest.raises(ms.TooMany):
+            await hub.set_tickers(c, [f"T{i}" for i in range(ms.FINNHUB_MAX_SYMBOLS + 1)])
+        await hub.stop()
+
+    asyncio.run(run())
+
+
+def test_finnhub_symbols():
+    src = ms.FinnhubSource("k")
+    assert src.symbol("BRK.B") == "BRK.B"
+    assert src.symbol("BTC-USD") == "BINANCE:BTCUSDT"

@@ -176,6 +176,10 @@ Yahoo 这个接口不是正式开放的，条款只允许个人使用。自己�
 
 - 服务器整个进程只连一条 Yahoo 推送流（`wss://streamer.finance.yahoo.com`），订阅所有在线用户
   名单的并集，断了按 1 → 60 秒退避重连。多少台手机在看，上游都只有这一条连接
+- 上游可以换成 Finnhub：`MOBILE_STREAM_SOURCE=finnhub` + `FINNHUB_TOKEN`。免费 key 全进程最多订 50 只、
+  条款只许个人使用（商用档要另买，见 finnhub.io/pricing）；成交不带时段，按纽约钟点算盘前 / 常规 / 盘后，
+  夜盘和周末的成交丢掉；`BTC-USD` 这类代码换成币安的 `BINANCE:BTCUSDT`。底子仍然是 Yahoo 的 `get_quotes`。
+  一个 key 同时只能开一条连接，本机调试和线上别共用；选了 finnhub 没给 token，`/api/m/stream` 按 4403 拒绝
 - 推送消息只有价和时间。底子（昨收、交易时段）还是 `get_quotes` 取的，推送流连着时每 60 秒、
   断着时每 15 秒校一次 —— 断流期间连着的手机照样 15 秒一跳
 - 新的一天常规时段的第一笔成交，昨收顺移成前一天的收盘（盘前取的底子里昨收还是前天的）
@@ -282,6 +286,8 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_SCANNER_KEY` | 空（不启用） | watchlist-scanner 来取「别的用户加的票」用的密钥 |
 | `MOBILE_LOGO_URL` | 一个公开的免费地址 | 图标上游的地址模板，`{ticker}` 换成代码。设成空 = 不给图标 |
 | `MOBILE_STREAM` | `1` | 设成 `0` 关掉推送报价（`/api/m/stream` 一连上就以 4403 断开，app 退回轮询） |
+| `MOBILE_STREAM_SOURCE` | `yahoo` | 推送报价的上游：`yahoo` 或 `finnhub` |
+| `FINNHUB_TOKEN` | 空 | `MOBILE_STREAM_SOURCE=finnhub` 时必填；放 `.env`，不进仓库 |
 | `MOBILE_PUSH` | 空（不推） | 设成 `1` 才起推送轮询 |
 | `MOBILE_PUSH_INTERVAL` | `60` | 轮询间隔（秒），最小 10 |
 | `EXPO_ACCESS_TOKEN` | 空 | 只有在 Expo 后台开了 enhanced push security 才需要 |
