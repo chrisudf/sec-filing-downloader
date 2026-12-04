@@ -1420,3 +1420,31 @@ patch 在 `dashboard.js` 顶层加了 `function fmtShares(n)`（万股/亿股，
 - **库的「部署后第一次被打开」也是一条代码路径**：谁先连上谁做迁移，备份、CLI、定时任务都可能是那一个。
 - 已固化为：`tests/test_mobile_admin.py` 的 `test_migration_is_committed_before_the_connection_is_used`、
   `test_backup_of_an_old_database_finishes`、`test_token_with_null_last_used_still_works`（前一条旧代码必挂）。
+
+## 2026-12-04 · ETF 合成 PE：Yahoo 预期 EPS 的币种看 earningsCurrency，不看 financialCurrency
+
+### 现象
+
+SPY/QQQ 成分股合成 PE（`valuation/etf_pe.py`）初版按 `financialCurrency` 把非美元成分股（ASML / CCEP / FER /
+PDD）的预期换成美元。PR #63 的 Copilot 评审指出：`financialCurrency` 不一定是预期 EPS 的币种（本文件
+TSM 那条就是反例）。
+
+### 原因
+
+Yahoo 的三个币种各管各的：
+- `earningsTrend.trend[].earningsEstimate.earningsCurrency`：**预期 EPS 的币种**（PDD = CNY、ASML = EUR）。
+- `financialData.financialCurrency`：财报的币种，可以和预期不同。
+- `defaultKeyStatistics.trailingEps`：**报价币种**（美股 ADR 是美元）。实测 PDD 85.33 / 8.91 = 9.58 = Yahoo
+  的 trailingPE；如果按人民币算 TTM 约 65，PE 会变成 1.3。
+
+### 改了什么
+
+- 预期 EPS 按 `earningsCurrency` 换汇；0y / +1y 两期币种不一致、或者走的是拿不到币种的公开接口兜底时，
+  记 None，不计入合成（覆盖率检查兜底）。
+- TTM EPS 只在报价币种是 USD 时才收，并且不换汇。
+
+### 可复用的规则
+
+- **从 Yahoo 取 EPS 时，每个字段单独确认币种**：预期看 earningsCurrency，TTM 看报价币种，财报看 financialCurrency，
+  不能拿一个推另一个。判不了就不计入，不要猜。
+- 已固化为：`tests/test_etf_pe.py` 的 `test_estimate_currency_comes_from_earnings_currency`。
