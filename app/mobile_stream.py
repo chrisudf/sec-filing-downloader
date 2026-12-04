@@ -79,6 +79,11 @@ class TooMany(Exception):
     """所有人的名单加起来超过上游能订阅的只数。"""
 
 
+class SourceConfigError(Exception):
+    """上游配置不对（比如选了 Finnhub 没给 token）。不是 ValueError：接口那边把 ValueError 当成
+    手机发来的坏 JSON（1003），配置问题要当成「服务器没开推送」（4403），让 app 退回轮询。"""
+
+
 # --------------------------------------------------------------------------
 # 纯函数：解码、把一笔成交叠到报价上
 # --------------------------------------------------------------------------
@@ -197,7 +202,9 @@ def ny_session(ts: float) -> str | None:
 
 class FinnhubSource:
     """wss://ws.finnhub.io?token=…；一只一条 {"type":"subscribe","symbol":…}；
-    推来 {"type":"trade","data":[{"s","p","t"(毫秒),"v"}…]}，另有 {"type":"ping"}。
+    推来 {"type":"trade","data":[{"s","p","t"(毫秒),"v"}…]}，另有 {"type":"ping"}（保活用，
+    官方文档和示例都不回 pong；协议层的 ping/pong 由 websockets 库每 20 秒做）。
+    一个 key 同时只能开一条连接：本机调试和线上别用同一个 key。
     代码里带冒号的（BINANCE:BTCUSDT 之类）是加密货币，全天按常规时段算。"""
     name = "finnhub"
     resubscribe = False
@@ -205,7 +212,7 @@ class FinnhubSource:
 
     def __init__(self, token: str):
         if not token:
-            raise ValueError("MOBILE_STREAM_SOURCE=finnhub 要设 FINNHUB_TOKEN")
+            raise SourceConfigError("MOBILE_STREAM_SOURCE=finnhub 要设 FINNHUB_TOKEN")
         self._token = token
 
     def url(self) -> str:
@@ -291,6 +298,15 @@ class Hub:
         if self._source is None:
             self._source = make_source()
         return self._source
+
+    def ready(self) -> bool:
+        """上游配置能用。不能用时记一条错误，接口按「没开推送」（4403）处理。"""
+        try:
+            self.src
+        except SourceConfigError as e:
+            log.error("报价推送没开：%s", e)
+            return False
+        return True
 
     # ---- 手机进出 ----
 

@@ -331,6 +331,17 @@ def test_stream_can_be_turned_off(env, fake_hub, monkeypatch):  # noqa: F811
     assert e.value.code == 4403
 
 
+def test_stream_misconfigured_source_is_4403_not_1003(env, fake_hub, monkeypatch):  # noqa: F811
+    """选了 Finnhub 没给 token：当成服务器没开推送（app 退回轮询），不能当成手机发了坏 JSON。"""
+    client, login, _ = env
+    monkeypatch.setenv("MOBILE_STREAM_SOURCE", "finnhub")
+    monkeypatch.delenv("FINNHUB_TOKEN", raising=False)
+    with client.websocket_connect("/api/m/stream") as ws:
+        with pytest.raises(WebSocketDisconnect) as e:
+            ws.receive_json()
+    assert e.value.code == 4403
+
+
 def test_stream_drops_revoked_token(env, fake_hub, monkeypatch):  # noqa: F811
     from app import mobile_service, mobile_store
     client, login, _ = env
@@ -516,8 +527,9 @@ def test_finnhub_ticks_keep_latest_per_symbol_and_skip_noise():
 def test_finnhub_needs_a_token(monkeypatch):
     monkeypatch.setenv("MOBILE_STREAM_SOURCE", "finnhub")
     monkeypatch.delenv("FINNHUB_TOKEN", raising=False)
-    with pytest.raises(ValueError, match="FINNHUB_TOKEN"):
+    with pytest.raises(ms.SourceConfigError, match="FINNHUB_TOKEN"):
         ms.make_source()
+    assert not ms.Hub().ready()
     monkeypatch.setenv("FINNHUB_TOKEN", "k")
     assert isinstance(ms.make_source(), ms.FinnhubSource)
     monkeypatch.setenv("MOBILE_STREAM_SOURCE", "yahoo")

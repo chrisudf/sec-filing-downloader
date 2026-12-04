@@ -1069,7 +1069,7 @@ async def stream(ws: WebSocket):
     """推送报价。协议见 mobile_stream 文件头。token 走第一条消息而不是 URL：
     URL 会进 Caddy 和 uvicorn 的访问日志。"""
     await ws.accept()
-    if not mobile_stream.enabled():
+    if not mobile_stream.enabled() or not mobile_stream.hub.ready():
         await ws.close(4403)
         return
     try:

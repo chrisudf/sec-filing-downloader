@@ -178,7 +178,8 @@ Yahoo 这个接口不是正式开放的，条款只允许个人使用。自己�
   名单的并集，断了按 1 → 60 秒退避重连。多少台手机在看，上游都只有这一条连接
 - 上游可以换成 Finnhub：`MOBILE_STREAM_SOURCE=finnhub` + `FINNHUB_TOKEN`。免费 key 全进程最多订 50 只、
   条款只许个人使用（商用档要另买，见 finnhub.io/pricing）；成交不带时段，按纽约钟点算盘前 / 常规 / 盘后，
-  夜盘和周末的成交丢掉；`BTC-USD` 这类代码换成币安的 `BINANCE:BTCUSDT`。底子仍然是 Yahoo 的 `get_quotes`
+  夜盘和周末的成交丢掉；`BTC-USD` 这类代码换成币安的 `BINANCE:BTCUSDT`。底子仍然是 Yahoo 的 `get_quotes`。
+  一个 key 同时只能开一条连接，本机调试和线上别共用；选了 finnhub 没给 token，`/api/m/stream` 按 4403 拒绝
 - 推送消息只有价和时间。底子（昨收、交易时段）还是 `get_quotes` 取的，推送流连着时每 60 秒、
   断着时每 15 秒校一次 —— 断流期间连着的手机照样 15 秒一跳
 - 新的一天常规时段的第一笔成交，昨收顺移成前一天的收盘（盘前取的底子里昨收还是前天的）
