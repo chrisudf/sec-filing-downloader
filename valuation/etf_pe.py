@@ -28,7 +28,8 @@ pe_rank 自己的主表文件不变。
   区间 —— 每只成分股分别取分析师最低 / 最高预期再合成：等于假设所有公司同时最差 / 最好，偏宽。
   TTM PE —— Yahoo trailingEps（GAAP），剔除 TTM 亏损的成分股（含亏损时 MSTR 这类按市值计价的
     巨亏会把 QQQ 拉到 29，剔掉后和 Yahoo 的 ETF trailingPE 接近）。没有历史 EPS，不给分位。
-  币种 —— financialCurrency 不是美元的（ASML / CCEP / FER 欧元、PDD 人民币）按当日汇率换美元。
+  币种 —— 预期按 earningsEstimate.earningsCurrency（ASML / CCEP / FER 欧元、PDD 人民币）按当日汇率换美元；
+    判不了的成分股不计入。TTM（trailingEps）是报价币种美元，不换。
   同一家公司的多类股（GOOG / GOOGL）用分析师多的那类的预期（GOOG 的 0y 只有 6 位，差 50%）。
 """
 from __future__ import annotations
@@ -173,17 +174,23 @@ def parse_summary(js: dict) -> dict:
     if not res:
         raise ValueError("quoteSummary 没有结果")
     r = res[0]
-    est = {}
+    est, ccys = {}, set()
     for tr in (r.get("earningsTrend") or {}).get("trend") or []:
         if tr.get("period") in ("0y", "+1y"):
             e = tr.get("earningsEstimate") or {}
             est[tr["period"]] = {k: _raw(e.get(k)) for k in ("avg", "low", "high", "numberOfAnalysts")}
-    ks, pr, fd = (r.get("defaultKeyStatistics") or {}), (r.get("price") or {}), (r.get("financialData") or {})
+            ccys.add(e.get("earningsCurrency"))
+    ks, pr = (r.get("defaultKeyStatistics") or {}), (r.get("price") or {})
     fye = _raw(ks.get("lastFiscalYearEnd"))
+    # 预期的币种看 earningsEstimate.earningsCurrency（PDD 是 CNY、ASML 是 EUR），不看 financialCurrency：
+    # 两者不一定相同（LESSONS.md 里 TSM 的例子）。两期币种不一致就判不了，记 None，合成时不计入。
+    # trailingEps 是报价币种（美元）：实测 PDD 85.33 / 8.91 = 9.58 = Yahoo 的 trailingPE，ASML、CCEP 同
+    ccys.discard(None)
+    ccy = ccys.pop() if len(ccys) == 1 else ("USD" if not ccys else None)
     return {"est": est, "fye": int(fye) if fye else None,
             "price": _raw(pr.get("regularMarketPrice")),
-            "trailing_eps": _raw(ks.get("trailingEps")),
-            "ccy": fd.get("financialCurrency") or "USD"}
+            "trailing_eps": _raw(ks.get("trailingEps")) if (pr.get("currency") or "USD") == "USD" else None,
+            "ccy": ccy}
 
 
 PAUSE = 0.3          # 每个请求之后歇一下：600 只、3 个并发约 2–3 分钟，别把同一 IP 的 pe_rank / scanner 拖进限流
@@ -195,11 +202,13 @@ def fetch_one(t: str) -> tuple[str, dict]:
     err = None
     for attempt in range(4):
         try:
-            js = yf.Ticker(t)._quote._fetch(MODULES)      # 内部接口；没了就走下面的两次请求
+            # 内部接口：1.x 是 _fetch(modules)，老版本是 _fetch(proxy, modules)，按关键字传两边都认；
+            # 接口没了（AttributeError / TypeError）就退回公开的两次请求
+            js = yf.Ticker(t)._quote._fetch(modules=MODULES)
             out = parse_summary(js)
             time.sleep(PAUSE)
             return t, out
-        except AttributeError:
+        except (AttributeError, TypeError):
             return t, _fetch_two_calls(t)
         except Exception as ex:                              # noqa: BLE001
             err = str(ex).splitlines()[0][:120] if str(ex) else type(ex).__name__
@@ -216,9 +225,11 @@ def _fetch_two_calls(t: str) -> dict:
         for p in ("0y", "+1y"):
             if p in e.index:
                 est[p] = {k: _num(e.loc[p, k]) for k in ("avg", "low", "high", "numberOfAnalysts")}
+    # 这条路拿不到预期的币种：财报不是美元的就判不了，记 None 不计入
+    fin = i.get("financialCurrency") or "USD"
     return {"est": est, "fye": i.get("lastFiscalYearEnd"),
             "price": _num(i.get("regularMarketPrice") or i.get("currentPrice")),
-            "trailing_eps": _num(i.get("trailingEps")), "ccy": i.get("financialCurrency") or "USD"}
+            "trailing_eps": _num(i.get("trailingEps")), "ccy": "USD" if fin == "USD" else None}
 
 
 def fetch_all(tickers, fetch=fetch_one) -> dict:
@@ -270,7 +281,7 @@ def fye(ts) -> tuple[int, int] | None:
 def cal_year(v: dict, Y: int, key: str, fx: dict) -> tuple[float | None, bool]:
     """一只成分股日历年 Y 的 EPS（美元）-> (eps, 是否用了近似)。算不出回 (None, False)。"""
     est, fe = v.get("est") or {}, fye(v.get("fye"))
-    k = fx.get(v.get("ccy") or "USD")
+    k = fx.get(v.get("ccy")) if v.get("ccy") else None     # 币种判不了的不计入
     if fe is None or k is None or "0y" not in est or "+1y" not in est:
         return None, False
     f0, f1 = est["0y"].get(key), est["+1y"].get(key)
@@ -359,6 +370,14 @@ def build_row(etf: str, h: dict, data: dict, fx: dict, quote: dict) -> dict:
         if res[(y, "avg")]:
             cons[slot] = {"avg": eps(y, "avg"), "low": eps(y, "low"), "high": eps(y, "high"),
                           "n": len(units)}
+    fwd = _forward(close, {k: {**c, "low": c["low"] if c["low"] is not None else math.nan,
+                               "high": c["high"] if c["high"] is not None else math.nan}
+                           for k, c in cons.items()})
+    # 最低 / 最高预期覆盖不够（synth 回 None）：区间留空，均值照出
+    for k in [k for k, v in fwd.items() if isinstance(v, float) and math.isnan(v)]:
+        fwd[k] = None
+    if "fy2" in cons and (cons["fy2"]["low"] is None or cons["fy2"]["high"] is None):
+        fwd.pop("fy2_pe_lo", None), fwd.pop("fy2_pe_hi", None), fwd.pop("fy2_low_nonpos", None)
     t = ttm(units, data)
     main = res[(Y + 1, "avg")]
     big = [f"{s} 占盈利 {e:.0%}（市值 {w:.1%}）" for s, e, w in main["contrib"][:3]]
@@ -385,7 +404,7 @@ def build_row(etf: str, h: dict, data: dict, fx: dict, quote: dict) -> dict:
                   "r10": None, "r5": None, "r3": None, "p3": None, "etf": True}
                  if t else {"err": "成分股合成：TTM 盈利取不到"}),
         "op": {"err": "ETF：成分股合成，没有营业线口径"},
-        "fwd": {**_forward(close, cons), "synthetic": True},
+        "fwd": {**fwd, "synthetic": True},
         "rev": {"err": "ETF 不适用"},
         "fy_labels": [f"CY{Y}(至{Y}-12)", f"CY{Y + 1}(至{Y + 1}-12)"],
         "yh": {"tpe": quote.get("tpe")},
@@ -426,7 +445,7 @@ def compute(etfs=None, out_dir: Path | None = None) -> dict[str, dict]:
             out[e] = {"ticker": e, "skip": f"成分股合成失败：{str(ex)[:100]}"}
     if hs:
         data = fetch_all(set().union(*(h["units"] for h in hs.values())))
-        fx = fx_rates(v.get("ccy") for v in data.values() if "err" not in v)
+        fx = fx_rates(v.get("ccy") for v in data.values() if "err" not in v and v.get("ccy"))
         for e, h in hs.items():
             try:
                 out[e] = build_row(e, h, data, fx, etf_quote(e))
@@ -446,9 +465,14 @@ def run(out_dir: Path | None = None) -> Path | None:
             print(f"{e}: {r['skip']}", file=sys.stderr)
     if not good:
         return None
+    # 只算出一部分：没算出来的那只保留上一份的行（行里有自己的日期），不让它退回「SEC 没有 EPS」
+    prev = load(out_dir) or {}
+    for r in prev.get("rows") or []:
+        if r.get("ticker") in res and r["ticker"] not in good:
+            good[r["ticker"]] = r
     asof = max((r.get("px_date") or "") for r in good.values()) or date.today().isoformat()
     doc = {"asof": asof, "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-           "rows": [{**r, "asof": r.get("px_date") or asof} for r in good.values()]}
+           "rows": [{**r, "asof": r.get("asof") or r.get("px_date") or asof} for r in good.values()]}
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / OUT_FILE
     tmp = path.with_name(f".{path.name}.tmp")

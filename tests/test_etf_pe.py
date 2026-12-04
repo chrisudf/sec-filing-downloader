@@ -262,3 +262,68 @@ def test_daily_pe_rank_runs_etf_last_unless_switched_off(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", base + ["--tickers", "SPY"])
     pr.main()
     assert calls == [tmp_path]                 # --no-etf、--tickers 都不跑
+
+
+# ---- Copilot 评审补的 ----
+
+def _summary(est_ccy, price_ccy="USD"):
+    e = lambda v: {"avg": v, "low": v, "high": v, "numberOfAnalysts": 5, "earningsCurrency": est_ccy}  # noqa: E731
+    return {"quoteSummary": {"result": [{
+        "earningsTrend": {"trend": [{"period": "0y", "earningsEstimate": e(72.0)},
+                                    {"period": "+1y", "earningsEstimate": e(84.0)}]},
+        "price": {"regularMarketPrice": 85.33, "currency": price_ccy},
+        "defaultKeyStatistics": {"lastFiscalYearEnd": 1767139200, "trailingEps": 8.91},
+        "financialData": {"financialCurrency": "CNY"}}]}}
+
+
+def test_estimate_currency_comes_from_earnings_currency():
+    assert ep.parse_summary(_summary("CNY"))["ccy"] == "CNY"
+    assert ep.parse_summary(_summary("USD"))["ccy"] == "USD"     # financialCurrency 是 CNY 也不管
+    v = ep.parse_summary(_summary("CNY"))
+    assert v["trailing_eps"] == 8.91                               # TTM 是报价币种（美元），不换
+    assert ep.parse_summary(_summary("CNY", price_ccy="HKD"))["trailing_eps"] is None
+    mixed = _summary("CNY")
+    mixed["quoteSummary"]["result"][0]["earningsTrend"]["trend"][1]["earningsEstimate"]["earningsCurrency"] = "USD"
+    assert ep.parse_summary(mixed)["ccy"] is None                  # 两期币种不一致：判不了
+    assert ep.cal_year({**stock(100, 1, 2, ts(2025, 12, 31)), "ccy": None}, 2027, "avg", FX) == (None, False)
+
+
+def test_missing_range_bound_keeps_average():
+    units, data = _universe()
+    for t in list(data)[:5]:                                      # 四分之一的市值没有最低预期
+        data[t]["est"]["+1y"]["low"] = None
+    r = ep.build_row("SPY", {"asof": "2026-12-02", "units": units}, data, FX,
+                     {"price": 500.0, "px_date": "2026-12-03"})
+    assert r["fwd"]["fy2_pe"] and "fy2_pe_lo" not in r["fwd"] and "fy2_pe_hi" not in r["fwd"]
+    json.dumps(r, allow_nan=False)
+
+
+def test_partial_refresh_keeps_previous_row(tmp_path, monkeypatch):
+    old = {"asof": "2026-12-02", "rows": [{"ticker": "SPY", "asof": "2026-12-02", "close": 1},
+                                          {"ticker": "QQQ", "asof": "2026-12-02", "close": 2}]}
+    (tmp_path / ep.OUT_FILE).write_text(json.dumps(old), encoding="utf-8")
+    monkeypatch.setattr(ep, "compute", lambda out_dir=None: {
+        "SPY": {"ticker": "SPY", "close": 3, "px_date": "2026-12-03"},
+        "QQQ": {"ticker": "QQQ", "skip": "成分股合成失败：429"}})
+    ep.run(tmp_path)
+    rows = {r["ticker"]: r for r in ep.load(tmp_path)["rows"]}
+    assert rows["SPY"]["close"] == 3 and rows["SPY"]["asof"] == "2026-12-03"
+    assert rows["QQQ"]["close"] == 2 and rows["QQQ"]["asof"] == "2026-12-02"
+    monkeypatch.setattr(ep, "compute", lambda out_dir=None: {"SPY": {"ticker": "SPY", "skip": "x"},
+                                                             "QQQ": {"ticker": "QQQ", "skip": "x"}})
+    assert ep.run(tmp_path) is None and len(ep.load(tmp_path)["rows"]) == 2   # 全失败不动文件
+
+
+def test_fetch_one_falls_back_when_internal_api_changes(monkeypatch):
+    import yfinance as yf
+
+    class Q:
+        def _fetch(self, proxy, modules):          # 老版本签名：按关键字只传 modules 会 TypeError
+            raise AssertionError("不该走到这里")
+
+    class T:
+        def __init__(self, t):
+            self._quote = Q()
+    monkeypatch.setattr(yf, "Ticker", T)
+    monkeypatch.setattr(ep, "_fetch_two_calls", lambda t: {"via": "public"})
+    assert ep.fetch_one("AAA") == ("AAA", {"via": "public"})
