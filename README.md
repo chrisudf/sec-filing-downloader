@@ -353,6 +353,18 @@ Caddyfile 加一个站点块（`reverse_proxy sec-downloader:8756`，basic_auth 
 0 10 * * 2-6 cd /opt/sec-filing-downloader/deploy && docker compose exec -T sec-downloader python valuation/pe_rank.py >> /root/logs/sec-pe-rank.log 2>&1
 ```
 
+手机账号库（`jobs` 卷里的 `mobile/mobile.db`：账号、密码摘要、名单、价值区）每天备份一份，
+droplet 上留 14 天，本机再拉一份做异地备份：
+
+```
+# droplet（root crontab）：在线备份 + 完整性检查 → /var/backups/sec-downloader-mobile/，latest.db 指向最新一份
+30 3 * * * /opt/sec-filing-downloader/deploy/mobile-db-backup.sh >> /root/logs/sec-mobile-backup.log 2>&1
+# 本机（Windows 定时任务，每天 12:00 用 scp 拉 latest.db，留 30 份）
+powershell -ExecutionPolicy Bypass -File scripts\mobile_backup_pull.ps1 -Server root@<droplet> -RunNow
+```
+
+恢复：停容器，把某一份备份 `docker compose cp` 回 `/app/jobs/mobile/mobile.db`，再起来。
+
 更新：`git pull && docker compose up -d --build`。
 
 

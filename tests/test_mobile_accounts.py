@@ -230,3 +230,37 @@ def test_cli_user_names_match_login(db):
     store.set_password("ALICE", PW, path=db)
     assert store.login("alice", PW, path=db)
     assert store.new_token("aLiCe", path=db)
+
+
+# --------------------------------------------------------------------------
+# 备份
+# --------------------------------------------------------------------------
+
+def test_backup_is_a_consistent_copy(db, tmp_path):
+    uid, token = store.register(store.add_invite(path=db), "alice", PW, path=db)
+    store.set_watchlist(uid, ["NVDA", "AAPL"], path=db)
+    dest = tmp_path / "bk" / "mobile-20261204.db"
+    info = store.backup(dest, path=db)
+    assert info["users"] == 1 and info["bytes"] == dest.stat().st_size
+    # 备份能直接当库用：同一个 token 认得、名单还在、密码能登录
+    assert store.user_for_token(token, path=dest)["name"] == "alice"
+    assert store.get_watchlist(uid, path=dest) == ["NVDA", "AAPL"]
+    store.login("alice", PW, path=dest)
+    assert not (dest.parent / (dest.name + ".tmp")).exists()
+
+
+def test_backup_overwrites_and_later_changes_do_not_leak_in(db, tmp_path):
+    store.add_user("alice", path=db)
+    dest = tmp_path / "b.db"
+    store.backup(dest, path=db)
+    store.add_user("bob", path=db)
+    assert [u["name"] for u in store.list_users(path=dest)] == ["alice"]
+    store.backup(dest, path=db)                                   # 同名覆盖
+    assert [u["name"] for u in store.list_users(path=dest)] == ["alice", "bob"]
+
+
+def test_backup_cli(db, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MOBILE_DB", str(db))
+    store.add_user("alice", path=db)
+    assert store.main(["backup", str(tmp_path / "c.db")]) == 0
+    assert "1 个用户" in capsys.readouterr().out
