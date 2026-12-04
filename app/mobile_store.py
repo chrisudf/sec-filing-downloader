@@ -182,11 +182,24 @@ def connect(path: Path | None = None):
 def _migrate(con) -> None:
     """老库补列。只加列、不改已有数据的含义。"""
     cols = {r["name"] for r in con.execute("PRAGMA table_info(tokens)")}
-    if "last_used" not in cols:
-        con.execute("ALTER TABLE tokens ADD COLUMN last_used REAL")
-        # 老库没记过最近一次用的时间：按「刚用过」算，从现在起给满闲置期。
-        # 用 created 的话，三个月前登录、天天在用的 token 部署后第一个请求就会被判过期
-        con.execute("UPDATE tokens SET last_used = ?", (time.time(),))
+    if "last_used" in cols:
+        return
+    # 加列和补值放在一个事务里，并且马上提交：
+    # - 分开的话，ALTER 自动提交了、UPDATE 还挂着时进程被杀，列在而值全是 NULL，所有人被判过期；
+    # - 不马上提交的话，这个连接一直拿着写锁：服务的请求等 5 秒就报 locked，
+    #   同一个连接上的 backup() 也会一直拿到 SQLITE_LOCKED（Python 会无限重试，卡死）。
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(tokens)")}
+        if "last_used" not in cols:          # 拿到写锁后再看一次：别的进程可能刚加过
+            con.execute("ALTER TABLE tokens ADD COLUMN last_used REAL")
+            # 老库没记过最近一次用的时间：按「刚用过」算，从现在起给满闲置期。
+            # 用 created 的话，三个月前登录、天天在用的 token 部署后第一个请求就会被判过期
+            con.execute("UPDATE tokens SET last_used = ?", (time.time(),))
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
 
 
 def token_idle_days() -> float:
@@ -215,6 +228,8 @@ def backup(dest: Path, *, path: Path | None = None) -> dict:
     tmp = dest.with_name(dest.name + ".tmp")
     tmp.unlink(missing_ok=True)
     with connect(src) as con:
+        # backup() 遇到本连接自己挂着的写事务会一直 SQLITE_LOCKED，Python 无限重试；先提交干净
+        con.commit()
         out = sqlite3.connect(str(tmp))
         try:
             con.backup(out)
@@ -535,11 +550,14 @@ def user_for_token(token: str, *, now: float | None = None,
             "JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?", (th,)).fetchone()
         if row is None:
             return None
-        last = row["last_used"] or 0
-        if idle and now - last > idle:
+        last = row["last_used"]
+        if last is None:
+            # 没记过（例如老版本迁移到一半）：当作刚用过，不当作 1970 年用过——那样所有人都被踢出去
+            con.execute("UPDATE tokens SET last_used = ? WHERE token_hash = ?", (now, th))
+        elif idle and now - last > idle:
             con.execute("DELETE FROM tokens WHERE token_hash = ?", (th,))
             return None
-        if now - last > TOKEN_TOUCH_SECONDS:
+        elif now - last > TOKEN_TOUCH_SECONDS:
             con.execute("UPDATE tokens SET last_used = ? WHERE token_hash = ?", (now, th))
     return {"id": row["id"], "name": row["name"], "is_owner": bool(row["is_owner"])}
 

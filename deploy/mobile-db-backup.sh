@@ -22,7 +22,8 @@ chmod 700 "$DEST"
 
 cd "$COMPOSE_DIR"
 echo "==== $(date '+%F %T')"
-docker compose exec -T sec-downloader python -m app.mobile_store backup "$IN_CONTAINER"
+# 限时：万一卡住（锁之类），别让每天的 cron 越积越多
+timeout 300 docker compose exec -T sec-downloader python -m app.mobile_store backup "$IN_CONTAINER"
 docker compose cp "sec-downloader:$IN_CONTAINER" "$DEST/$NAME.tmp"
 docker compose exec -T sec-downloader rm -f "$IN_CONTAINER"
 chmod 600 "$DEST/$NAME.tmp"

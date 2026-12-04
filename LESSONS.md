@@ -1380,3 +1380,43 @@ patch 在 `dashboard.js` 顶层加了 `function fmtShares(n)`（万股/亿股，
 - **补数据要能说明和官方口径一致**：这里按 companyfacts 的行格式和取值规则并入，SEC 哪天补收了，结果不变。
 - 变异测试又抓到三处「测试没测到位」：带维度的事实和合并口径同期同单位，被去重顺手挡掉，测不出维度过滤；
   边界用例的日期方向写反；`==` 比不出 int 和 float。**造夹具时先想清楚被测分支怎样才会被执行到。**
+
+---
+
+## 2026-12-04 · 手机账号库：部署后第一次备份卡死，顺带把所有人的 token 判成过期
+
+### 现象
+
+#58/#59 部署后马上手动跑 `deploy/mobile-db-backup.sh`，`python -m app.mobile_store backup` 不退出、
+不占 CPU，库目录里留着 `mobile.db-journal`。杀掉以后，tokens 表的 `last_used` 列在，但值全是 NULL——
+按新代码，NULL 当 0 处理，**所有已登录的设备下一次请求都会被判闲置过期**。线上当场把 NULL 补成当前时间。
+
+### 机制
+
+- 服务刚重建、还没接过请求，所以老库的迁移（加 `last_used` 列 + 补值）是由备份进程的 `connect()` 做的。
+- Python sqlite3 的旧式事务：`ALTER TABLE` 自动提交，`UPDATE` 隐式开事务，要到 `with` 结束才提交。
+- 同一个连接接着调 `con.backup()`：源连接自己挂着写事务，`sqlite3_backup_step` 一直返回 SQLITE_LOCKED，
+  CPython 遇到 BUSY/LOCKED 无限重试 → 卡死。这期间写锁一直在，服务的写请求等 5 秒报 locked。
+- 杀进程 → UPDATE 回滚，但 ALTER 已经提交 → 列在、值空。`user_for_token` 的 `row["last_used"] or 0`
+  把 NULL 当成 1970 年。
+
+### 为什么没早发现
+
+- 测试的迁移用例都是「迁移 → 用 token」，没有「迁移和备份在同一个连接里」的组合；备份用例用的是新库，
+  根本不走迁移。本地端到端也是新库。
+- 「迁移只加列、不改含义」的直觉让人忽略了它是两条语句、跨了一个自动提交的边界。
+
+### 改了什么
+
+- `_migrate`：先只读地看一眼；要迁移时 `BEGIN IMMEDIATE` → 再看一次 → ALTER + UPDATE → 立刻提交，
+  一次性完成，不留未提交的写给后面的代码。
+- `backup()`：调 `con.backup()` 前先 `con.commit()`。
+- `user_for_token`：`last_used` 为 NULL 当作「刚用过」并补写，不当 1970 年。
+- 备份脚本里的 `docker compose exec` 加 `timeout 300`，卡住也不会每天积一个进程。
+
+### 可复用的规则
+
+- **迁移要么不做，要么一个事务做完并立即提交**；不能让 DDL（自动提交）和 DML（挂着）分在两个边界上。
+- **库的「部署后第一次被打开」也是一条代码路径**：谁先连上谁做迁移，备份、CLI、定时任务都可能是那一个。
+- 已固化为：`tests/test_mobile_admin.py` 的 `test_migration_is_committed_before_the_connection_is_used`、
+  `test_backup_of_an_old_database_finishes`、`test_token_with_null_last_used_still_works`（前一条旧代码必挂）。
