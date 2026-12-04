@@ -3,6 +3,7 @@
 
 用法:
   python valuation/pe_rank.py [--tickers A,B] [--watchlist PATH] [--out-dir DIR]
+  python valuation/pe_rank.py --ondemand A,B   # 手机加票时现算，并进 pe_rank_ondemand.json
 
 票单默认读同级目录 ../watchlist-scanner/watchlist.toml；kind=etf/index 跳过（SEC 无 EPS）。
 结果写 reports/pe_rank/pe_rank_YYYY-MM-DD.{md,csv,json}（reports/ 已 gitignore），同时打印到终端；
@@ -718,6 +719,43 @@ def extra_stem(asof):
     return f"pe_rank_extra_{asof}"
 
 
+ONDEMAND_FILE = "pe_rank_ondemand.json"
+ONDEMAND_KEEP_DAYS = 7  # 第二天的定时任务就会把这些票并进 extra 那份；留一周兜底定时任务没跑的日子
+
+
+def merge_ondemand(old, new_rows, asof, generated_at, keep_days=ONDEMAND_KEEP_DAYS):
+    """现算的几只票并进 pe_rank_ondemand.json（只有手机接口读，优先级排在主表和 extra 之后）。
+
+    同一代码新的覆盖旧的；每行带自己的 asof（这份文件是多次现算攒起来的，日期各不相同）；
+    早于 asof − keep_days 的行丢掉。纯函数。"""
+    from datetime import timedelta
+    cutoff = (date.fromisoformat(asof) - timedelta(days=keep_days)).isoformat()
+    fresh = {r["ticker"]: {**r, "asof": asof} for r in new_rows}
+    kept = [r for r in (old or {}).get("rows", [])
+            if r.get("ticker") not in fresh and (r.get("asof") or "") >= cutoff]
+    return {"asof": asof, "generated_at": generated_at, "header": HEADER,
+            "rows": kept + list(fresh.values())}
+
+
+def run_ondemand(tickers, out, email):
+    """手机用户刚加进名单、表里还没有的票：只算这几只，并进 ONDEMAND_FILE。
+    由 app/pe_ondemand.py 起子进程调用（--ondemand A,B），不写 md/csv、不碰主表和 extra。"""
+    rows = []
+    for i, t in enumerate(tickers, 1):
+        print(f"[{i}/{len(tickers)}] {t}", file=sys.stderr, flush=True)
+        rows.append(collect(t, "stock", email))     # 是 ETF 的话 collect 自己会回 skip
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / ONDEMAND_FILE
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        old = None
+    gen = datetime.now().astimezone().isoformat(timespec="seconds")
+    merged = merge_ondemand(old, rows, date.today().isoformat(), gen)
+    write_atomic(path, json.dumps(_jsonable(merged), ensure_ascii=False))
+    print(f"现算 {len(rows)} 只，已并进 {path}", file=sys.stderr)
+
+
 def out_stem(asof, manual):
     """结果文件名（不含扩展名）。--tickers 的部分表加 -manual 后缀：网页只认
     pe_rank_YYYY-MM-DD.json（app/pe_rank_service.RESULT），不加的话部分表会
@@ -739,12 +777,17 @@ def main():
     ap.add_argument("--out-dir", default=str(OUT_DIR))
     ap.add_argument("--no-extras", action="store_true",
                     help="不算手机 app 用户自己加的、票单以外的票")
+    ap.add_argument("--ondemand", help="逗号分隔：只算这几只，并进 pe_rank_ondemand.json（手机加票时现算）")
     a = ap.parse_args()
     # Windows 控制台默认 cp1252，打印中文表会 UnicodeEncodeError（文件已写完也会丢终端输出）
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8", errors="replace")
 
     email = contact_email()
+    if a.ondemand:
+        run_ondemand([t.strip().upper() for t in a.ondemand.split(",") if t.strip()],
+                     Path(a.out_dir), email)
+        return
     intraday = us_market_open()
     tickers = load_watchlist(a.watchlist, a.tickers)
     # --tickers 是只看几只的手工跑法，不带额外的票

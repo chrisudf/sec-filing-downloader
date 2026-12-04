@@ -3,6 +3,7 @@
 
     GET    /api/m/me                    我是谁 + 最近一份扫描的时间
     GET    /api/m/me/watchlist          Watchlist 页（名单 + 每只票一行 + 市场状态）
+                                        表里还没有 PE 的票顺手排进后台现算（pe_ondemand）
     PUT    /api/m/me/watchlist          整份替换名单 {"tickers": [...]}
     DELETE /api/m/me/watchlist          回到默认名单
     PUT    /api/m/me/zones/{ticker}     填自己的价值区 {"lo": .., "hi": ..}
@@ -58,7 +59,7 @@ from pydantic import BaseModel
 
 from . import edgar, financials_service, insider_service, mobile_store as store
 from . import mobile_limit, mobile_logo, mobile_quotes, mobile_stream, offering_service
-from . import pe_rank_service
+from . import pe_ondemand, pe_rank_service
 from . import segments_service
 from . import ticker_card_service as tc
 from .common import FREQ_PATTERN, YEARS_MAX, YEARS_MIN, validate_ticker
@@ -181,7 +182,8 @@ def merge_pe(main: dict | None, extra: dict | None) -> dict | None:
     if not extra:
         return main
     have = {r.get("ticker") for r in (main or {}).get("rows", [])}
-    added = [{**r, "asof": extra.get("asof")} for r in extra.get("rows", [])
+    # 现算那份（pe_rank_ondemand.json）是多次攒起来的，每行自带日期
+    added = [{**r, "asof": r.get("asof") or extra.get("asof")} for r in extra.get("rows", [])
              if r.get("ticker") not in have]
     if not main:
         return {"asof": extra.get("asof"), "rows": added}
@@ -190,9 +192,18 @@ def merge_pe(main: dict | None, extra: dict | None) -> dict | None:
 
 # 网页上那句「不在 watchlist PE 表里」是给看得到那张表的人说的；手机上的用户不知道有这张表
 PE_NOT_YET = "还没算过这只票的 PE。PE 每个交易日收盘后更新，新加的票要等下一次。"
+PE_COMPUTING = "正在算这只票的 PE，大约半分钟到一分钟。"
+
+
+def pe_missing(pe: dict | None, ticker: str) -> bool:
+    """表里（主表 + extra + 现算那份）没有这只票的行。有行但 skip 的（ETF、SEC 没数）不算缺。"""
+    v = tc.valuation_from(pe, ticker)
+    return v is None or v.get("missing") == tc.NOT_IN_TABLE
 
 
 def valuation(pe: dict | None, ticker: str) -> dict | None:
+    if pe_missing(pe, ticker) and pe_ondemand.is_pending(ticker):
+        return {"asof": (pe or {}).get("asof"), "missing": PE_COMPUTING, "pending": True}
     v = tc.valuation_from(pe, ticker)
     if v and v.get("missing") == tc.NOT_IN_TABLE:
         return {**v, "missing": PE_NOT_YET}
@@ -214,7 +225,10 @@ class Shared:
                         for r in (self.scan or {}).get(key) or []}
         f = pe_rank_service.latest_file(pe_dir)
         x = pe_rank_service.latest_extra_file(pe_dir)
-        self.pe = merge_pe(tc._read_json(f) if f else None, tc._read_json(x) if x else None)
+        o = (pe_dir or pe_rank_service.OUT_DIR) / pe_ondemand.ONDEMAND_FILE
+        # 优先级：主表 > 每日的 extra > 加票时现算的那份
+        self.pe = merge_pe(merge_pe(tc._read_json(f) if f else None, tc._read_json(x) if x else None),
+                           tc._read_json(o) if o.exists() else None)
 
 
 class _Ctx:
@@ -230,6 +244,10 @@ class _Ctx:
         own = store.get_watchlist(user["id"])
         self.custom = own is not None
         self.tickers = own or list(self.cfg["tickers"]) or list(self.results)
+
+    def compute_missing_pe(self, tickers: list[str] | None = None) -> None:
+        """名单里表中还没有 PE 的票，立刻排进后台现算（pe_ondemand）。不等结果。"""
+        pe_ondemand.request([t for t in (tickers or self.tickers) if pe_missing(self.pe, t)])
 
     def default_zone(self, ticker: str) -> dict | None:
         """默认区间；scanner 检出拆股 / 合股后把它作废了 (zone_invalid) 就不再给。"""
@@ -269,6 +287,8 @@ class _Ctx:
             "exdiv": (res or {}).get("exdiv") or None,
             "pe": ({"ttm_pe": v.get("ttm_pe"), "r10": v.get("r10"),
                     "fy2_pe": v.get("fy2_pe"), "asof": v.get("asof")} if has_pe else None),
+            # 后台正在现算这只票的 PE：app 看到就隔几秒重取，算完即显示
+            "pe_pending": bool(v and v.get("pending")),
         }
 
     def watchlist(self) -> dict:
@@ -526,7 +546,12 @@ def delete_account(body: DeleteBody, user: dict = Depends(current_user)):
 @router.get("/me/watchlist")
 async def get_watchlist(user: dict = Depends(current_user)):
     await _ensure_names()               # 一天最多联网一次；失败只是没有公司名
-    return await asyncio.to_thread(lambda: _Ctx(user).watchlist())
+    return await asyncio.to_thread(lambda: _watchlist_computing(_Ctx(user)))
+
+
+def _watchlist_computing(ctx: _Ctx) -> dict:
+    ctx.compute_missing_pe()
+    return ctx.watchlist()
 
 
 @router.get("/company/{ticker}")
@@ -547,7 +572,7 @@ def put_watchlist(body: WatchlistBody, user: dict = Depends(current_user)):
         store.set_watchlist(user["id"], [validate_ticker(t) for t in body.tickers])
     except ValueError as e:
         raise edgar.EdgarError(400, str(e)) from None
-    return _Ctx(user).watchlist()
+    return _watchlist_computing(_Ctx(user))
 
 
 @router.delete("/me/watchlist")
@@ -579,7 +604,10 @@ def delete_zone(ticker: str, user: dict = Depends(current_user)):
 
 @router.get("/ticker/{ticker}")
 def ticker_card(ticker: str, user: dict = Depends(current_user)):
-    return card(_Ctx(user), validate_ticker(ticker))
+    ctx, ticker = _Ctx(user), validate_ticker(ticker)
+    if ticker in ctx.tickers:       # 只给自己名单里的票现算，随手点开的不算
+        ctx.compute_missing_pe([ticker])
+    return card(ctx, ticker)
 
 
 @router.get("/feed")

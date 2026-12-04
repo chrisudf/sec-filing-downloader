@@ -115,7 +115,14 @@ python -m app.mobile_store list-users
 主表 `pe_rank_日期.json` 不变 —— 那是网页 `/watchlist.html` 那张，别人加的票不出现在上面。
 手机接口读的时候把两份并起来（`mobile_service.merge_pe`，同一个代码以主表为准）。
 `--no-extras` 关掉；`--tickers` 的手工跑法不带。ETF 在这份里是一条「取不到」的说明。
-PE 每个交易日收盘后更新一次，所以新加的票在下一次跑表之前显示「还没算过这只票的 PE」。
+PE 每个交易日收盘后更新一次。新加的票不用等：取名单、改名单、看自己名单里的个股卡片时，
+表里（主表 + extra + 现算那份）还没有的票立刻排进后台现算（`app/pe_ondemand.py`：后台线程一次
+起一个 `pe_rank.py --ondemand A,B` 子进程，每只约 5–10 秒），结果并进
+`reports/pe_rank/pe_rank_ondemand.json`（每行自带日期，留 7 天；优先级排在主表和 extra 之后，
+第二天的定时任务会把这些票算进 extra）。算的时候自选行带 `pe_pending: true`、卡片的
+`valuation` 是 `{"pending": true, "missing": "正在算…"}`，app 看到就隔几秒重取一次。
+队列上限 30 只；整批失败的票一小时内不再排，退回「还没算过这只票的 PE」。
+`MOBILE_PE_ONDEMAND=0` 关掉（测试默认关，见 `tests/conftest.py`）；没配 SEC 邮箱时也不排。
 
 ## 实时报价
 
