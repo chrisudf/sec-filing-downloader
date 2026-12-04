@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """手机自选页的推送报价：服务器连一条 Yahoo 推送流，经 WebSocket 转给在线的手机。
+上游可以换成 Finnhub（MOBILE_STREAM_SOURCE=finnhub + FINNHUB_TOKEN，见下面「上游」一节）。
 
 为什么还要它（已经有 /api/m/quotes 了）：那个接口是服务器每 15 秒问一次 Yahoo，手机再每 15 秒
 问一次服务器，最快也是 15 秒一跳。Yahoo 另有一条推送流，有成交就推（2026-12-03 盘前实测 NVDA
@@ -45,6 +46,8 @@ from . import mobile_quotes
 log = logging.getLogger(__name__)
 
 UPSTREAM_URL = "wss://streamer.finance.yahoo.com/?version=2"
+FINNHUB_URL = "wss://ws.finnhub.io?token="
+FINNHUB_MAX_SYMBOLS = 50    # 免费档 WebSocket 最多 50 只（finnhub.io/pricing，2026-12-04 读）
 FLUSH = 1.0                 # 每台手机每秒最多收一次
 REFRESH_LIVE = 60.0         # 推送流连着时，多久用 get_quotes 校一次底子
 REFRESH_DOWN = 15.0         # 推送流断着时（这时底子就是唯一的价源）
@@ -61,6 +64,11 @@ NY = ZoneInfo("America/New_York")
 
 def enabled() -> bool:
     return os.environ.get("MOBILE_STREAM", "1").strip().lower() not in ("0", "false", "no")
+
+
+def source_name() -> str:
+    """MOBILE_STREAM_SOURCE：yahoo（默认）或 finnhub（要 FINNHUB_TOKEN）。"""
+    return os.environ.get("MOBILE_STREAM_SOURCE", "yahoo").strip().lower() or "yahoo"
 
 
 class Full(Exception):
@@ -139,6 +147,112 @@ def merge(cur: dict | None, fresh: dict | None) -> dict | None:
 
 
 # --------------------------------------------------------------------------
+# 上游：Yahoo（默认，不要 key）/ Finnhub（免费 key，最多 50 只，只许个人使用）
+#
+# 一个上游要回答：连哪、我们的代码在它那里叫什么、订阅 / 退订发什么、要不要定时重发订阅、
+# 一帧里有哪些成交（统一成 decode 的形状：{"id", "price", "time"（秒）, "session"}）。
+# --------------------------------------------------------------------------
+
+class YahooSource:
+    name = "yahoo"
+    resubscribe = True              # Yahoo 不重发订阅会停推
+
+    @property
+    def max_symbols(self) -> int:
+        return MAX_SYMBOLS
+
+    def url(self) -> str:
+        return UPSTREAM_URL
+
+    def symbol(self, ticker: str) -> str:
+        return mobile_quotes.yahoo_symbol(ticker)
+
+    def subscribe(self, symbols: list[str]) -> list[dict]:
+        return [{"subscribe": symbols}] if symbols else []
+
+    def unsubscribe(self, symbols: list[str]) -> list[dict]:
+        return [{"unsubscribe": symbols}] if symbols else []
+
+    def ticks(self, raw) -> list[dict]:
+        t = decode(raw)
+        return [t] if t else []
+
+
+def ny_session(ts: float) -> str | None:
+    """按纽约时间推交易时段（Finnhub 的成交不带时段）：工作日 4:00–9:30 盘前、9:30–16:00 常规、
+    16:00–20:00 盘后；夜盘和周末回 None（丢掉，和 Yahoo 那边认不出的时段一样处理）。
+    节假日不认：那天没有常规成交，推不进来。"""
+    d = datetime.fromtimestamp(ts, NY)
+    if d.weekday() >= 5:
+        return None
+    m = d.hour * 60 + d.minute
+    if 4 * 60 <= m < 9 * 60 + 30:
+        return "pre"
+    if 9 * 60 + 30 <= m < 16 * 60:
+        return "regular"
+    if 16 * 60 <= m < 20 * 60:
+        return "post"
+    return None
+
+
+class FinnhubSource:
+    """wss://ws.finnhub.io?token=…；一只一条 {"type":"subscribe","symbol":…}；
+    推来 {"type":"trade","data":[{"s","p","t"(毫秒),"v"}…]}，另有 {"type":"ping"}。
+    代码里带冒号的（BINANCE:BTCUSDT 之类）是加密货币，全天按常规时段算。"""
+    name = "finnhub"
+    resubscribe = False
+    max_symbols = FINNHUB_MAX_SYMBOLS
+
+    def __init__(self, token: str):
+        if not token:
+            raise ValueError("MOBILE_STREAM_SOURCE=finnhub 要设 FINNHUB_TOKEN")
+        self._token = token
+
+    def url(self) -> str:
+        return FINNHUB_URL + self._token
+
+    def symbol(self, ticker: str) -> str:
+        # Yahoo 写法的加密货币（BTC-USD）在 Finnhub 没有美元对，拿币安的 USDT 对代替（差几个基点）；
+        # 股票照原样，BRK.B 在 Finnhub 就是 BRK.B
+        if ticker.endswith("-USD"):
+            return f"BINANCE:{ticker[:-4]}USDT"
+        return ticker
+
+    def subscribe(self, symbols: list[str]) -> list[dict]:
+        return [{"type": "subscribe", "symbol": s} for s in symbols]
+
+    def unsubscribe(self, symbols: list[str]) -> list[dict]:
+        return [{"type": "unsubscribe", "symbol": s} for s in symbols]
+
+    def ticks(self, raw) -> list[dict]:
+        try:
+            msg = json.loads(raw)
+            data = msg.get("data") if msg.get("type") == "trade" else None
+        except Exception:               # noqa: BLE001
+            return []
+        last: dict[str, dict] = {}      # 一帧里同一只可能有几十笔，只留最新那笔
+        for d in data or []:
+            try:
+                sym, price, t = d["s"], mobile_quotes._num(d["p"]), d["t"] / 1000
+            except Exception:           # noqa: BLE001
+                continue
+            if not sym or price is None or t <= 0:
+                continue
+            session = "regular" if ":" in sym else ny_session(t)
+            if session is None:
+                continue
+            if sym not in last or t >= last[sym]["time"]:
+                last[sym] = {"id": sym, "price": round(price, 4), "time": t, "session": session}
+        return list(last.values())
+
+
+def make_source():
+    if source_name() == "finnhub":
+        return FinnhubSource(os.environ.get("FINNHUB_TOKEN", "").strip())
+    return YahooSource()
+
+
+# --------------------------------------------------------------------------
 # 中枢
 # --------------------------------------------------------------------------
 
@@ -156,8 +270,9 @@ def _ws_connect(url):
 
 
 class Hub:
-    def __init__(self, connect=None, snapshot=None):
+    def __init__(self, connect=None, snapshot=None, source=None):
         self._connect = connect or _ws_connect
+        self._source = source
         self._snapshot = snapshot or mobile_quotes.get_quotes
         self.clients: list[Client] = []
         self.state: dict[str, dict | None] = {}
@@ -165,10 +280,17 @@ class Hub:
         self.live = False
         self._status_dirty = False
         self._ws = None
-        self._subscribed: set[str] = set()      # 已经向上游订阅的 Yahoo 代码
-        # Yahoo 代码 -> 我们的代码。可能不止一个：BRK.B 和 BRK-B 在 Yahoo 上是同一只
-        self._from_yahoo: dict[str, list[str]] = {}
+        self._subscribed: set[str] = set()      # 已经向上游订阅的上游代码
+        # 上游代码 -> 我们的代码。可能不止一个：BRK.B 和 BRK-B 在 Yahoo 上是同一只
+        self._from_up: dict[str, list[str]] = {}
         self._tasks: list[asyncio.Task] = []
+
+    @property
+    def src(self):
+        """上游在第一次用到时才按环境变量挑（模块导入时就建 hub，测试和部署都在那之后设变量）。"""
+        if self._source is None:
+            self._source = make_source()
+        return self._source
 
     # ---- 手机进出 ----
 
@@ -189,7 +311,7 @@ class Hub:
 
     async def set_tickers(self, client: Client, tickers: list[str]) -> None:
         others = {t for c in self.clients if c is not client for t in c.tickers}
-        if len(others | set(tickers)) > MAX_SYMBOLS:
+        if len(others | set(tickers)) > self.src.max_symbols:
             raise TooMany
         client.tickers = list(tickers)
         self._forget_unwanted()             # 换下去的票不留旧价：换回来时重新取底子
@@ -238,8 +360,8 @@ class Hub:
     async def _sync_upstream(self) -> None:
         want: dict[str, list[str]] = {}
         for t in self.wanted():
-            want.setdefault(mobile_quotes.yahoo_symbol(t), []).append(t)
-        self._from_yahoo = want
+            want.setdefault(self.src.symbol(t), []).append(t)
+        self._from_up = want
         ws = self._ws
         if ws is None:
             return
@@ -247,10 +369,8 @@ class Hub:
         drop = sorted(self._subscribed - set(want))
         self._subscribed = set(want)
         with contextlib.suppress(Exception):    # 发不出去说明断了，重连时会整份重订
-            if add:
-                await ws.send(json.dumps({"subscribe": add}))
-            if drop:
-                await ws.send(json.dumps({"unsubscribe": drop}))
+            for m in self.src.subscribe(add) + self.src.unsubscribe(drop):
+                await ws.send(json.dumps(m))
 
     def _set_live(self, live: bool) -> None:
         if live != self.live:
@@ -261,7 +381,7 @@ class Hub:
         backoff = BACKOFF_MIN
         while True:
             try:
-                async with self._connect(UPSTREAM_URL) as ws:
+                async with self._connect(self.src.url()) as ws:
                     self._ws, self._subscribed = ws, set()
                     await self._sync_upstream()
                     self._set_live(True)
@@ -275,7 +395,8 @@ class Hub:
             except asyncio.CancelledError:
                 raise
             except Exception as e:      # noqa: BLE001
-                log.warning("报价推送流断开：%s", e)
+                # 只记异常类型和它自己的话，不记地址：Finnhub 的 token 在地址里
+                log.warning("报价推送流（%s）断开：%s", self.src.name, e)
             self._ws = None
             self._set_live(False)
             await asyncio.sleep(backoff)
@@ -284,16 +405,17 @@ class Hub:
     async def _heartbeat(self, ws) -> None:
         while True:
             await asyncio.sleep(HEARTBEAT)
-            if self._subscribed:
-                await ws.send(json.dumps({"subscribe": sorted(self._subscribed)}))
+            if self._subscribed and self.src.resubscribe:
+                for m in self.src.subscribe(sorted(self._subscribed)):
+                    await ws.send(json.dumps(m))
 
     def on_raw(self, raw) -> None:
-        tick = decode(raw)
-        for t in (self._from_yahoo.get(tick["id"], []) if tick else []):
-            q = apply_tick(self.state.get(t), tick)
-            if q is not None:
-                self.state[t] = q
-                self.dirty.add(t)
+        for tick in self.src.ticks(raw):
+            for t in self._from_up.get(tick["id"], []):
+                q = apply_tick(self.state.get(t), tick)
+                if q is not None:
+                    self.state[t] = q
+                    self.dirty.add(t)
 
     async def refresh(self) -> None:
         wanted = self.wanted()
