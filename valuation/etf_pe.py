@@ -146,13 +146,15 @@ PARSERS = {"ssga": parse_ssga, "invesco": parse_invesco, "globalx": parse_global
 GLOBALX_LOOKBACK = 7     # 文件名带日期，没有那天的回 404：从今天（纽约）往回找最近一份
 
 
-def _get_globalx(fund: str, get, today=None) -> bytes:
+def _get_globalx(fund: str, get, today=None, check=None):
+    """返回最近一份能用的文件：每天的文件都先过 check（解析 + 只数）再收，坏文件接着往前找。"""
     from datetime import timedelta
     d = today or datetime.now(ET).date()
     err = None
     for i in range(GLOBALX_LOOKBACK + 1):
         try:
-            return get(GLOBALX.format(fund=fund, ymd=(d - timedelta(days=i)).strftime("%Y%m%d")))
+            raw = get(GLOBALX.format(fund=fund, ymd=(d - timedelta(days=i)).strftime("%Y%m%d")))
+            return check(raw) if check else raw
         except Exception as e:                               # noqa: BLE001
             err = e
     raise RuntimeError(f"近 {GLOBALX_LOOKBACK} 天的 {fund} 持仓都取不到：{err}")
@@ -171,6 +173,13 @@ SEED_DIR = Path(__file__).resolve().parent / "etf_seed"
 STALE_HOLDINGS_DAYS = 45    # 持仓比这更旧就在脚注里警告（季度调仓之间最多约 13 周）
 
 
+def _checked(kind: str, raw: bytes) -> dict:
+    h = PARSERS[kind](raw)
+    if len(h["units"]) < 50:
+        raise ValueError(f"持仓只解析出 {len(h['units'])} 只")
+    return h
+
+
 def holdings(etf: str, out_dir: Path | None = None, get=_get, seed_dir: Path | None = None) -> dict:
     """下载最新持仓；失败（Invesco 会间歇回 406）就读上一次成功的缓存，再没有就读仓库里的种子。
 
@@ -180,10 +189,8 @@ def holdings(etf: str, out_dir: Path | None = None, get=_get, seed_dir: Path | N
     errs = []
     for kind, name, url in SOURCES[etf]:
         try:
-            raw = _get_globalx(url, get) if kind == "globalx" else get(url)
-            h = PARSERS[kind](raw)
-            if len(h["units"]) < 50:
-                raise ValueError(f"持仓只解析出 {len(h['units'])} 只")
+            h = (_get_globalx(url, get, check=lambda raw: _checked(kind, raw)) if kind == "globalx"
+                 else _checked(kind, get(url)))
         except Exception as e:                               # noqa: BLE001
             errs.append(f"{name}: {str(e)[:80]}")
             print(f"{etf} 持仓来源 {name} 失败：{str(e)[:80]}", file=sys.stderr)
@@ -194,10 +201,11 @@ def holdings(etf: str, out_dir: Path | None = None, get=_get, seed_dir: Path | N
         tmp.write_text(json.dumps(h), encoding="utf-8")
         os.replace(tmp, cache)
         return {**h, "stale": False}
-    for f in (cache, (seed_dir or SEED_DIR) / f"{etf}.json"):
+    for f, label in ((cache, "缓存"), ((seed_dir or SEED_DIR) / f"{etf}.json", "仓库种子")):
         if f.exists():
             print(f"{etf} 持仓下载都失败，沿用 {f.name}", file=sys.stderr)
-            return {**json.loads(f.read_text(encoding="utf-8")), "stale": True}
+            old = json.loads(f.read_text(encoding="utf-8"))
+            return {**old, "src": old.get("src") or label, "stale": True}
     raise RuntimeError(f"{etf} 持仓取不到：{'；'.join(errs)}")
 
 

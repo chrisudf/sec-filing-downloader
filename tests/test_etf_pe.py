@@ -84,7 +84,7 @@ def test_holdings_falls_back_to_cache_then_seed(tmp_path):
     (seed / "QQQ.json").write_text(json.dumps({"asof": "2026-12-02", "units": {"S": 1}}))
     boom = lambda url: (_ for _ in ()).throw(RuntimeError("406 Not Acceptable"))  # noqa: E731
     h = ep.holdings("QQQ", tmp_path, get=boom, seed_dir=seed)
-    assert h["stale"] and h["asof"] == "2026-12-02"
+    assert h["stale"] and h["asof"] == "2026-12-02" and h["src"] == "仓库种子"
     good = json.dumps({"effectiveDate": "2026-12-03", "holdings": [
         {"ticker": f"T{i}", "units": i + 1, "securityTypeCode": "COM"} for i in range(60)]}).encode()
     h = ep.holdings("QQQ", tmp_path, get=lambda url: good, seed_dir=seed)
@@ -124,12 +124,14 @@ def test_qqq_falls_back_to_globalx_walking_back_dates(tmp_path):
         asked.append(url)
         if "invesco" in url:
             raise RuntimeError("406 Not Acceptable")
-        if url.endswith("20261202.csv"):                  # 今天、昨天的还没出
+        if url.endswith("20261202.csv"):                  # 今天的还没出，昨天的是坏文件
             return _globalx_csv(asof="12/02/2026")
+        if url.endswith("20261203.csv"):
+            return b"<html>not found</html>"
         raise RuntimeError("404")
 
     real = ep._get_globalx
-    ep._get_globalx = lambda fund, g, today=None: real(fund, g, today=date(2026, 12, 4))
+    ep._get_globalx = lambda fund, g, today=None, check=None: real(fund, g, date(2026, 12, 4), check)
     try:
         h = ep.holdings("QQQ", tmp_path, get=get, seed_dir=tmp_path)
     finally:
