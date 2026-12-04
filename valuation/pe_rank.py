@@ -808,6 +808,8 @@ def main():
     ap.add_argument("--out-dir", default=str(OUT_DIR))
     ap.add_argument("--no-extras", action="store_true",
                     help="不算手机 app 用户自己加的、票单以外的票")
+    ap.add_argument("--no-etf", action="store_true",
+                    help="不跑 SPY/QQQ 的成分股合成（etf_pe.py，约 600 只成分股、1–3 分钟）")
     ap.add_argument("--ondemand", help="逗号分隔：只算这几只，并进 pe_rank_ondemand.json（手机加票时现算）")
     a = ap.parse_args()
     # Windows 控制台默认 cp1252，打印中文表会 UnicodeEncodeError（文件已写完也会丢终端输出）
@@ -861,6 +863,15 @@ def main():
             payload(xrows, xnotes, asof, gen, intraday, a.watchlist), ensure_ascii=False))
         print(f"额外的票 {len(xrows)} 只，已写出 {out / extra_stem(asof)}.json（只有手机接口读）",
               file=sys.stderr)
+
+    # SPY/QQQ 成分股合成排在最后：600 只成分股的请求不拖主表和额外的票；失败不影响前面已写的文件
+    if not (a.tickers or a.no_etf or os.environ.get("PE_RANK_ETF") == "0"):
+        try:
+            import etf_pe
+            p = etf_pe.run(out)
+            print(f"ETF 成分股合成：{p or '一只都没算出来，沿用上一份'}", file=sys.stderr)
+        except Exception as e:                           # noqa: BLE001
+            print(f"ETF 成分股合成失败：{e}", file=sys.stderr)
 
 
 if __name__ == "__main__":
