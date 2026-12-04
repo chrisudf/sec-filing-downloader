@@ -75,9 +75,12 @@ def parse(payload: dict, range_: str, now: float) -> dict | None:
     for ts, c in zip(stamps, closes):
         if isinstance(c, bool) or not isinstance(c, (int, float)) or not isinstance(ts, (int, float)):
             continue
-        if not math.isfinite(c) or c <= 0:
+        if not math.isfinite(c) or c <= 0 or not math.isfinite(ts):
             continue
-        d = datetime.fromtimestamp(ts + offset, tz=timezone.utc).strftime("%Y-%m-%d")
+        try:
+            d = datetime.fromtimestamp(ts + offset, tz=timezone.utc).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):   # 时间戳超范围：这一点跳过
+            continue
         if days and days[-1] == d:          # 同一天两根（盘中那根）：留后面的
             values[-1] = float(c)
             continue

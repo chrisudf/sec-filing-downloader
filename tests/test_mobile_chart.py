@@ -60,6 +60,15 @@ def test_parse_skips_bad_points_and_merges_same_day():
     assert out["close"] == [1.0, 5.5] and out["sma200"] == [None, None]
 
 
+
+@pytest.mark.parametrize("bad_ts", [float("nan"), float("inf"), 1e20])
+def test_parse_skips_bad_timestamps(bad_ts):
+    p = _daily(3)
+    p["chart"]["result"][0]["timestamp"][1] = bad_ts
+    out = mc.parse(p, "3M", START + 3 * DAY)
+    assert out["close"] == [1.0, 3.0]
+
+
 @pytest.mark.parametrize("payload", [{}, {"chart": {"result": []}}, _daily(0)])
 def test_parse_garbage(payload):
     assert mc.parse(payload, "1Y", START) is None
