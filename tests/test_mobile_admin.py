@@ -262,3 +262,50 @@ def test_owner_signs_someone_out(env):  # noqa: F811
     r = client.post(f"/api/m/admin/users/{me['id']}/sign-out", headers=h)
     assert r.status_code == 400
     assert client.post("/api/m/admin/users/999/sign-out", headers=h).status_code == 404
+
+
+def _old_db(path, last_used_null=False):
+    con = sqlite3.connect(path)
+    cols = ", last_used REAL" if last_used_null else ""
+    con.executescript(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, "
+        "is_owner INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);"
+        f"CREATE TABLE tokens (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created REAL NOT NULL{cols});")
+    con.execute("INSERT INTO users VALUES (1, 'alice', 1, ?)", (time.time(),))
+    con.execute("INSERT INTO tokens (token_hash, user_id, created) VALUES (?, 1, ?)",
+                (store._hash("tok"), time.time()))
+    con.commit()
+    con.close()
+
+
+def test_migration_is_committed_before_the_connection_is_used(tmp_path):
+    """迁移不能挂着写事务：线上第一次备份正好赶上迁移，backup() 被自己连接的写锁卡死。"""
+    db = tmp_path / "old.db"
+    _old_db(db)
+    with store.connect(db) as con:
+        assert not con.in_transaction
+        other = sqlite3.connect(db, timeout=0)
+        assert other.execute("SELECT last_used FROM tokens").fetchone()[0] is not None
+        other.execute("BEGIN IMMEDIATE")                             # 别的连接拿得到写锁
+        other.rollback()
+        other.close()
+
+
+def test_backup_of_an_old_database_finishes(tmp_path):
+    import threading
+    db = tmp_path / "old.db"
+    _old_db(db)
+    done = {}
+    t = threading.Thread(target=lambda: done.update(store.backup(tmp_path / "b.db", path=db)), daemon=True)
+    t.start()
+    t.join(15)
+    assert done.get("users") == 1
+
+
+def test_token_with_null_last_used_still_works(tmp_path, monkeypatch):
+    """列加上了、值没补上（老版本迁移到一半被杀）：不能把所有人踢出去。"""
+    monkeypatch.setenv("MOBILE_TOKEN_IDLE_DAYS", "90")
+    db = tmp_path / "half.db"
+    _old_db(db, last_used_null=True)
+    assert store.user_for_token("tok", path=db)["name"] == "alice"
+    assert store.user_for_token("tok", now=time.time() + 89 * 86400, path=db)
