@@ -702,6 +702,36 @@ RKLB/SOFI/COHR/TSLA/AMZN/SPCX 不回购；GOOG 2026Q1–Q2、META 2025Q4 起停�
 - [ ] 估值引擎 `fcf_caliber_warnings` 注释说「缺标签基本等于真的没有」——上面五只不成立。引擎只打旗、
       影响小，改注释或让它也读 `finance_lease_liability_instant`
 
+## ⏸️ 暂缓：财报速报 + 持仓风险提醒（2026-12-04 定，PR #47 不合并）
+
+PR #47 里的代码都写完了，单元测试也过了，但一次都没上线跑过。代码留在分支 `feat/pwa-mobile`（**别删这个分支**），
+主要文件：`app/flash_service.py`、`app/flash_extract.py`、`app/portfolio_service.py`。
+同一个 PR 里的 `/pwa/` 手机页和自写的 Web Push（`app/webpush.py`、`app/feed_service.py`）不要了：
+TickerWing App 加上 `mobile_push`（Expo 推送）已经能做同样的事。
+
+**重新做的时候：**
+- [ ] 从 `feat/pwa-mobile` 只挑这两块的文件，推送改走 `mobile_push`（Expo），**只推给 owner**：
+      持仓是个人数据，财报速报也是按个人的关注名单盯的
+- [ ] **单位（scale）要在程序里核对**（Copilot 在 #47 提的，属实）：现在只核对数字本身在原文里
+      出现，单位完全信模型。原文 `$57.0 billion`、模型填 millions 也能通过，差 1000 倍。
+      要把单位 / 表头一起放进能逐字核对的引文，或者由程序从上下文判断单位
+- [ ] 上线前的实测（#47 描述里的清单，一项都没跑）：
+      - 真调一次 API：JSON schema 加服务端后备的流式请求，看会不会被 400 拒
+      - 拿 3–5 份真实新闻稿人工对答案：本期还是去年同期、季度还是年初至今、总营收还是分部、
+        单位、GAAP / non-GAAP 有没有填反
+      - 把 `FLASH_MODEL` 设成不存在的模型，确认会换后备模型重试
+      - 记下每份的 tokens、耗时、成本，以及从 EDGAR 收到 8-K 到推送到手机花了多久
+      - 预期对比的主路径要等一次真财报；观察 Yahoo 什么时候把 `0q` 换成下一季
+      - 心跳：停一次容器，确认 healthchecks.io 的告警能到
+      - Docker 构建能过；droplet 内存够不够（`anthropic` SDK 常驻约 57MB）
+      - （#47 清单里 iPhone 添加到主屏幕、basic auth 弹密码框这两项只跟 `/pwa/` 手机页有关，
+        改走 TickerWing 后不用测）
+      - 持仓风险提醒：容器之间的地址 `http://app:8000` 通不通（ibkr-portfolio 的
+        `/api/risk/alerts` 已在 ibkr-portfolio#41 合并）
+- [ ] 当时已知的局限（详见那个分支 TODO.md 的「财报速报」一节）：营收不自动识别 GAAP 还是调整后口径；
+      6-K（TSM、ASML）不处理；电话会上口头给的指引拿不到；还有一个想法是本机 `claude -p` 给服务器
+      补抽失败的那几份
+
 ## 🚀 v0.5 — 部署与产品化
 
 - [ ] 部署到 Railway / Fly.io（参考站即 Railway）
