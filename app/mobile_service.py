@@ -30,6 +30,15 @@
     POST   /api/m/auth/logout           作废当前这个 token
     POST   /api/m/me/password           改密码 {"old", "new"}，别的设备要重新登录
     POST   /api/m/me/delete             删除账号 {"password"}：这个人的所有数据一并删掉
+    POST   /api/m/auth/reset            凭管理员给的重置码设新密码 {"username", "code", "password"}
+                                        -> {"token", "user"}；别的设备全部退出
+  管理员（is_owner）才能用的：
+    GET    /api/m/admin/invites         邀请码列表（编号、备注、到期、谁用了）
+    POST   /api/m/admin/invites         发一个邀请码 {"note"} -> {"code", ...}（明文只给这一次）
+    DELETE /api/m/admin/invites/{id}    作废一个还没用的邀请码
+    GET    /api/m/admin/users           用户列表（最后活跃、登录设备数）
+    POST   /api/m/admin/users/{id}/reset-code   给这个人生成重置码 -> {"code", "name", "minutes"}
+    POST   /api/m/admin/users/{id}/sign-out     让这个人所有设备退出登录
 
 登录：请求头 Authorization: Bearer <token>。token 要么用 `python -m app.mobile_store` 发，
 要么来自上面的注册 / 密码登录（auth 开头的两个不用带 token）。
@@ -86,6 +95,12 @@ def current_user(authorization: str | None = Header(default=None)) -> dict:
     _throttle(mobile_limit.USER, str(user["id"]))
     # 当前这个 token 留着：退出登录、改密码要知道是哪一个。不会出现在任何返回里
     return {**user, "token": token.strip()}
+
+
+def owner_user(user: dict = Depends(current_user)) -> dict:
+    if not user["is_owner"]:
+        raise edgar.EdgarError(403, "只有管理员能用")
+    return user
 
 
 def _throttle(bucket: tuple, who: str) -> None:
@@ -495,6 +510,16 @@ class DeleteBody(BaseModel):
     password: str
 
 
+class ResetBody(BaseModel):
+    username: str
+    code: str
+    password: str
+
+
+class InviteBody(BaseModel):
+    note: str = ""
+
+
 def _account_error(e: store.AccountError) -> edgar.EdgarError:
     return edgar.EdgarError(429 if e.locked else 400, str(e))
 
@@ -513,6 +538,15 @@ def register(body: RegisterBody):
 def login(body: LoginBody):
     try:
         user, token = store.login(body.username, body.password)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    return {"token": token, "user": _public_user(user)}
+
+
+@router.post("/auth/reset", dependencies=[Depends(auth_gate)])
+def reset_password(body: ResetBody):
+    try:
+        user, token = store.reset_password(body.username, body.code, body.password)
     except store.AccountError as e:
         raise _account_error(e) from None
     return {"token": token, "user": _public_user(user)}
@@ -541,6 +575,67 @@ def delete_account(body: DeleteBody, user: dict = Depends(current_user)):
     except store.AccountError as e:
         raise _account_error(e) from None
     return {"ok": True}
+
+
+# --------------------------------------------------------------------------
+# 管理员：邀请码、重置码、让人退出登录
+# --------------------------------------------------------------------------
+
+NOTE_MAX = 60
+
+
+@router.get("/admin/invites")
+def admin_invites(user: dict = Depends(owner_user)):
+    return {"invites": store.list_invites()[::-1], "days": store.INVITE_DAYS}   # 新的在前
+
+
+@router.post("/admin/invites")
+def admin_new_invite(body: InviteBody, user: dict = Depends(owner_user)):
+    note = body.note.strip()
+    if len(note) > NOTE_MAX:
+        raise edgar.EdgarError(400, f"备注最多 {NOTE_MAX} 个字")
+    code = store.add_invite(note)
+    inv = next(i for i in store.list_invites() if i["id"] == store.code_invite_id(code))
+    return {**inv, "code": code}
+
+
+@router.delete("/admin/invites/{iid}")
+def admin_revoke_invite(iid: str, user: dict = Depends(owner_user)):
+    if not store.revoke_invite(iid):
+        raise edgar.EdgarError(404, "没有这个邀请码，或者已经用过了")
+    return {"ok": True}
+
+
+@router.get("/admin/users")
+def admin_users(user: dict = Depends(owner_user)):
+    return {"users": [{"id": u["id"], "name": u["name"], "is_owner": bool(u["is_owner"]),
+                       "created": u["created"], "last_seen": u["last_seen"],
+                       "sessions": u["tokens"], "devices": u["devices"],
+                       "has_password": bool(u["has_password"]), "me": u["id"] == user["id"]}
+                      for u in store.list_users()],
+            "token_idle_days": store.token_idle_days()}
+
+
+def _target(uid: int) -> dict:
+    target = next((u for u in store.list_users() if u["id"] == uid), None)
+    if target is None:
+        raise edgar.EdgarError(404, "没有这个用户")
+    return target
+
+
+@router.post("/admin/users/{uid}/reset-code")
+def admin_reset_code(uid: int, user: dict = Depends(owner_user)):
+    target = _target(uid)
+    code = store.new_reset_code(uid)
+    return {"code": code, "name": target["name"], "minutes": store.RESET_MINUTES}
+
+
+@router.post("/admin/users/{uid}/sign-out")
+def admin_sign_out(uid: int, user: dict = Depends(owner_user)):
+    _target(uid)
+    if uid == user["id"]:
+        raise edgar.EdgarError(400, "不能让自己退出：在设置里退出登录，或改密码")
+    return {"ok": True, "revoked": store.sign_out_user(uid)}
 
 
 @router.get("/me/watchlist")
