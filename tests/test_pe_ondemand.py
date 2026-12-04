@@ -144,3 +144,47 @@ def test_card_outside_watchlist_does_not_compute(env, ondemand):  # noqa: F811
     assert card["valuation"] is None or not card["valuation"].get("pending")
     assert pe_ondemand.wait_idle()
     assert ondemand == []
+
+
+def test_ondemand_keep_drops_fetch_errors_but_keeps_funds():
+    ok = {"ticker": "COST", "gaap": {"pe": 50.0}}
+    assert pe_rank.ondemand_keep(ok) is ok
+    etf = {"ticker": "QQQ", "kind": "etf", "skip": pe_rank.ETF_SKIP}
+    assert pe_rank.ondemand_keep(etf) is etf
+    err = {"ticker": "SPY", "skip": "Expecting value: line 1 column 1 (char 0)"}
+    assert pe_rank.ondemand_keep(err, "ETF") == {"ticker": "SPY", "kind": "etf",
+                                                "skip": pe_rank.ETF_SKIP}
+    assert pe_rank.ondemand_keep(err, "EQUITY") is None       # 临时取数失败：不落盘，冷却后重试
+    assert pe_rank.ondemand_keep(err, None) is None
+
+
+def test_run_ondemand_uses_watchlist_kind_and_fails_on_errors(tmp_path, monkeypatch):
+    wl = tmp_path / "watchlist.toml"
+    wl.write_text('[tickers.QQQ]' + chr(10) + 'kind = "etf"' + chr(10), encoding="utf-8")
+    seen = []
+
+    def fake_collect(t, kind, email):
+        seen.append((t, kind))
+        if kind == "etf":
+            return {"ticker": t, "kind": kind, "skip": pe_rank.ETF_SKIP}
+        return {"ticker": t, "skip": "timeout"} if t == "BAD" else {"ticker": t, "gaap": {"pe": 9.0}}
+    monkeypatch.setattr(pe_rank, "collect", fake_collect)
+    monkeypatch.setattr(pe_rank, "_quote_type", lambda t: "EQUITY")
+    rc = pe_rank.run_ondemand(["QQQ", "GOOD", "BAD"], tmp_path, "x@example.com", wl)
+    assert rc != 0
+    assert seen == [("QQQ", "etf"), ("GOOD", "stock"), ("BAD", "stock")]
+    d = json.loads((tmp_path / pe_rank.ONDEMAND_FILE).read_text(encoding="utf-8"))
+    assert [r["ticker"] for r in d["rows"]] == ["QQQ", "GOOD"]
+    assert pe_rank.run_ondemand(["GOOD"], tmp_path, "x@example.com", wl) == 0
+
+
+def test_reset_to_default_list_also_computes(env, ondemand, monkeypatch):  # noqa: F811
+    client, login, sdir = env
+    h = login("carol")
+    (sdir / "watchlist.toml").write_text(
+        (sdir / "watchlist.toml").read_text(encoding="utf-8") + chr(10) + "[tickers.CCC]" + chr(10), encoding="utf-8")
+    gate = threading.Event()
+    monkeypatch.setattr(pe_ondemand, "runner", lambda b: gate.wait(2) or True)
+    r = client.delete("/api/m/me/watchlist", headers=h)
+    assert _row(r.json(), "CCC")["pe_pending"] is True
+    gate.set()

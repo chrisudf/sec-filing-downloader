@@ -578,7 +578,7 @@ def put_watchlist(body: WatchlistBody, user: dict = Depends(current_user)):
 @router.delete("/me/watchlist")
 def reset_watchlist(user: dict = Depends(current_user)):
     store.clear_watchlist(user["id"])
-    return _Ctx(user).watchlist()
+    return _watchlist_computing(_Ctx(user))
 
 
 @router.put("/me/zones/{ticker}")

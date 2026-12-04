@@ -737,23 +737,54 @@ def merge_ondemand(old, new_rows, asof, generated_at, keep_days=ONDEMAND_KEEP_DA
             "rows": kept + list(fresh.values())}
 
 
-def run_ondemand(tickers, out, email):
-    """手机用户刚加进名单、表里还没有的票：只算这几只，并进 ONDEMAND_FILE。
-    由 app/pe_ondemand.py 起子进程调用（--ondemand A,B），不写 md/csv、不碰主表和 extra。"""
-    rows = []
-    for i, t in enumerate(tickers, 1):
-        print(f"[{i}/{len(tickers)}] {t}", file=sys.stderr, flush=True)
-        rows.append(collect(t, "stock", email))     # 是 ETF 的话 collect 自己会回 skip
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / ONDEMAND_FILE
+FUND_TYPES = ("ETF", "INDEX", "MUTUALFUND")    # Yahoo quoteType：这些没有 EPS，按 ETF_SKIP 记
+
+
+def ondemand_keep(row, quote_type=None):
+    """现算的一行要不要落盘。算出来的、ETF/指数（票单标的，或 Yahoo 说是基金）的要；
+    取数失败的不要——落盘就挡住重试，让 pe_ondemand 冷却后再排。返回要写的行或 None。纯函数。"""
+    if "skip" not in row or row["skip"] == ETF_SKIP:
+        return row
+    if quote_type in FUND_TYPES:
+        return {"ticker": row["ticker"], "kind": "etf", "skip": ETF_SKIP}
+    return None
+
+
+def _quote_type(t):
+    import yfinance as yf
     try:
-        old = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        old = None
-    gen = datetime.now().astimezone().isoformat(timespec="seconds")
-    merged = merge_ondemand(old, rows, date.today().isoformat(), gen)
-    write_atomic(path, json.dumps(_jsonable(merged), ensure_ascii=False))
-    print(f"现算 {len(rows)} 只，已并进 {path}", file=sys.stderr)
+        return (yf.Ticker(t).info or {}).get("quoteType")
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def run_ondemand(tickers, out, email, watchlist=DEFAULT_WATCHLIST):
+    """手机用户刚加进名单、表里还没有的票：只算这几只，并进 ONDEMAND_FILE。
+    由 app/pe_ondemand.py 起子进程调用（--ondemand A,B），不写 md/csv、不碰主表和 extra。
+    有票取数失败时返回非 0（算出来的照样写），让调用方冷却后重试。"""
+    rows, failed = [], []
+    # kind 从票单查（标了 etf/index 的直接 skip，不去 SEC 白跑），查不到当 stock
+    for i, (t, kind) in enumerate(load_watchlist(watchlist, ",".join(tickers)), 1):
+        print(f"[{i}/{len(tickers)}] {t}", file=sys.stderr, flush=True)
+        row = collect(t, kind, email)
+        keep = ondemand_keep(row) if "skip" not in row or row["skip"] == ETF_SKIP             else ondemand_keep(row, _quote_type(t))
+        if keep is None:
+            failed.append(t)
+            print(f"{t} 取数失败，不落盘：{row.get('skip')}", file=sys.stderr)
+        else:
+            rows.append(keep)
+    if rows:
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / ONDEMAND_FILE
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            old = None
+        gen = datetime.now().astimezone().isoformat(timespec="seconds")
+        merged = merge_ondemand(old, rows, date.today().isoformat(), gen)
+        write_atomic(path, json.dumps(_jsonable(merged), ensure_ascii=False))
+        print(f"现算 {len(rows)} 只，已并进 {path}", file=sys.stderr)
+    return 3 if failed else 0
 
 
 def out_stem(asof, manual):
@@ -785,9 +816,8 @@ def main():
 
     email = contact_email()
     if a.ondemand:
-        run_ondemand([t.strip().upper() for t in a.ondemand.split(",") if t.strip()],
-                     Path(a.out_dir), email)
-        return
+        sys.exit(run_ondemand([t.strip().upper() for t in a.ondemand.split(",") if t.strip()],
+                              Path(a.out_dir), email, a.watchlist))
     intraday = us_market_open()
     tickers = load_watchlist(a.watchlist, a.tickers)
     # --tickers 是只看几只的手工跑法，不带额外的票
