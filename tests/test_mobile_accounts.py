@@ -264,3 +264,10 @@ def test_backup_cli(db, tmp_path, monkeypatch, capsys):
     store.add_user("alice", path=db)
     assert store.main(["backup", str(tmp_path / "c.db")]) == 0
     assert "1 个用户" in capsys.readouterr().out
+
+
+def test_backup_refuses_a_missing_database(tmp_path):
+    missing = tmp_path / "nope" / "mobile.db"
+    with pytest.raises(ValueError, match="不存在"):
+        store.backup(tmp_path / "b.db", path=missing)
+    assert not missing.exists() and not (tmp_path / "b.db").exists()     # 没建出空库，也没留备份

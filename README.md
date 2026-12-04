@@ -358,7 +358,7 @@ droplet 上留 14 天，本机再拉一份做异地备份：
 
 ```
 # droplet（root crontab）：在线备份 + 完整性检查 → /var/backups/sec-downloader-mobile/，latest.db 指向最新一份
-30 3 * * * /opt/sec-filing-downloader/deploy/mobile-db-backup.sh >> /root/logs/sec-mobile-backup.log 2>&1
+30 3 * * * sh /opt/sec-filing-downloader/deploy/mobile-db-backup.sh >> /root/logs/sec-mobile-backup.log 2>&1
 # 本机（Windows 定时任务，每天 12:00 用 scp 拉 latest.db，留 30 份）
 powershell -ExecutionPolicy Bypass -File scripts\mobile_backup_pull.ps1 -Server root@<droplet> -RunNow
 ```

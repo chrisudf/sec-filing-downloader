@@ -2,7 +2,7 @@
 # 手机账号库（jobs 卷里的 mobile/mobile.db）每天备份一份到宿主机，留 KEEP_DAYS 天。
 #
 # droplet 上 root 的 crontab（每天 03:30，按宿主机时区）：
-#   30 3 * * * /opt/sec-filing-downloader/deploy/mobile-db-backup.sh >> /var/log/sec-downloader-mobile-backup.log 2>&1
+#   30 3 * * * sh /opt/sec-filing-downloader/deploy/mobile-db-backup.sh >> /root/logs/sec-mobile-backup.log 2>&1
 #
 # 在容器里用 SQLite 的在线备份（服务照跑，拿到一致的快照，并做 integrity_check），再 docker cp
 # 出来。库里只有密码的 scrypt 摘要和 token 的 SHA-256，没有明文；备份文件和目录仍只给 root 读。

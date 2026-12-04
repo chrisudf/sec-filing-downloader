@@ -173,11 +173,16 @@ def backup(dest: Path, *, path: Path | None = None) -> dict:
     """把库在线备份到 dest（SQLite backup API：服务照跑，拿到的是一个一致的快照），再对备份做
     integrity_check。dest 已存在就覆盖。返回 {"users": 人数, "bytes": 文件大小}，给备份脚本记日志。
     备份文件里有密码的 scrypt 摘要和 token 的 SHA-256，没有明文，但还是只给 root 读。"""
+    src = Path(path or db_path())
+    if not src.is_file():
+        # 不能让 connect 顺手建一个空库再备份出去：卷挂错了、库被删了时，空库会顶掉 latest.db，
+        # 好的旧备份过了保留期也被删掉
+        raise ValueError(f"库文件不存在：{src}（不备份，免得空库顶掉好的备份）")
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".tmp")
     tmp.unlink(missing_ok=True)
-    with connect(path) as con:          # connect 顺带建表：库还没有时备份出一份空库，不报错
+    with connect(src) as con:
         out = sqlite3.connect(str(tmp))
         try:
             con.backup(out)

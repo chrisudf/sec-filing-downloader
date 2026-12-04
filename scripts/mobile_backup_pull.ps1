@@ -54,7 +54,9 @@ $taskArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Pull -
         "-Remote `"$Remote`" -Dest `"$Dest`" -Keep $Keep"
 $action = New-ScheduledTaskAction -Execute "conhost.exe" -Argument "--headless powershell.exe $taskArgs"
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+# 和 pe_rank_daily.ps1 一样：用电池时也跑，不然笔记本不插电那天就漏拉
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
 Write-Output "已注册定时任务：$Name（每天 $At，存到 $Dest，留 $Keep 份）"
 if ($RunNow) { Invoke-Pull }
