@@ -36,7 +36,7 @@
     POST   /api/m/admin/invites         发一个邀请码 {"note"} -> {"code", ...}（明文只给这一次）
     DELETE /api/m/admin/invites/{id}    作废一个还没用的邀请码
     GET    /api/m/admin/users           用户列表（最后活跃、登录设备数）
-    POST   /api/m/admin/users/{id}/reset-code   给这个人生成重置码 -> {"code", "expires"}
+    POST   /api/m/admin/users/{id}/reset-code   给这个人生成重置码 -> {"code", "name", "minutes"}
     POST   /api/m/admin/users/{id}/sign-out     让这个人所有设备退出登录
 
 登录：请求头 Authorization: Bearer <token>。token 要么用 `python -m app.mobile_store` 发，

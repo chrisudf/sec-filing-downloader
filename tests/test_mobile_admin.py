@@ -129,6 +129,32 @@ def test_old_db_gets_last_used_column(tmp_path):
     assert store.list_users(path=db)[0]["last_seen"] is not None
 
 
+def test_old_long_lived_token_gets_a_fresh_idle_window(tmp_path, monkeypatch):
+    """老库没记最近一次使用：200 天前发的 token 部署后不能立刻被判过期。"""
+    monkeypatch.setenv("MOBILE_TOKEN_IDLE_DAYS", "90")
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.executescript(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, "
+        "is_owner INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);"
+        "CREATE TABLE tokens (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created REAL NOT NULL);")
+    long_ago = time.time() - 200 * 86400
+    con.execute("INSERT INTO users VALUES (1, 'alice', 1, ?)", (long_ago,))
+    con.execute("INSERT INTO tokens VALUES (?, 1, ?)", (store._hash("tok"), long_ago))
+    con.commit()
+    con.close()
+    assert store.user_for_token("tok", path=db)["name"] == "alice"
+    assert store.user_for_token("tok", now=time.time() + 89 * 86400, path=db)
+
+
+def test_user_list_ignores_expired_tokens(db, monkeypatch):
+    monkeypatch.setenv("MOBILE_TOKEN_IDLE_DAYS", "90")
+    store.add_user("alice", path=db)                                # 这个 token 之后没人用
+    later = time.time() + 100 * 86400
+    (alice,) = store.list_users(now=later, path=db)
+    assert alice["tokens"] == 0 and alice["last_seen"] is None
+
+
 def test_invites_list_and_revoke(db):
     a = store.add_invite("给妈妈", path=db)
     b = store.add_invite("", path=db)

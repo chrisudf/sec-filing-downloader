@@ -184,7 +184,9 @@ def _migrate(con) -> None:
     cols = {r["name"] for r in con.execute("PRAGMA table_info(tokens)")}
     if "last_used" not in cols:
         con.execute("ALTER TABLE tokens ADD COLUMN last_used REAL")
-        con.execute("UPDATE tokens SET last_used = created")
+        # 老库没记过最近一次用的时间：按「刚用过」算，从现在起给满闲置期。
+        # 用 created 的话，三个月前登录、天天在用的 token 部署后第一个请求就会被判过期
+        con.execute("UPDATE tokens SET last_used = ?", (time.time(),))
 
 
 def token_idle_days() -> float:
@@ -542,8 +544,17 @@ def user_for_token(token: str, *, now: float | None = None,
     return {"id": row["id"], "name": row["name"], "is_owner": bool(row["is_owner"])}
 
 
-def list_users(*, path: Path | None = None) -> list[dict]:
+def _purge_idle(con, now: float) -> None:
+    """删掉已经闲置过期的 token。user_for_token 只在 token 被用到时才删，没人用的会一直留着。"""
+    idle = token_idle_days() * 86400
+    if idle:
+        con.execute("DELETE FROM tokens WHERE last_used < ?", (now - idle,))
+
+
+def list_users(*, now: float | None = None, path: Path | None = None) -> list[dict]:
+    """全部用户。tokens / last_seen 只算还有效的 token（先清掉过期的）。"""
     with connect(path) as con:
+        _purge_idle(con, time.time() if now is None else now)
         return [dict(r) for r in con.execute(
             "SELECT u.id, u.name, u.is_owner, u.created, "
             "(SELECT COUNT(*) FROM tokens t WHERE t.user_id = u.id) AS tokens, "
