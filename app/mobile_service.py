@@ -241,9 +241,11 @@ class Shared:
         f = pe_rank_service.latest_file(pe_dir)
         x = pe_rank_service.latest_extra_file(pe_dir)
         o = (pe_dir or pe_rank_service.OUT_DIR) / pe_ondemand.ONDEMAND_FILE
-        # 优先级：主表 > 每日的 extra > 加票时现算的那份
+        # 优先级：主表 > 每日的 extra > 加票时现算的那份；SPY/QQQ 的成分股合成盖在最上面
         self.pe = merge_pe(merge_pe(tc._read_json(f) if f else None, tc._read_json(x) if x else None),
                            tc._read_json(o) if o.exists() else None)
+        self.pe = pe_rank_service.etf_overlay(
+            self.pe, pe_rank_service.etf_doc(pe_dir), add_missing=True)
 
 
 class _Ctx:

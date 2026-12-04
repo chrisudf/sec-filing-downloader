@@ -1,0 +1,264 @@
+# -*- coding: utf-8 -*-
+"""SPY / QQQ 成分股合成 PE（valuation/etf_pe.py）：解析、日历年折算、按股数合成、叠表。
+
+全部不联网：持仓用临时文件 / 手写字节，成分股数据手写。票名除 SPY/QQQ 外是编的。
+"""
+import io
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+from valuation import etf_pe as ep
+
+
+def ts(y, m, d):
+    return int(datetime(y, m, d, tzinfo=timezone.utc).timestamp())
+
+
+def stock(price, f0, f1, fye, ttm=None, ccy="USD", lo=None, hi=None, n=10):
+    e = lambda v, l, h: {"avg": v, "low": l if l is not None else v * 0.9,  # noqa: E731
+                         "high": h if h is not None else v * 1.1, "numberOfAnalysts": n}
+    return {"price": price, "fye": fye, "trailing_eps": ttm, "ccy": ccy,
+            "est": {"0y": e(f0, None, None), "+1y": e(f1, lo, hi)}}
+
+
+FX = {"USD": 1.0, "EUR": 1.1}
+
+
+# ---- 持仓解析 ----
+
+def _ssga_xlsx(rows):
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Fund Name:", "SPDR S&P 500 ETF Trust"])
+    ws.append(["Holdings:", "As of 02-Dec-2026"])
+    ws.append([])
+    ws.append(["Name", "Ticker", "Identifier", "SEDOL", "Weight", "Sector", "Shares Held", "Local Currency"])
+    for r in rows:
+        ws.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_parse_ssga_units_dates_and_junk():
+    h = ep.parse_ssga(_ssga_xlsx([
+        ["AAA CORP", "AAA", "x", "x", 5.0, "-", 1000.0, "USD"],
+        ["BERK", "BRK.B", "x", "x", 1.0, "-", 50.0, "USD"],
+        ["US DOLLAR", "-", "x", "x", 0.1, "-", 12345.0, "USD"],
+        ["CONTRA", "2602335D", "x", "x", 0.0, "-", 3.0, "USD"],
+        [None]]))
+    assert h == {"asof": "2026-12-02", "units": {"AAA": 1000.0, "BRK-B": 50.0}}
+
+
+def test_parse_invesco_keeps_stock_and_adr_only():
+    h = ep.parse_invesco(json.dumps({"effectiveDate": "2026-12-02", "holdings": [
+        {"ticker": "AAA", "units": 10, "securityTypeCode": "COM", "securityTypeName": "Common Stock"},
+        {"ticker": "ADRX", "units": 5, "securityTypeCode": "ADR", "securityTypeName": "American Depository Receipt"},
+        {"ticker": "NQZ6", "units": 1, "securityTypeCode": "FUT", "securityTypeName": "Index Future"},
+        {"ticker": None, "units": 1, "securityTypeName": "Currency Collateral"}]}).encode())
+    assert h == {"asof": "2026-12-02", "units": {"AAA": 10.0, "ADRX": 5.0}}
+
+
+def test_parse_summary_one_request_shape():
+    js = {"quoteSummary": {"result": [{
+        "earningsTrend": {"trend": [
+            {"period": "0q", "earningsEstimate": {"avg": 1}},
+            {"period": "0y", "earningsEstimate": {"avg": 9.6, "low": 9.4, "high": {"raw": 10.1}, "numberOfAnalysts": 52}},
+            {"period": "+1y", "earningsEstimate": {"avg": 16.6, "low": 12.3, "high": 18.8, "numberOfAnalysts": 55}}]},
+        "price": {"regularMarketPrice": 150.57},
+        "defaultKeyStatistics": {"lastFiscalYearEnd": 1769299200, "trailingEps": 9.31},
+        "financialData": {"financialCurrency": "USD"}}]}}
+    v = ep.parse_summary(js)
+    assert v["est"]["0y"] == {"avg": 9.6, "low": 9.4, "high": 10.1, "numberOfAnalysts": 52}
+    assert (v["price"], v["fye"], v["trailing_eps"], v["ccy"]) == (150.57, 1769299200, 9.31, "USD")
+    with pytest.raises(ValueError):
+        ep.parse_summary({"quoteSummary": {"result": []}})
+
+
+def test_holdings_falls_back_to_cache_then_seed(tmp_path):
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "QQQ.json").write_text(json.dumps({"asof": "2026-12-02", "units": {"S": 1}}))
+    boom = lambda url: (_ for _ in ()).throw(RuntimeError("406 Not Acceptable"))  # noqa: E731
+    h = ep.holdings("QQQ", tmp_path, get=boom, seed_dir=seed)
+    assert h["stale"] and h["asof"] == "2026-12-02"
+    good = json.dumps({"effectiveDate": "2026-12-03", "holdings": [
+        {"ticker": f"T{i}", "units": i + 1, "securityTypeCode": "COM"} for i in range(60)]}).encode()
+    h = ep.holdings("QQQ", tmp_path, get=lambda url: good, seed_dir=seed)
+    assert not h["stale"] and len(h["units"]) == 60
+    h = ep.holdings("QQQ", tmp_path, get=boom, seed_dir=seed)      # 有了缓存就用缓存，不回种子
+    assert h["stale"] and h["asof"] == "2026-12-03"
+    tiny = json.dumps({"effectiveDate": "x", "holdings": []}).encode()
+    assert ep.holdings("QQQ", tmp_path, get=lambda url: tiny, seed_dir=seed)["stale"]   # 太少也不认
+    with pytest.raises(RuntimeError):
+        ep.holdings("SPY", tmp_path / "none", get=boom, seed_dir=tmp_path / "none")
+
+
+def test_seed_files_ship_with_repo():
+    for e in ep.SUPPORTED:
+        h = json.loads((ep.SEED_DIR / f"{e}.json").read_text(encoding="utf-8"))
+        assert h["asof"] and len(h["units"]) >= 100
+
+
+# ---- 日历年折算 ----
+
+def test_fye_early_month_counts_as_previous_month():
+    assert ep.fye(ts(2026, 1, 25)) == (2026, 1)
+    assert ep.fye(ts(2026, 2, 1)) == (2026, 1)
+    assert ep.fye(ts(2025, 12, 31)) == (2025, 12)
+    assert ep.fye(ts(2026, 1, 3)) == (2025, 12)
+    assert ep.fye(None) is None
+
+
+def test_cal_year_dec_jan_sep_and_currency():
+    dec = stock(100, 10, 12, ts(2025, 12, 31))
+    assert ep.cal_year(dec, 2027, "avg", FX) == (12, False)
+    assert ep.cal_year(dec, 2026, "avg", FX) == (10, False)
+    jan = stock(100, 9.6, 16.8, ts(2026, 1, 25), ttm=9.3)    # NVDA 型：FY0 到 2027-01
+    eps, ap = ep.cal_year(jan, 2027, "avg", FX)
+    assert eps == pytest.approx(9.6 / 12 + 16.8 * 11 / 12) and not ap
+    eps, ap = ep.cal_year(jan, 2026, "avg", FX)               # 要用到已报完的上一财年 ≈ TTM
+    assert eps == pytest.approx(9.3 / 12 + 9.6 * 11 / 12) and ap
+    sep = stock(100, 9.0, 12.0, ts(2026, 9, 26))              # AAPL 型
+    assert ep.cal_year(sep, 2027, "avg", FX)[0] == pytest.approx(9 * 0.75 + 12 * 0.25)
+    eur = stock(100, 10, 20, ts(2025, 12, 31), ccy="EUR")
+    assert ep.cal_year(eur, 2027, "avg", FX)[0] == pytest.approx(22)
+    assert ep.cal_year(stock(100, 1, 1, ts(2025, 12, 31), ccy="CNY"), 2027, "avg", FX) == (None, False)
+    assert ep.cal_year({"price": 1, "fye": ts(2025, 12, 31), "est": {}}, 2027, "avg", FX) == (None, False)
+
+
+def test_base_year_follows_december_companies():
+    data = {"A": stock(100, 1, 1, ts(2025, 12, 31)), "B": stock(100, 1, 1, ts(2026, 1, 25))}
+    assert ep.base_year({"A": 10, "B": 1000}, data) == 2026        # 只看 12 月结账的
+    data["C"] = stock(100, 1, 1, ts(2026, 12, 31))
+    assert ep.base_year({"A": 10, "C": 20}, data) == 2027
+
+
+# ---- 合成 ----
+
+def test_synth_is_total_cap_over_total_earnings():
+    data = {"A": stock(100, 4, 5, ts(2025, 12, 31)), "B": stock(50, 1, 2, ts(2025, 12, 31))}
+    r = ep.synth({"A": 10, "B": 40}, data, FX, 2027)
+    # 市值 1000 + 2000，盈利 50 + 80
+    assert r["pe"] == pytest.approx(3000 / 130)
+    assert r["cover"] == 1 and r["contrib"][0][0] == "B"
+    assert r["contrib"][0][1] == pytest.approx(80 / 130) and r["contrib"][0][2] == pytest.approx(2000 / 3000)
+
+
+def test_synth_refuses_thin_coverage_and_counts_losses():
+    data = {"A": stock(100, 4, 5, ts(2025, 12, 31)), "B": {"price": 100, "err": "429"}}
+    assert ep.synth({"A": 90, "B": 10}, data, FX, 2027) is None           # 覆盖 90% < 95%
+    data["B"] = stock(100, -1, -1, ts(2025, 12, 31))
+    r = ep.synth({"A": 90, "B": 10}, data, FX, 2027)
+    assert r["pe"] == pytest.approx(10000 / (450 - 10))                  # 亏损照算进分母
+
+
+def test_ttm_excludes_losers():
+    data = {"A": stock(100, 1, 1, 0, ttm=5), "B": stock(100, 1, 1, 0, ttm=-40)}
+    t = ep.ttm({"A": 1, "B": 1}, data)
+    assert t["pe"] == pytest.approx(20) and t["loss_w"] == pytest.approx(0.5)
+
+
+def _universe():
+    data = {f"S{i}": stock(100, 4, 5, ts(2025, 12, 31), ttm=4) for i in range(20)}
+    data["CYC"] = stock(100, 30, 40, ts(2025, 12, 31), ttm=10, lo=10, hi=80)   # 周期股：盈利占比远超市值
+    data["JAN"] = stock(100, 4, 5, ts(2026, 1, 25), ttm=4)
+    units = {t: 10 for t in data}
+    return units, data
+
+
+def test_build_row_shape_matches_pe_rank_rows():
+    units, data = _universe()
+    r = ep.build_row("QQQ", {"asof": "2026-12-02", "units": units, "stale": True}, data, FX,
+                     {"price": 500.0, "tpe": 25.0, "px_date": "2026-12-03"})
+    assert r["kind"] == "etf" and r["close"] == 500.0
+    assert r["fy_labels"] == ["CY2026(至2026-12)", "CY2027(至2027-12)"]
+    fw = r["fwd"]
+    assert fw["synthetic"] and fw["fy2_pe"] == pytest.approx(500 / fw["fy2_eps"])
+    assert fw["fy2_pe_lo"] < fw["fy2_pe"] < fw["fy2_pe_hi"]
+    assert r["gaap"]["etf"] and r["gaap"]["r10"] is None and "err" in r["op"]
+    assert r["yh"] == {"tpe": 25.0} and r["etf"]["stale"]
+    assert any("CYC 的盈利占比" in n for n in r["notes"])
+    assert "沿用之前的" in r["notes"][0]
+    json.dumps(r, allow_nan=False)
+    # 和个股一样能进手机的估值块
+    from app import ticker_card_service as tc
+    v = tc.valuation_from({"rows": [r]}, "QQQ")
+    assert v["fy2_pe"] == fw["fy2_pe"] and v["ttm_pe"] == r["gaap"]["pe"]
+
+
+def test_build_row_warns_on_old_holdings_and_skips_without_price():
+    units, data = _universe()
+    r = ep.build_row("SPY", {"asof": "2026-09-01", "units": units}, data, FX,
+                     {"price": 500.0, "px_date": "2026-12-03"})
+    assert any("持仓已是" in n for n in r["notes"])
+    assert "skip" in ep.build_row("SPY", {"asof": None, "units": units}, data, FX, {"price": None})
+
+
+# ---- 叠表 ----
+
+DOC = {"asof": "2026-12-03", "rows": [
+    {"ticker": "SPY", "kind": "etf", "etf": {}, "gaap": {"pe": 22.8}, "notes": ["合成说明"]}]}
+
+
+def test_overlay_replaces_skip_row_and_recomputes_skipped_line():
+    table = {"asof": "2026-12-03", "rows": [
+        {"ticker": "AAA", "gaap": {"pe": 30}},
+        {"ticker": "SPY", "kind": "etf", "skip": "ETF/指数：SEC 没有 EPS"},
+        {"ticker": "IDX", "kind": "index", "skip": "ETF/指数：SEC 没有 EPS"}],
+        "skipped": "未纳入：SPY、IDX（ETF/指数：SEC 没有 EPS）", "notes": ["AAA: x"]}
+    out = ep.overlay(table, DOC)
+    assert [r["ticker"] for r in out["rows"]] == ["AAA", "SPY", "IDX"]
+    assert out["rows"][1]["gaap"]["pe"] == 22.8
+    assert out["skipped"] == "未纳入：IDX（ETF/指数：SEC 没有 EPS）"
+    assert out["notes"] == ["AAA: x", "SPY: 合成说明"]
+    assert table["rows"][1].get("skip")                           # 不改原表
+    assert ep.overlay(table, None) is table
+    assert [r["ticker"] for r in ep.overlay({"rows": []}, DOC)["rows"]] == []
+    assert [r["ticker"] for r in ep.overlay({"rows": []}, DOC, add_missing=True)["rows"]] == ["SPY"]
+    assert ep.overlay(None, DOC, add_missing=True)["rows"][0]["ticker"] == "SPY"
+
+
+def test_api_pe_rank_and_mobile_see_synthetic_row(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import pe_rank_service, mobile_service as ms
+    (tmp_path / "pe_rank_2026-12-03.json").write_text(json.dumps({"asof": "2026-12-03", "rows": [
+        {"ticker": "SPY", "kind": "etf", "skip": "ETF/指数：SEC 没有 EPS"}], "notes": []}), encoding="utf-8")
+    units, data = _universe()
+    row = ep.build_row("SPY", {"asof": "2026-12-02", "units": units}, data, FX,
+                       {"price": 500.0, "tpe": 22.0, "px_date": "2026-12-03"})
+    (tmp_path / ep.OUT_FILE).write_text(json.dumps({"asof": "2026-12-03", "rows": [row]}), encoding="utf-8")
+    monkeypatch.setattr(pe_rank_service, "OUT_DIR", tmp_path)
+    from app.main import app
+    got = TestClient(app).get("/api/pe_rank").json()
+    spy = next(r for r in got["rows"] if r["ticker"] == "SPY")
+    assert "skip" not in spy and spy["fwd"]["fy2_pe"] == row["fwd"]["fy2_pe"]
+    sh = ms.Shared(scanner_dir=tmp_path, pe_dir=tmp_path)
+    v = ms.valuation(sh.pe, "SPY")
+    assert v["fy2_pe"] == row["fwd"]["fy2_pe"] and not v.get("missing")
+    assert not ms.pe_missing(sh.pe, "SPY")
+
+
+def test_daily_pe_rank_runs_etf_last_unless_switched_off(tmp_path, monkeypatch):
+    from valuation import pe_rank as pr
+    import etf_pe as ep_mod                     # pe_rank 里按 valuation/ 在 sys.path 上的名字导入
+    calls = []
+    monkeypatch.setattr(pr, "collect", lambda t, kind, email: {"ticker": t, "kind": kind, "skip": pr.ETF_SKIP})
+    monkeypatch.setattr(pr, "contact_email", lambda: "x@example.com")
+    monkeypatch.setattr(pr, "extra_tickers", lambda known: [])
+    monkeypatch.setattr(ep_mod, "run", lambda out: calls.append(out) or out / ep_mod.OUT_FILE)
+    wl = tmp_path / "w.toml"
+    wl.write_text('[tickers.SPY]' + chr(10) + 'kind = "etf"' + chr(10), encoding="utf-8")
+    base = ["pe_rank.py", "--watchlist", str(wl), "--out-dir", str(tmp_path)]
+    monkeypatch.setenv("PE_RANK_ETF", "1")
+    monkeypatch.setattr("sys.argv", base)
+    pr.main()
+    assert calls == [tmp_path]
+    monkeypatch.setattr("sys.argv", base + ["--no-etf"])
+    pr.main()
+    monkeypatch.setattr("sys.argv", base + ["--tickers", "SPY"])
+    pr.main()
+    assert calls == [tmp_path]                 # --no-etf、--tickers 都不跑

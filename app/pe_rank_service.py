@@ -37,6 +37,7 @@ _state: dict = {"status": "idle"}
 _bg_tasks: set = set()
 
 
+ETF_FILE = "etf_pe.json"        # 与 valuation/etf_pe.OUT_FILE 一致
 EXTRA_RESULT = re.compile(r"^pe_rank_extra_\d{4}-\d{2}-\d{2}\.json$")
 
 
@@ -102,9 +103,24 @@ async def pe_rank_latest():
     if f is None:
         raise edgar.EdgarError(404, "还没有结果——点「刷新」生成第一份（约 5 分钟）")
     try:
-        return json.loads(f.read_text(encoding="utf-8"))
+        table = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         raise edgar.EdgarError(503, "结果文件读取失败，稍后再试")
+    # SPY/QQQ：主表里是「ETF/指数：SEC 没有 EPS」，换成成分股合成的那行（valuation/etf_pe.py）
+    return etf_overlay(table, etf_doc(f.parent), add_missing=True)   # SPY 不在票单里也给出来
+
+
+def etf_doc(out_dir: Path | None = None) -> dict | None:
+    try:
+        return json.loads(((out_dir or OUT_DIR) / ETF_FILE).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def etf_overlay(table, doc, add_missing=False):
+    sys.path.insert(0, str(ROOT / "valuation"))
+    import etf_pe
+    return etf_pe.overlay(table, doc, add_missing)
 
 
 @router.get("/api/pe_rank/status")

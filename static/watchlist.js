@@ -130,7 +130,8 @@ function bandCells(m) {
   else if (!m.fresh) {
     pe.append(mark("†", `当前 TTM 窗口被剔（一次性畸变/亏损/近零），显示的是 ${m.date} 的末个有效点`));
   }
-  const why = ot ? "还原口径有效样本不足 250 天"
+  const why = m.etf ? "ETF：成分股合成，没有历史 EPS，不给分位"
+    : ot ? "还原口径有效样本不足 250 天"
     : m.thin ? `有效样本仅 ${m.days10} 天，不给分位` : "该窗口有效样本不足 250 天";
   // 斜纹叠在 background-image 上，底色只能写 background-color（background 简写会把斜纹清掉）
   const pct = (v, n) => v == null
@@ -152,8 +153,10 @@ function bandCells(m) {
 
 function fwdCells(fw, labels, rv) {
   fw = fw || {};
-  const eps = (k) => fw[`${k}_eps`] != null
-    ? `${fw[`${k}_n`]} 位分析师，一致预期 EPS ${fw[`${k}_eps`].toFixed(2)}` : null;
+  const eps = (k) => fw[`${k}_eps`] == null ? null
+    : fw.synthetic
+      ? `${fw[`${k}_n`]} 只成分股的一致预期按股数合成（按日历年折算），每股 EPS ${fw[`${k}_eps`].toFixed(2)}`
+      : `${fw[`${k}_n`]} 位分析师，一致预期 EPS ${fw[`${k}_eps`].toFixed(2)}`;
   const fy1 = el("td", { text: fmtPE(fw.fy1_pe), title: eps("fy1") });
   if (fw.fy1_suspect) {
     const f = fw.fy1_suspect;
@@ -182,6 +185,11 @@ function bodyRow(r) {
     text: r.ticker + " ", title: "在新标签页打开财务图表",
     attrs: { href: `/dashboard.html?ticker=${encodeURIComponent(r.ticker)}`,
              target: "_blank", rel: "noopener" } }, el("span", { text: "↗" })));
+  if (r.kind === "etf" && r.etf) {
+    const e = r.etf;
+    tk.append(mark("ᴱ", `成分股合成（持仓 ${e.holdings_asof || "?"}${e.stale ? "，今天没下载到" : ""}，`
+                        + `${e.n} 只）：PE = 总市值 ÷ 总盈利，各家财年折成日历年；没有历史分位。详见脚注`));
+  }
   const yh = r.yh || {};
   // 分组左边线按组画、不按列序号：一次性项那组会把三格合并成一格，序号就错位了
   const groups = [bandCells(r.gaap), bandCells(r.op), fwdCells(r.fwd, r.fy_labels, r.rev),

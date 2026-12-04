@@ -1,0 +1,512 @@
+# -*- coding: utf-8 -*-
+"""SPY / QQQ 的 PE：用成分股自下而上合成（SEC 没有 ETF 的 EPS，Yahoo 也不给 ETF 的一致预期）。
+
+用法:
+  python valuation/etf_pe.py [SPY,QQQ]        # 打印合成结果（不写文件）
+  python valuation/etf_pe.py --write          # 算全部、写 reports/pe_rank/etf_pe.json
+
+每日 pe_rank.py 跑完主表和额外的票之后调 run()（排在最后：600 只成分股的请求不拖主表）。
+结果是和个股同一形状的行；读表的地方（/api/pe_rank、手机接口）用 overlay() 叠到 ETF 那几行上，
+pe_rank 自己的主表文件不变。
+
+口径（2026-12-04 原型与 FactSet Earnings Insight 11/20 对照：S&P 500 日历 2026 / 2027
+自下而上 EPS 366.76 / 428.14，合成 362.9 / 422.9，差 1–2%）:
+  持仓 —— SPY：SSGA 每日持仓 xlsx 的 Shares Held；QQQ：Invesco 持仓接口的 units（含 ADR）。
+    两边都是 T−1（当天下载到的是前一交易日收盘的持仓）。用股数不用权重：权重按持仓日价格算，
+    股数 × 今天的价格才和今天的 EPS 同一天；股数只在调仓 / 申赎时变，晚一两天几乎无影响。
+    纳斯达克 100 是修正市值加权，不能按市值自己估权重（AAPL 会估成 13.5%，实际 8.6%）。
+    下载失败沿用上一次成功的（reports/pe_rank/etf_holdings_<ETF>.json），再没有就用仓库里的种子
+    （valuation/etf_seed/，2026-12-02 的持仓；Invesco 接口会间歇回 406），行里标出持仓日期。
+  PE = Σ 股数×价格 ÷ Σ 股数×EPS（总市值 ÷ 总盈利，FactSet 算指数 PE 的做法；亏损股照算进分母）。
+    ETF 每股 EPS = ETF 价格 ÷ PE。
+  日历年 —— 各家财年按截止月 m 折算：CY_Y = m/12 × FY(Y) + (1 − m/12) × FY(Y+1)，
+    FY(E) = 在 E 年 m 月结束的财年；用 Yahoo 的 0y / +1y 预期（均值、最低、最高）。
+    缺的那一年：已报完的上一财年用 Yahoo TTM（GAAP）顶，再下一年按下财年增速外推，
+    用到近似的权重记在 approx_w。所以「本财年」那列（较近的日历年）偏粗，以下一年为准。
+    两列取哪两个日历年：12 月结账的成分股（按市值）多数的 0y 落在哪年，就是那年和下一年——
+    和个股的「本财年 / 下财年」同步滚动。
+  区间 —— 每只成分股分别取分析师最低 / 最高预期再合成：等于假设所有公司同时最差 / 最好，偏宽。
+  TTM PE —— Yahoo trailingEps（GAAP），剔除 TTM 亏损的成分股（含亏损时 MSTR 这类按市值计价的
+    巨亏会把 QQQ 拉到 29，剔掉后和 Yahoo 的 ETF trailingPE 接近）。没有历史 EPS，不给分位。
+  币种 —— financialCurrency 不是美元的（ASML / CCEP / FER 欧元、PDD 人民币）按当日汇率换美元。
+  同一家公司的多类股（GOOG / GOOGL）用分析师多的那类的预期（GOOG 的 0y 只有 6 位，差 50%）。
+"""
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT_DIR = ROOT / "reports" / "pe_rank"
+UA = {"User-Agent": "Mozilla/5.0"}
+ET = ZoneInfo("America/New_York")
+
+SOURCES = {
+    "SPY": ("ssga", "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/"
+                    "etfs/us/holdings-daily-us-en-spy.xlsx"),
+    "QQQ": ("invesco", "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/QQQ/"
+                       "holdings/fund?idType=ticker&productType=ETF"),
+}
+SUPPORTED = frozenset(SOURCES)
+INDEX_NAME = {"SPY": "S&P 500", "QQQ": "纳斯达克 100"}
+SHARE_CLASSES = (("GOOG", "GOOGL"), ("FOX", "FOXA"), ("NWS", "NWSA"))   # 前者用后者的预期
+WORKERS = 3
+MIN_COVER = 0.95        # 覆盖不到这个比例（按市值）就不出数：多半是 Yahoo 那天大面积取不到
+
+
+# --------------------------------------------------------------------------
+# 持仓（纯函数解析 + 联网下载 + 失败沿用上一份）
+# --------------------------------------------------------------------------
+
+def _sym(t) -> str | None:
+    t = str(t or "").strip().upper().replace(".", "-").replace("/", "-")
+    return t if t and t[0].isalpha() and len(t) <= 6 and all(c.isalnum() or c == "-" for c in t) else None
+
+
+def parse_ssga(content: bytes) -> dict:
+    """SSGA 持仓 xlsx -> {"asof": "YYYY-MM-DD"|None, "units": {代码: 股数}}。现金和怪代码丢掉。"""
+    import openpyxl
+    ws = openpyxl.load_workbook(io.BytesIO(content), read_only=True).active
+    units, asof, started = {}, None, False
+    for r in ws.iter_rows(values_only=True):
+        if r and r[0] == "Holdings:" and isinstance(r[1], str) and "As of" in r[1]:
+            try:
+                asof = datetime.strptime(r[1].split("As of", 1)[1].strip(), "%d-%b-%Y").date().isoformat()
+            except ValueError:
+                pass
+        if r and r[0] == "Name":
+            started = True
+            continue
+        if not started or not r or len(r) < 7:
+            continue
+        t, n = _sym(r[1]), r[6]
+        if t and isinstance(n, (int, float)) and n > 0:
+            units[t] = units.get(t, 0) + float(n)
+    return {"asof": asof, "units": units}
+
+
+def parse_invesco(content: bytes) -> dict:
+    """Invesco 持仓 JSON -> 同上。只要普通股和 ADR（期货、现金不要）。"""
+    d = json.loads(content)
+    units = {}
+    for h in d.get("holdings") or []:
+        kind = h.get("securityTypeName") or ""
+        if h.get("securityTypeCode") != "COM" and "Depository" not in kind:
+            continue
+        t, n = _sym(h.get("ticker")), h.get("units")
+        if t and isinstance(n, (int, float)) and n > 0:
+            units[t] = units.get(t, 0) + float(n)
+    return {"asof": d.get("effectiveDate"), "units": units}
+
+
+PARSERS = {"ssga": parse_ssga, "invesco": parse_invesco}
+
+
+def _get(url: str) -> bytes:
+    import httpx
+    # Invesco 只认 Accept: application/json（带 */* 回 406）；SSGA 会先 302
+    hdr = {**UA, "Accept": "application/json"} if "invesco" in url else UA
+    r = httpx.get(url, headers=hdr, timeout=60, follow_redirects=True)
+    r.raise_for_status()
+    return r.content
+
+
+SEED_DIR = Path(__file__).resolve().parent / "etf_seed"
+STALE_HOLDINGS_DAYS = 45    # 持仓比这更旧就在脚注里警告（季度调仓之间最多约 13 周）
+
+
+def holdings(etf: str, out_dir: Path | None = None, get=_get, seed_dir: Path | None = None) -> dict:
+    """下载最新持仓；失败（Invesco 会间歇回 406）就读上一次成功的缓存，再没有就读仓库里的种子。
+
+    PE 只取决于成分股股数之间的比例，比例只在调仓时变（标普 / 纳指每季度第三个周五），
+    所以晚几天的持仓几乎没影响；行里标出持仓日期，太旧时脚注警告。"""
+    kind, url = SOURCES[etf]
+    cache = (out_dir or OUT_DIR) / f"etf_holdings_{etf}.json"
+    try:
+        h = PARSERS[kind](get(url))
+        if len(h["units"]) < 50:
+            raise ValueError(f"持仓只解析出 {len(h['units'])} 只")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_name(f".{cache.name}.tmp")
+        tmp.write_text(json.dumps(h), encoding="utf-8")
+        os.replace(tmp, cache)
+        return {**h, "stale": False}
+    except Exception as e:                                   # noqa: BLE001
+        for f in (cache, (seed_dir or SEED_DIR) / f"{etf}.json"):
+            if f.exists():
+                print(f"{etf} 持仓下载失败（{str(e)[:80]}），沿用 {f.name}", file=sys.stderr)
+                return {**json.loads(f.read_text(encoding="utf-8")), "stale": True}
+        raise RuntimeError(f"{etf} 持仓取不到：{e}") from e
+
+
+# --------------------------------------------------------------------------
+# 成分股的预期（联网）
+# --------------------------------------------------------------------------
+
+def _num(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(v) else v
+
+
+MODULES = ["earningsTrend", "price", "defaultKeyStatistics", "financialData"]
+
+
+def _raw(v):
+    """quoteSummary 的数：formatted=false 时是数，否则是 {"raw": ..}。"""
+    return _num(v.get("raw") if isinstance(v, dict) else v)
+
+
+def parse_summary(js: dict) -> dict:
+    """quoteSummary（MODULES）-> 一只成分股要的那几个数。纯函数。"""
+    res = ((js or {}).get("quoteSummary") or {}).get("result") or []
+    if not res:
+        raise ValueError("quoteSummary 没有结果")
+    r = res[0]
+    est = {}
+    for tr in (r.get("earningsTrend") or {}).get("trend") or []:
+        if tr.get("period") in ("0y", "+1y"):
+            e = tr.get("earningsEstimate") or {}
+            est[tr["period"]] = {k: _raw(e.get(k)) for k in ("avg", "low", "high", "numberOfAnalysts")}
+    ks, pr, fd = (r.get("defaultKeyStatistics") or {}), (r.get("price") or {}), (r.get("financialData") or {})
+    fye = _raw(ks.get("lastFiscalYearEnd"))
+    return {"est": est, "fye": int(fye) if fye else None,
+            "price": _raw(pr.get("regularMarketPrice")),
+            "trailing_eps": _raw(ks.get("trailingEps")),
+            "ccy": fd.get("financialCurrency") or "USD"}
+
+
+PAUSE = 0.3          # 每个请求之后歇一下：600 只、3 个并发约 2–3 分钟，别把同一 IP 的 pe_rank / scanner 拖进限流
+
+
+def fetch_one(t: str) -> tuple[str, dict]:
+    """一只成分股一个请求（quoteSummary 一次取四个模块）。被限流就退避重试。"""
+    import yfinance as yf
+    err = None
+    for attempt in range(4):
+        try:
+            js = yf.Ticker(t)._quote._fetch(MODULES)      # 内部接口；没了就走下面的两次请求
+            out = parse_summary(js)
+            time.sleep(PAUSE)
+            return t, out
+        except AttributeError:
+            return t, _fetch_two_calls(t)
+        except Exception as ex:                              # noqa: BLE001
+            err = str(ex).splitlines()[0][:120] if str(ex) else type(ex).__name__
+            time.sleep((20 if "Too Many" in err or "429" in err else 2) * (attempt + 1))
+    return t, {"err": err}
+
+
+def _fetch_two_calls(t: str) -> dict:
+    import yfinance as yf
+    tk = yf.Ticker(t)
+    e, i = tk.earnings_estimate, tk.info or {}
+    est = {}
+    if e is not None and not e.empty:
+        for p in ("0y", "+1y"):
+            if p in e.index:
+                est[p] = {k: _num(e.loc[p, k]) for k in ("avg", "low", "high", "numberOfAnalysts")}
+    return {"est": est, "fye": i.get("lastFiscalYearEnd"),
+            "price": _num(i.get("regularMarketPrice") or i.get("currentPrice")),
+            "trailing_eps": _num(i.get("trailingEps")), "ccy": i.get("financialCurrency") or "USD"}
+
+
+def fetch_all(tickers, fetch=fetch_one) -> dict:
+    with ThreadPoolExecutor(WORKERS) as ex:
+        data = dict(ex.map(fetch, sorted(set(tickers))))
+    for a, b in SHARE_CLASSES:      # 同一家公司的多类股：用分析师多的那类的预期
+        if a in data and b in data and (data[b].get("est") or {}).get("+1y"):
+            na = ((data[a].get("est") or {}).get("0y") or {}).get("numberOfAnalysts") or 0
+            nb = ((data[b].get("est") or {}).get("0y") or {}).get("numberOfAnalysts") or 0
+            if nb >= na:
+                data[a] = {**data[a], "est": data[b]["est"]}
+    return data
+
+
+def fx_rates(ccys) -> dict:
+    import yfinance as yf
+    fx = {"USD": 1.0}
+    for c in sorted(set(ccys) - {"USD", None}):
+        try:
+            fx[c] = float(yf.Ticker(f"{c}USD=X").history(period="5d")["Close"].dropna().iloc[-1])
+        except Exception as e:                               # noqa: BLE001
+            print(f"汇率 {c}USD 取不到，这些成分股不计入：{e}", file=sys.stderr)
+    return fx
+
+
+def etf_quote(etf: str) -> dict:
+    import yfinance as yf
+    i = yf.Ticker(etf).info or {}
+    ts = i.get("regularMarketTime")
+    return {"price": _num(i.get("regularMarketPrice")), "tpe": _num(i.get("trailingPE")),
+            "px_date": datetime.fromtimestamp(ts, ET).date().isoformat() if ts else None}
+
+
+# --------------------------------------------------------------------------
+# 合成（纯函数）
+# --------------------------------------------------------------------------
+
+def fye(ts) -> tuple[int, int] | None:
+    """lastFiscalYearEnd（秒）-> (年, 月)。月初 7 天内结账的算上个月（财年截止 2/1 的算 1 月）。"""
+    if not ts:
+        return None
+    dt = datetime.fromtimestamp(ts, timezone.utc)
+    y, m = dt.year, dt.month
+    if dt.day <= 7:
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    return y, m
+
+
+def cal_year(v: dict, Y: int, key: str, fx: dict) -> tuple[float | None, bool]:
+    """一只成分股日历年 Y 的 EPS（美元）-> (eps, 是否用了近似)。算不出回 (None, False)。"""
+    est, fe = v.get("est") or {}, fye(v.get("fye"))
+    k = fx.get(v.get("ccy") or "USD")
+    if fe is None or k is None or "0y" not in est or "+1y" not in est:
+        return None, False
+    f0, f1 = est["0y"].get(key), est["+1y"].get(key)
+    if f0 is None or f1 is None:
+        return None, False
+    yl, m = fe
+    E0 = yl + 1
+    fy = {E0: f0 * k, E0 + 1: f1 * k}
+    if v.get("trailing_eps") is not None:
+        fy[E0 - 1] = v["trailing_eps"]                 # 已报完的上一财年 ≈ TTM（Yahoo 已是美元）
+    fy[E0 + 2] = f1 * k * (f1 / f0) if f0 > 0 and f1 > 0 else f1 * k
+    need = [Y] if m == 12 else [Y, Y + 1]
+    if any(e not in fy for e in need):
+        return None, False
+    eps = fy[Y] if m == 12 else (m / 12) * fy[Y] + (1 - m / 12) * fy[Y + 1]
+    return eps, any(e in (E0 - 1, E0 + 2) for e in need)
+
+
+def base_year(units: dict, data: dict) -> int | None:
+    """两列取哪两个日历年：12 月结账成分股（按市值）多数的 0y 落在的那一年。"""
+    votes: dict[int, float] = {}
+    for t, u in units.items():
+        v = data.get(t) or {}
+        fe = fye(v.get("fye"))
+        if fe and fe[1] == 12 and v.get("price"):
+            votes[fe[0] + 1] = votes.get(fe[0] + 1, 0) + u * v["price"]
+    return max(votes, key=votes.get) if votes else None
+
+
+def synth(units: dict, data: dict, fx: dict, Y: int, key: str = "avg") -> dict | None:
+    """-> {pe, cover, approx_w, contrib: [(代码, 盈利占比, 市值占比)]}；覆盖不足 MIN_COVER 回 None。"""
+    caps = {t: u * data[t]["price"] for t, u in units.items()
+            if (data.get(t) or {}).get("price")}
+    total = sum(caps.values())
+    if not total:
+        return None
+    cap = earn = apx = 0.0
+    parts = {}
+    for t, c in caps.items():
+        eps, ap = cal_year(data[t], Y, key, fx)
+        if eps is None:
+            continue
+        e = units[t] * eps
+        cap += c
+        earn += e
+        parts[t] = e
+        if ap:
+            apx += c
+    if cap / total < MIN_COVER or earn <= 0:
+        return None
+    contrib = sorted(((t, e / earn, caps[t] / cap) for t, e in parts.items()), key=lambda x: -x[1])
+    return {"pe": cap / earn, "cover": cap / total, "approx_w": apx / cap, "contrib": contrib[:5]}
+
+
+def ttm(units: dict, data: dict) -> dict | None:
+    """TTM（GAAP，剔除亏损成分股）-> {pe, loss_w}。"""
+    caps = {t: u * data[t]["price"] for t, u in units.items() if (data.get(t) or {}).get("price")}
+    total = sum(caps.values())
+    cap = earn = 0.0
+    for t, c in caps.items():
+        e = data[t].get("trailing_eps")
+        if e is not None and e > 0:
+            cap += c
+            earn += units[t] * e
+    if not total or earn <= 0:
+        return None
+    return {"pe": cap / earn, "loss_w": 1 - cap / total}
+
+
+def build_row(etf: str, h: dict, data: dict, fx: dict, quote: dict) -> dict:
+    """持仓 + 成分股数据 + ETF 报价 -> pe_rank 的一行（形状同 pe_rank.collect）。纯函数。"""
+    units, close = h["units"], quote.get("price")
+    Y = base_year(units, data)
+    if close is None or Y is None:
+        return {"ticker": etf, "skip": "成分股合成失败：取不到 ETF 价格或成分股财年"}
+    res = {(y, k): synth(units, data, fx, y, k) for y in (Y, Y + 1) for k in ("avg", "low", "high")}
+    if res[(Y + 1, "avg")] is None:
+        return {"ticker": etf, "skip": "成分股合成失败：成分股预期覆盖不足"}
+
+    def eps(y, k):
+        r = res[(y, k)]
+        return close / r["pe"] if r else None
+
+    cons = {}
+    for slot, y in (("fy1", Y), ("fy2", Y + 1)):
+        if res[(y, "avg")]:
+            cons[slot] = {"avg": eps(y, "avg"), "low": eps(y, "low"), "high": eps(y, "high"),
+                          "n": len(units)}
+    t = ttm(units, data)
+    main = res[(Y + 1, "avg")]
+    big = [f"{s} 占盈利 {e:.0%}（市值 {w:.1%}）" for s, e, w in main["contrib"][:3]]
+    odd = [s for s, e, w in main["contrib"] if e >= 0.05 and e >= 2 * w]
+    notes = [f"{INDEX_NAME[etf]} 成分股合成：持仓 {h.get('asof') or '?'}"
+             + ("（今天没下载到，沿用之前的）" if h.get("stale") else "")
+             + f"，{len(units)} 只，覆盖市值 {main['cover']:.1%}；CY{Y + 1} 盈利最大的：" + "、".join(big)]
+    age = _days(h.get("asof"), quote.get("px_date"))
+    if age is not None and age > STALE_HOLDINGS_DAYS:
+        notes.append(f"⚠ 持仓已是 {age} 天前的，中间可能调过仓：成分股和比例可能不准")
+    if odd:
+        notes.append(f"{'、'.join(odd)} 的盈利占比是市值占比的 2 倍以上，合成 PE 被它们明显拉低"
+                     "（周期股的高峰预期要打折看）")
+    fy1 = res[(Y, "avg")]
+    if fy1 and fy1["approx_w"] > 0.2:
+        notes.append(f"CY{Y} 有 {fy1['approx_w']:.0%} 的市值用了近似（财年错位、缺的月份用 TTM 顶），"
+                     f"以 CY{Y + 1} 为准")
+    if t and t["loss_w"] > 0.005:
+        notes.append(f"TTM PE 剔除了 TTM 亏损的成分股（占市值 {t['loss_w']:.1%}）")
+    return {
+        "ticker": etf, "kind": "etf", "close": close, "px_date": quote.get("px_date"),
+        "notes": notes,
+        "gaap": ({"pe": t["pe"], "fresh": True, "date": quote.get("px_date"), "thin": False,
+                  "r10": None, "r5": None, "r3": None, "p3": None, "etf": True}
+                 if t else {"err": "成分股合成：TTM 盈利取不到"}),
+        "op": {"err": "ETF：成分股合成，没有营业线口径"},
+        "fwd": {**_forward(close, cons), "synthetic": True},
+        "rev": {"err": "ETF 不适用"},
+        "fy_labels": [f"CY{Y}(至{Y}-12)", f"CY{Y + 1}(至{Y + 1}-12)"],
+        "yh": {"tpe": quote.get("tpe")},
+        "etf": {"holdings_asof": h.get("asof"), "stale": bool(h.get("stale")), "n": len(units),
+                "cover": main["cover"], "approx_w": main["approx_w"],
+                "contrib": [{"ticker": s, "earn": e, "weight": w} for s, e, w in main["contrib"]]},
+    }
+
+
+def _days(a, b):
+    try:
+        return (date.fromisoformat(b) - date.fromisoformat(a)).days
+    except (TypeError, ValueError):
+        return None
+
+
+def _forward(close, cons):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from pe_rank import forward               # 和个股同一个函数：区间方向、≤0 记亏损都一致
+    return forward(close, cons)
+
+
+# --------------------------------------------------------------------------
+# 入口：每天跑一次写 etf_pe.json；读表的地方用 overlay() 把它叠到 ETF 那几行上
+# --------------------------------------------------------------------------
+
+OUT_FILE = "etf_pe.json"
+
+
+def compute(etfs=None, out_dir: Path | None = None) -> dict[str, dict]:
+    """算这些 ETF（默认全部 SUPPORTED）。成分股并集只取一遍（SPY 和 QQQ 大半重叠）。"""
+    etfs = [e for e in (etfs or sorted(SUPPORTED)) if e in SUPPORTED]
+    out, hs = {}, {}
+    for e in etfs:
+        try:
+            hs[e] = holdings(e, out_dir)
+        except Exception as ex:                              # noqa: BLE001
+            out[e] = {"ticker": e, "skip": f"成分股合成失败：{str(ex)[:100]}"}
+    if hs:
+        data = fetch_all(set().union(*(h["units"] for h in hs.values())))
+        fx = fx_rates(v.get("ccy") for v in data.values() if "err" not in v)
+        for e, h in hs.items():
+            try:
+                out[e] = build_row(e, h, data, fx, etf_quote(e))
+            except Exception as ex:                          # noqa: BLE001
+                out[e] = {"ticker": e, "skip": f"成分股合成失败：{str(ex)[:100]}"}
+    return out
+
+
+def run(out_dir: Path | None = None) -> Path | None:
+    """算全部 SUPPORTED，写 reports/pe_rank/etf_pe.json（原子写）。一只都没算出来就不写，
+    读表的地方继续用上一份（行里有自己的日期）。"""
+    out_dir = out_dir or OUT_DIR
+    res = compute(out_dir=out_dir)
+    good = {e: r for e, r in res.items() if "skip" not in r}
+    for e, r in res.items():
+        if "skip" in r:
+            print(f"{e}: {r['skip']}", file=sys.stderr)
+    if not good:
+        return None
+    asof = max((r.get("px_date") or "") for r in good.values()) or date.today().isoformat()
+    doc = {"asof": asof, "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+           "rows": [{**r, "asof": r.get("px_date") or asof} for r in good.values()]}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / OUT_FILE
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def load(out_dir: Path | None = None) -> dict | None:
+    f = (out_dir or OUT_DIR) / OUT_FILE
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def overlay(table: dict | None, etf_doc: dict | None, add_missing: bool = False) -> dict | None:
+    """把 etf_pe.json 的行叠到 PE 表上：表里同代码的行（多半是「ETF/指数：SEC 没有 EPS」的 skip 行）
+    换成合成的那行。add_missing=True 时表里没有的也加进去（手机：用户自己加的 SPY）。纯函数。"""
+    if not etf_doc or not etf_doc.get("rows"):
+        return table
+    by = {r["ticker"]: r for r in etf_doc["rows"]}
+    if table is None:
+        return {"asof": etf_doc.get("asof"), "rows": list(by.values())} if add_missing else None
+    rows = [by.get(r.get("ticker"), r) for r in table.get("rows", [])]
+    if add_missing:
+        have = {r.get("ticker") for r in rows}
+        rows = [r for t, r in by.items() if t not in have] + rows    # 基准 ETF 放最前面
+    out = {**table, "rows": rows}
+    if "skipped" in table:      # 表下那行「未纳入」是按 skip 行生成的，叠完要重算
+        groups = {}
+        for r in rows:
+            if "skip" in r:
+                groups.setdefault(r["skip"], []).append(r["ticker"])
+        out["skipped"] = ("未纳入：" + "；".join(f"{'、'.join(ts)}（{why}）" for why, ts in groups.items())
+                          if groups else None)
+    notes = [f"{r['ticker']}: {n}" for r in rows if r.get("kind") == "etf" and "etf" in r for n in r.get("notes", [])]
+    if notes:
+        out["notes"] = [n for n in table.get("notes", []) if not any(n.startswith(f"{t}: ") for t in by)] + notes
+    return out
+
+
+if __name__ == "__main__":
+    for s_ in (sys.stdout, sys.stderr):
+        s_.reconfigure(encoding="utf-8", errors="replace")
+    t0 = time.time()
+    if len(sys.argv) > 1 and sys.argv[1] == "--write":
+        print(run() or "一只都没算出来，没写文件")
+        sys.exit(0)
+    etfs = sys.argv[1].upper().split(",") if len(sys.argv) > 1 else None
+    for e, r in compute(etfs).items():
+        if "skip" in r:
+            print(e, r["skip"])
+            continue
+        fw, g = r["fwd"], r["gaap"]
+        print(f"{e} {r['close']}  TTM {g.get('pe') or 0:.1f}  {r['fy_labels'][0]} {fw.get('fy1_pe') or 0:.1f} "
+              f"(EPS {fw.get('fy1_eps') or 0:.2f})  {r['fy_labels'][1]} {fw.get('fy2_pe') or 0:.1f} "
+              f"(EPS {fw.get('fy2_eps') or 0:.2f}, PE {fw.get('fy2_pe_lo') or 0:.1f}–{fw.get('fy2_pe_hi') or 0:.1f})")
+        for n in r["notes"]:
+            print("   ", n)
+    print(f"{time.time() - t0:.0f}s", file=sys.stderr)
