@@ -29,6 +29,7 @@ URLS = (
 )
 TTL = 24 * 3600
 FETCH_TIMEOUT = 30.0
+MIN_ROWS = 1000         # 一份目录少于这么多只就当坏了（半截文件、改了格式），不用它
 # 证券名后面常挂着类别说明，显示时去掉
 _SUFFIXES = (" - Common Stock", " - Class A Common Stock", " - Class B Common Stock",
              " - Class C Capital Stock", " - American Depositary Shares", " Common Stock",
@@ -77,9 +78,12 @@ async def _load() -> None:
         for url in URLS:
             r = await client.get(url)
             r.raise_for_status()
-            table.update(parse(r.text))
-    if len(table) < 1000:               # 半截文件、改了格式：别拿它顶掉好的旧表
-        raise ValueError(f"代码目录只解析出 {len(table)} 只")
+            part = parse(r.text)
+            # 每份单独查（两份平时都有五千只以上）：一份改了格式、另一份正常时，
+            # 合起来照样过千，会拿半张表顶掉好的旧表
+            if len(part) < MIN_ROWS:
+                raise ValueError(f"{url.rsplit('/', 1)[-1]} 只解析出 {len(part)} 只")
+            table.update(part)
     _cache["map"], _cache["ts"] = table, time.time()
 
 

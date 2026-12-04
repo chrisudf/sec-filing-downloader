@@ -84,6 +84,47 @@ def test_ensure_slow_download_is_not_cancelled(monkeypatch):
     asyncio.run(run())
 
 
+def _fake_http(monkeypatch, texts):
+    class R:
+        def __init__(self, text):
+            self.text = text
+
+        def raise_for_status(self):
+            pass
+
+    class C:
+        def __init__(self, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url):
+            return R(texts[url.rsplit("/", 1)[-1]])
+    monkeypatch.setattr(symbol_dir.httpx, "AsyncClient", C)
+
+
+def _big(header, row, n):
+    return "\n".join([header] + [row.format(i=i) for i in range(n)]) + "\n"
+
+
+def test_each_directory_is_checked_on_its_own(monkeypatch):
+    """一份正常、一份改了格式（解析成空）：合起来过千也不能用，旧表留着。"""
+    monkeypatch.setitem(symbol_dir._cache, "map", {"OLD": {"name": "old", "etf": False}})
+    good = _big(NASDAQ.splitlines()[0], "S{i}|Name {i}|G|N|N|100|N|N", 6000)
+    _fake_http(monkeypatch, {"nasdaqlisted.txt": good, "otherlisted.txt": "new|layout\n1|2\n"})
+    with pytest.raises(ValueError, match="otherlisted.txt"):
+        asyncio.run(symbol_dir._load())
+    assert symbol_dir.lookup("OLD")
+    other = _big(OTHER.splitlines()[0], "O{i}|Other {i}|N|O{i}|N|100|N|O{i}", 1500)
+    _fake_http(monkeypatch, {"nasdaqlisted.txt": good, "otherlisted.txt": other})
+    asyncio.run(symbol_dir._load())
+    assert symbol_dir.lookup("O7")["name"] == "Other 7" and symbol_dir.lookup("OLD") is None
+
+
 def test_half_file_does_not_replace_good_table(monkeypatch):
     class R:
         text = NASDAQ
