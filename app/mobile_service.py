@@ -11,6 +11,7 @@
     GET    /api/m/ticker/{ticker}       个股卡片
     GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
     GET    /api/m/quotes?tickers=A,B    实时报价（经服务器向 Yahoo 取，缓存 15 秒；见 mobile_quotes）
+    GET    /api/m/chart/{ticker}?range=1Y  价格走势：日线收盘 + 20/200 日线（3M/6M/1Y/5Y；见 mobile_chart）
     WS     /api/m/stream                推送报价：有成交就推，每秒最多一次（协议见 mobile_stream）
     GET    /api/m/company/{ticker}      加票前查一下：SEC 的代码表里有没有、公司叫什么
     GET    /api/m/scan-tickers          给 watchlist-scanner 用：用户们加的、默认名单以外的票
@@ -67,7 +68,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from . import edgar, financials_service, insider_service, mobile_store as store
-from . import mobile_limit, mobile_logo, mobile_quotes, mobile_stream, offering_service
+from . import mobile_chart, mobile_limit, mobile_logo, mobile_quotes, mobile_stream, offering_service
 from . import pe_ondemand, pe_rank_service
 from . import segments_service, symbol_dir
 from . import ticker_card_service as tc
@@ -1048,6 +1049,16 @@ async def quotes(tickers: str = Query(..., max_length=1000), user: dict = Depend
     """自选页每 15 秒左右来取一次。代码用逗号隔开，最多 MAX_TICKERS 只；取不到的回 null。"""
     wanted = quote_tickers(tickers.split(","))
     return {"quotes": await mobile_quotes.get_quotes(wanted), "source": "yahoo"}
+
+
+@router.get("/chart/{ticker}")
+async def chart(ticker: str, range: str = Query(mobile_chart.DEFAULT_RANGE, pattern="^(3M|6M|1Y|5Y)$"),
+                user: dict = Depends(current_user)):
+    """个股页的价格走势图。取不到（代码不对、上游不通）回 502，app 显示一句话。"""
+    data = await mobile_chart.get_chart(validate_ticker(ticker), range)
+    if data is None:
+        raise edgar.EdgarError(502, "暂时取不到价格历史")
+    return data
 
 
 def quote_tickers(raw: list) -> list[str]:
