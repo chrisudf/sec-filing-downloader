@@ -695,6 +695,10 @@ def test_growth_flag_uses_clean_rank_and_thresholds():
     assert pr.growth_flag(row) == {"growth": 0.9, "rank": 4.0}
     row["px_date"] = "2026-12-05"
     assert pr.growth_flag(row) is None
+    # collect() 里 px_date 是 date 对象（12/05 线上 NVDA 因此漏标 ⇡）
+    from datetime import date
+    row["px_date"] = date(2026, 12, 4)
+    assert pr.growth_flag(row) == {"growth": 0.9, "rank": 4.0}
     assert pr.growth_flag({"gaap": {"err": "x"}, "fwd": {"growth": 0.9}}) is None
 
 
