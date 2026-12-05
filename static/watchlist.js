@@ -81,10 +81,11 @@ function setStatus(msg, kind = "") {
 // ---- 表格 ----
 const GROUPS = [
   ["TTM · GAAP P/E", 5, "Trailing P/E：收盘 ÷ 过去四个季度已公告的 GAAP 稀释 EPS"],
-  ["营业利润 · P/NOPAT", 5, "P/NOPAT（price-to-NOPAT）：市值 ÷ 税后营业利润（营业利润 × (1−21%)）。"
+  ["营业线", 1, "P/NOPAT（price-to-NOPAT）：市值 ÷ 税后营业利润（营业利润 × (1−21%)）。"
     + "营业线以下的一次性项目（投资重估、利息）影响不到它。绝对值不能和 GAAP P/E 直接比，"
-    + "看它在自己历史里的分位"],
-  ["前瞻 · 一致预期", 5, "收盘 ÷ yfinance 分析师一致预期 EPS（通常是调整后口径，与 GAAP 不同）"],
+    + "分位在悬停里；和 GAAP 的 10 年分位差 ≥20 个百分点时标 ≠"],
+  ["前瞻 · 一致预期", 6, "收盘 ÷ yfinance 分析师一致预期 EPS（通常是调整后口径，与 GAAP 不同）"],
+  ["P/S", 1, "市值 ÷ 过去四个季度营收（SEC XBRL）。亏损股 PE 全空时主要看它；10/5/3 年分位在悬停里"],
   ["Yahoo", 1, "Yahoo 自己的 trailingPE（GAAP TTM，一次性项全在里面），供和左边 TTM 原值对账"],
 ];
 const winTitle = (n) => `当前 PE 在近 ${n} 年有效交易日里的分位。P7 = 约 7% 的日子 PE 比现在低`;
@@ -92,16 +93,22 @@ const P3_TITLE = "近 3 年的 PE 分布：10% 的交易日低于第一个数，
                + "90% 低于第三个数";
 const BAND_SUBS = [["PE"], ["10y", winTitle(10)], ["5y", winTitle(5)], ["3y", winTitle(3)],
                    ["近3年 P10/50/90", P3_TITLE]];
-const SUBS = [...BAND_SUBS, ...BAND_SUBS,
-              ["本财年", "收盘 ÷ 本财年一致预期 EPS"],
+const SUBS = [...BAND_SUBS,
+              ["P/NOPAT", "营业线 PE；悬停看 10/5/3 年分位和近 3 年带"],
+              ["未来12个月", "收盘 ÷ 未来 12 个月 EPS = 本财年与下财年一致预期按剩余月份加权"
+                + "（FactSet forward 12M 同口径）。各家财年截止月份不同，这一列才能横比；"
+                + "本财年 PE 在悬停里"],
               ["下财年", "收盘 ÷ 下财年一致预期 EPS——Yahoo 的 forwardPE 就是这个，不是未来 12 个月"],
               ["下财年区间", "收盘 ÷ 最高预期 … 收盘 ÷ 最低预期"],
+              ["EPS 增速", "下财年 ÷ 本财年一致预期 − 1（两期都为正才算）。负数 = 预期盈利下降，"
+                + "常见原因是本财年含一次性收益"],
               ["下财年修正 30天", "近 30 天上调 / 下调下财年 EPS 预期的分析师家数 · 一致预期较 30 天前"
                 + "（亏损股报绝对值）。只做展示，未经回测"],
               ["下财年止"],
+              ["P/S", "市值 ÷ TTM 营收"],
               ["tPE", "Yahoo 的 trailingPE = 现价 ÷ Yahoo 的 GAAP TTM EPS。和左边 TTM 原值（悬停 ⚠ 可见）"
                 + "差很多，说明 TTM 里有一次性项，比如 GOOG 17.5 含 2026 上半年的持股重估收益"]];
-const GSTART = new Set([0, 5, 10, 15]);     // 每组第一列画左边线
+const GSTART = new Set([0, 5, 6, 12, 13]);     // 每组第一列画左边线
 
 function head() {
   const r1 = el("tr", {}, el("th", { text: "票", cls: "tk", attrs: { rowspan: 2 } }),
@@ -114,7 +121,7 @@ function head() {
   return el("thead", {}, r1, r2);
 }
 
-function bandCells(m) {
+function bandCells(m, hg) {
   if (m.err) {
     return [el("td", { text: "n/a", cls: "na", title: m.err }),
             ...[0, 1, 2, 3].map(() => el("td", { text: "—", cls: "na" }))];
@@ -130,6 +137,9 @@ function bandCells(m) {
   else if (!m.fresh) {
     pe.append(mark("†", `当前 TTM 窗口被剔（一次性畸变/亏损/近零），显示的是 ${m.date} 的末个有效点`));
   }
+  if (hg) pe.append(mark("⇡", `下财年 EPS 预期增长 ${Math.round(hg.growth * 100)}%：盈利涨得比股价快，`
+                              + `TTM 分位 P${Math.round(hg.rank)} 主要来自分母变大，不等于历史级别的便宜。`
+                              + "看未来 12 个月 / 下财年 PE"));
   const why = m.etf ? "ETF：成分股合成，没有历史 EPS，不给分位"
     : ot ? "还原口径有效样本不足 250 天"
     : m.thin ? `有效样本仅 ${m.days10} 天，不给分位` : "该窗口有效样本不足 250 天";
@@ -148,7 +158,53 @@ function bandCells(m) {
                + `一半低于 ${mid}x，90% 低于 ${hi}x` }
     : { text: "—", cls: "na" });
   const r = ot ? est : m;
-  return [pe, pct(r.r10, 10), pct(r.r5, 5), pct(r.r3, 3), band];
+  return [pe, ...pctRun([[r.r10, 10], [r.r5, 5], [r.r3, 3]], pct), band];
+}
+
+// 相邻窗口分位一样（多半是历史不够长：SOFI/HOOD 盈利不到 5 年，10y/5y/3y 是同一段样本）时合成一格，
+// 不重复摆三个一样的数。缺值不合并（各自的原因可能不同）
+function pctRun(items, pct) {
+  const out = [];
+  for (let i = 0; i < items.length;) {
+    const [v, n] = items[i];
+    let j = i + 1;
+    while (v != null && j < items.length && items[j][0] != null
+           && Math.round(items[j][0]) === Math.round(v)) j++;
+    const td = pct(v, n);
+    if (j - i > 1) {
+      td.setAttribute("colspan", j - i);
+      td.title = `近 ${items.slice(i, j).map((x) => x[1]).join(" / ")} 年的分位都是 P${Math.round(v)}`
+               + `（历史不够长时几个窗口是同一段样本；也可能就是处在每个窗口的同一位置）：`
+               + `约 ${Math.round(v)}% 的有效交易日 PE 比现在低`;
+    }
+    out.push(td);
+    i = j;
+  }
+  return out;
+}
+
+// 营业线 PE 合成一格：分位进悬停；和 GAAP（还原口径优先）的 10 年分位差 ≥ OP_DIVERGE 标 ≠
+const OP_DIVERGE = 20;
+function opCell(r) {
+  const o = r.op || {};
+  if (o.err) return el("td", { text: "n/a", cls: "na", title: o.err });
+  const p = (v) => v == null ? "—" : `P${Math.round(v)}`;
+  const b = o.p3 ? ` · 近 3 年 ${[o.p3["10"], o.p3["50"], o.p3["90"]].map(Math.round).join(" / ")}` : "";
+  const td = el("td", { text: fmtPE(o.pe),
+                        title: `营业线分位 10y ${p(o.r10)} / 5y ${p(o.r5)} / 3y ${p(o.r3)}${b}` });
+  const g = r.gaap || {};
+  const gr = g.onetime ? (g.onetime.clean || {}).r10 : g.r10;
+  if (o.r10 != null && gr != null && Math.abs(o.r10 - gr) >= OP_DIVERGE) {
+    td.append(mark("≠", `营业线 10 年分位 ${p(o.r10)}，GAAP ${p(gr)}：差 ${Math.round(Math.abs(o.r10 - gr))} `
+                        + "个百分点。营业线以下的项目（利息、投资收益、税）在拉开两者，看哪个更代表常态"));
+  }
+  return td;
+}
+
+function psCell(m) {
+  if (!m || m.err) return el("td", { text: "—", cls: "na", title: (m && m.err) || "旧结果没有这一项" });
+  const p = (v) => v == null ? "—" : `P${Math.round(v)}`;
+  return el("td", { text: fmtPE(m.pe), title: `P/S 分位 10y ${p(m.r10)} / 5y ${p(m.r5)} / 3y ${p(m.r3)}` });
 }
 
 function fwdCells(fw, labels, rv) {
@@ -157,12 +213,22 @@ function fwdCells(fw, labels, rv) {
     : fw.synthetic
       ? `${fw[`${k}_n`]} 只成分股的一致预期按股数合成（按日历年折算），每股 EPS ${fw[`${k}_eps`].toFixed(2)}`
       : `${fw[`${k}_n`]} 位分析师，一致预期 EPS ${fw[`${k}_eps`].toFixed(2)}`;
-  const fy1 = el("td", { text: fmtPE(fw.fy1_pe), title: eps("fy1") });
-  if (fw.fy1_suspect) {
+  const w = fw.ntm_w1;
+  const ntm = el("td", { text: fmtPE(fw.ntm_pe), title: w == null
+    ? "旧结果没有这一项，或缺财年截止日"
+    : `未来 12 个月 EPS ${fw.ntm_eps.toFixed(2)} = ${Math.round(w * 100)}% × 本财年 + `
+      + `${Math.round((1 - w) * 100)}% × 下财年。本财年 PE ${fmtPE(fw.fy1_pe)}（${eps("fy1") || "—"}）` });
+  if (fw.fy1_suspect && w > 0) {      // w = 0 时 NTM 就是下财年，不含可疑的本财年预期
     const f = fw.fy1_suspect;
-    fy1.append(mark("⚠", `本财年一致预期 90 天内 ${pctPct(f.j0)}、下财年仅 ${pctPct(f.j1)}——`
-                          + "疑似一次性收益进了预期，本财年 PE 偏低不可信，看下财年"));
+    ntm.append(mark("⚠", `本财年一致预期 90 天内 ${pctPct(f.j0)}、下财年仅 ${pctPct(f.j1)}——`
+                          + "疑似一次性收益进了预期，混了本财年的 NTM PE 偏低不可信，看下财年"));
   }
+  const g = fw.growth;
+  const growth = el("td", g == null
+    ? { text: "—", cls: "na", title: "本财年或下财年预期不为正，增速没有意义" }
+    : { text: `${g >= 0 ? "+" : "−"}${Math.abs(Math.round(g * 100))}%`,
+        attrs: g < 0 ? { style: "color: var(--err)" } : {},
+        title: "下财年 ÷ 本财年一致预期 EPS − 1" });
   let rng = "—";
   if (fw.fy2_pe_lo !== undefined) {
     rng = `${fmtNum(fw.fy2_pe_lo)}–${fw.fy2_low_nonpos ? "含亏损" : fmtNum(fw.fy2_pe_hi)}`;
@@ -175,9 +241,9 @@ function fwdCells(fw, labels, rv) {
   const rev = el("td", rv && !rv.err
     ? { text: revText(rv), title: "近 30 天上调 / 下调下财年 EPS 预期的分析师家数 · 一致预期较 30 天前" }
     : { text: "—", cls: "na", title: (rv && rv.err) || "ETF / 无覆盖 / 旧结果没有这一项" });
-  return [fy1, fy2,
+  return [ntm, fy2,
           el("td", { text: rng, title: "收盘 ÷ 最高预期 … 收盘 ÷ 最低预期" }),
-          rev, el("td", { text: (labels && labels[1]) || "—" })];
+          growth, rev, el("td", { text: (labels && labels[1]) || "—" })];
 }
 
 function bodyRow(r) {
@@ -192,7 +258,8 @@ function bodyRow(r) {
   }
   const yh = r.yh || {};
   // 分组左边线按组画、不按列序号：一次性项那组会把三格合并成一格，序号就错位了
-  const groups = [bandCells(r.gaap), bandCells(r.op), fwdCells(r.fwd, r.fy_labels, r.rev),
+  const groups = [bandCells(r.gaap, (r.fwd || {}).hg_low), [opCell(r)],
+                  fwdCells(r.fwd, r.fy_labels, r.rev), [psCell(r.ps)],
                   [el("td", { text: fmtNum(yh.tpe) })]];
   groups.forEach((g) => g[0].classList.add("gstart"));
   return el("tr", {}, tk, el("td", { text: r.close == null ? "—" : r.close.toFixed(2) }),

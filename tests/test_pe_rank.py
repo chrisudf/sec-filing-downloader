@@ -104,7 +104,7 @@ def test_forward_loss_and_nan():
     assert pr._fwd_cells(fw)[2] == "—–—"
     # 分母趋零：RKLB 实测 70.31 ÷ 0.02 = 3515x
     fw = pr.forward(70.31, {"fy2": {"avg": 0.02, "low": -0.3, "high": 0.02, "n": 9}})
-    assert pr._fwd_cells(fw)[1:] == [">999x", ">999–含亏损"]
+    assert pr._fwd_cells(fw)[1:] == [">999x", ">999–含亏损", "—"]
 
 
 def test_last_close_skips_unsettled_nan_row():
@@ -180,12 +180,14 @@ def _trend(a0, c0, a1, c1):
 
 
 def test_one_time_flag_marks_only_fy1_cell():
+    from datetime import date
     # AMZN 2026-08 实测：0y 8.57→12.11（+41%），+1y 只 +5.5%
     flag = pr.one_time_flag(_trend(8.57, 12.11, 9.90, 10.45))
     assert round(flag["j0"], 2) == 0.41 and round(flag["j1"], 3) == 0.056
     assert "+41%" in pr.one_time_note(flag)
     fw = dict(pr.forward(249.27, {"fy1": {"avg": 12.87, "low": 9, "high": 15, "n": 50},
-                                  "fy2": {"avg": 10.47, "low": 8.69, "high": 15.04, "n": 50}}),
+                                  "fy2": {"avg": 10.47, "low": 8.69, "high": 15.04, "n": 50}},
+                         date(2026, 12, 31), date(2026, 8, 15)),
               fy1_suspect=flag)
     cells = pr._fwd_cells(fw)
     assert cells[0].endswith("⚠") and "⚠" not in cells[1] + cells[2]
@@ -197,9 +199,11 @@ def test_one_time_flag_marks_only_fy1_cell():
 def test_fy1_suspect_reaches_csv_and_table():
     flag = {"j0": 0.48, "j1": 0.05}
     r = _row()
-    r["fwd"] = dict(r["fwd"], fy1_pe=19.4, fy1_suspect=flag)
+    r["fwd"] = dict(r["fwd"], ntm_pe=19.4, ntm_w1=0.3, fy1_suspect=flag)
     text, _ = pr.render([r], "2026-09-24")
-    assert "19.4x⚠" in text
+    assert "19.4x⚠" in text           # NTM 混了本财年预期，⚠ 跟着标在 NTM 格
+    r["fwd"]["ntm_w1"] = 0.0          # 权重 0 = NTM 就是下财年，不标
+    assert "19.4x⚠" not in pr.render([r], "2026-09-24")[0]
     assert pr.csv_rows([r])[0]["fy1_suspect"] is True
     assert pr.csv_rows([_row()])[0]["fy1_suspect"] is False
 
@@ -554,7 +558,7 @@ def test_revision_mark_and_one_time_flag_independent():
     """⚠ 标本财年格（一次性收益进了本财年预期）、↓ 标下财年格（分母在被下修）：同一行可同时出现，
     各自一条脚注，互不覆盖。"""
     r = _row()
-    r["fwd"] = dict(r["fwd"], fy1_pe=19.4, fy1_suspect={"j0": 0.48, "j1": 0.05})
+    r["fwd"] = dict(r["fwd"], ntm_pe=19.4, ntm_w1=0.3, fy1_suspect={"j0": 0.48, "j1": 0.05})
     r["notes"].append(pr.one_time_note(r["fwd"]["fy1_suspect"]))
     pr.apply_revisions(r, _rev(3, 12, 15.20, 15.68))
     cells = pr._fwd_cells(r["fwd"])
@@ -639,3 +643,86 @@ def test_consensus_in_usd_passthrough_and_refusals():
     assert cons is None and "EUR" in why
     cons, _, why = pr.consensus_in_usd({"gaap": {"err": "x"}}, CONS_EUR, None, foreign=True)
     assert cons is None and "币种" in why
+
+
+# ---- 未来 12 个月 PE / EPS 增速 / 高成长提示 / 营业线合并 / P/S ----
+
+def test_forward_ntm_blend_and_growth():
+    from datetime import date
+    cons = {"fy1": {"avg": 10.0, "low": 9, "high": 11, "n": 30},
+            "fy2": {"avg": 13.0, "low": 11, "high": 15, "n": 30}}
+    # 本财年还剩 3 个月左右：NTM ≈ 0.25 × 10 + 0.75 × 13
+    fw = pr.forward(120.0, cons, date(2027, 3, 1), date(2026, 12, 1))
+    assert abs(fw["ntm_w1"] - 90 / 365.25) < 1e-9
+    assert abs(fw["ntm_eps"] - (fw["ntm_w1"] * 10 + (1 - fw["ntm_w1"]) * 13)) < 1e-9
+    assert abs(fw["ntm_pe"] - 120 / fw["ntm_eps"]) < 1e-9
+    assert abs(fw["growth"] - 0.3) < 1e-12
+    # 本财年已过（Yahoo 还没滚动）：w 夹到 0，NTM = 下财年
+    fw = pr.forward(120.0, cons, date(2026, 11, 30), date(2026, 12, 4))
+    assert fw["ntm_w1"] == 0 and fw["ntm_pe"] == fw["fy2_pe"]
+    # 没有财年截止日：不出 NTM，增速照算；穿零不算增速
+    fw = pr.forward(120.0, cons)
+    assert "ntm_pe" not in fw and "growth" in fw
+    fw = pr.forward(120.0, {"fy1": {"avg": -1.0, "low": -2, "high": 0, "n": 5},
+                            "fy2": {"avg": 2.0, "low": 1, "high": 3, "n": 5}},
+                    date(2027, 6, 30), date(2026, 12, 4))
+    assert "growth" not in fw
+    assert fw["ntm_eps"] > 0 and abs(fw["ntm_pe"] - 120 / fw["ntm_eps"]) < 1e-9   # 混合后转正照样出
+    assert pr._fwd_cells({"ntm_pe": 20.0, "fy2_pe": 15.0, "growth": -0.12})[3] == "−12%"
+
+
+def test_fy1_end_of():
+    from datetime import date
+    assert pr.fy1_end_of("2026-01-25") == date(2027, 1, 25)
+    assert pr.fy1_end_of("2024-02-29") == date(2025, 2, 28)
+    assert pr.fy1_end_of(None) is None
+
+
+def test_growth_flag_uses_clean_rank_and_thresholds():
+    row = {"gaap": {"r10": 3.0, "fresh": True}, "fwd": {"growth": 0.72}}
+    hg = pr.growth_flag(row)
+    assert hg == {"growth": 0.72, "rank": 3.0} and "72%" in pr.growth_note(hg)
+    assert pr.growth_flag({"gaap": {"r10": 30.0, "fresh": True}, "fwd": {"growth": 0.72}}) is None
+    assert pr.growth_flag({"gaap": {"r10": 3.0, "fresh": True}, "fwd": {"growth": 0.2}}) is None
+    # † 旧读数：分位是旧的，不配今天的增速
+    assert pr.growth_flag({"gaap": {"r10": 3.0, "fresh": False}, "fwd": {"growth": 0.72}}) is None
+    # 一次性项还原口径优先（按当天收盘重算才算数）；10y 缺退 5y
+    ot = {"asof": "2026-12-04", "clean": {"r10": None, "r5": 40.0}}
+    row = {"px_date": "2026-12-04", "gaap": {"r10": 1.0, "fresh": False, "onetime": ot},
+           "fwd": {"growth": 0.9}}
+    assert pr.growth_flag(row) is None
+    ot["clean"]["r5"] = 4.0
+    assert pr.growth_flag(row) == {"growth": 0.9, "rank": 4.0}
+    row["px_date"] = "2026-12-05"
+    assert pr.growth_flag(row) is None
+    assert pr.growth_flag({"gaap": {"err": "x"}, "fwd": {"growth": 0.9}}) is None
+
+
+def test_op_column_merged_with_divergence_mark():
+    r = _row()
+    r["gaap"] = dict(r["gaap"], r10=61.0)
+    r["op"] = dict(r["op"], pe=34.07, r10=88.0)       # KO 12/04：营业线 P88 vs GAAP P61
+    assert pr.op_divergence(r) == 27.0 and pr._op_cell(r) == "34.1x≠P88"
+    r["op"]["r10"] = 70.0
+    assert pr.op_divergence(r) is None and pr._op_cell(r) == "34.1x"
+    assert pr._op_cell({"op": {"err": "n/a"}}) == "n/a"
+
+
+def test_ps_cell_and_table_shape():
+    assert pr._ps_cell({"pe": 12.34, "r10": 40.2}) == "12.3x·P40"
+    assert pr._ps_cell({"pe": 12.34, "r10": None, "r5": 30.0}) == "12.3x"     # 不拿 5 年冒充 10 年
+    assert pr._ps_cell({"err": "x"}) == "—" and pr._ps_cell(None) == "—"
+    r = _row()
+    r["ps"] = {"pe": 5.0, "r10": 20.0}
+    text, _ = pr.render([r], "2026-12-04")
+    line = [ln for ln in text.splitlines() if ln.startswith(f"| {r['ticker']} ")][0]
+    assert line.count("|") == len(pr.HEADER) + 1 and "5.0x·P20" in line
+    assert pr.HEADER.index("P/S") == pr.HEADER.index("Yahoo tPE") - 1
+
+
+def test_hg_mark_on_ttm_cell():
+    r = _row()
+    r["fwd"] = dict(r["fwd"], hg_low={"growth": 0.72, "rank": 0.3})
+    text, _ = pr.render([r], "2026-12-04")
+    line = [ln for ln in text.splitlines() if ln.startswith(f"| {r['ticker']} ")][0]
+    assert line.split(" | ")[2].endswith("⇡")

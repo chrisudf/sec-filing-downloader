@@ -175,3 +175,28 @@ def test_scanner_block_passes_volume_profile(tmp_path):
 def test_scanner_block_without_volume_profile(tmp_path):
     _scanner(tmp_path)                           # 旧报告没有 tech.vp
     assert tc.scanner_block("ABC", tmp_path)["vp"] is None
+
+
+def test_valuation_carries_r5_band_ntm_growth_ps():
+    d = {"asof": "2026-12-04", "rows": [
+        {"ticker": "AAA", "close": 100.0,
+         "gaap": {"pe": 30.0, "r10": 40.0, "r5": 35.0, "r3": 20.0,
+                  "p3": {"10": 22.0, "50": 28.0, "90": 36.0}},
+         "fwd": {"fy1_pe": 25.0, "fy2_pe": 20.0, "ntm_pe": 21.3, "growth": 0.25,
+                 "fy2_down": True, "hg_low": {"growth": 0.5, "rank": 3}},
+         "ps": {"pe": 6.5, "r10": 55.0}},
+        {"ticker": "OTX", "close": 50.0,
+         "gaap": {"pe": 10.0, "r10": 1.0, "r5": 1.0, "r3": 1.0, "p3": {10: 9.0, 50: 11.0, 90: 14.0},
+                  "onetime": {"pe": 15.0, "clean": {"r10": 30.0, "r5": 31.0, "r3": 32.0,
+                                                    "p3": {10: 12.0, 50: 16.0, 90: 20.0}}}},
+         "fwd": {}, "ps": {"err": "样本不足"}}]}
+    v = tc.valuation_from(d, "AAA")
+    assert (v["r10"], v["r5"], v["r3"]) == (40.0, 35.0, 20.0)
+    assert v["p3"] == {"10": 22.0, "50": 28.0, "90": 36.0}
+    assert (v["ntm_pe"], v["growth"], v["fy2_down"], v["hg_low"]) == (21.3, 0.25, True, True)
+    assert (v["ps"], v["ps_r10"]) == (6.5, 55.0)
+    # 一次性项：分位和近 3 年带都换成还原口径；P/S 取不到就是空
+    v = tc.valuation_from(d, "OTX")
+    assert (v["ttm_pe"], v["r10"], v["r5"], v["r3"]) == (15.0, 30.0, 31.0, 32.0)
+    assert v["p3"] == {"10": 12.0, "50": 16.0, "90": 20.0}
+    assert v["ps"] is None and v["ps_r10"] is None and v["ntm_pe"] is None

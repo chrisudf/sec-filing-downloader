@@ -198,7 +198,7 @@ def test_added_ticker_gets_pe_once_the_extra_table_exists(env):
     assert v["asof"] == "2026-12-03" and v["px_date"] == "2026-12-02"
     rows = client.get("/api/m/me/watchlist", headers=h).json()
     assert _row(rows, "PLTR")["pe"] == {"ttm_pe": 210.0, "r10": 60.0, "fy2_pe": 110.0,
-                                        "asof": "2026-12-03"}
+                                        "ntm_pe": None, "fy2_down": False, "asof": "2026-12-03"}
     assert _row(rows, "AAA")["pe"]["ttm_pe"] == 30.0                         # 主表的数没被盖掉
 
 

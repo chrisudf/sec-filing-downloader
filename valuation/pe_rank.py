@@ -21,6 +21,14 @@ pe_rank_YYYY-MM-DD-manual.*，网页不读，也不会覆盖当天的整表。
   † —— 带子末点比最新收盘早 > STALE_DAYS 天 = 当前 TTM 窗口被剔（一次性畸变/亏损/
     近零），显示的是末个有效点及其分位。AMZN/GOOG 2026Q2 私募重估就是这种，看营业线那组。
   营业线 PE —— metric=opeps，分母 = 营业利润×(1−21%)÷股数，营业线以下的一次性免疫。
+  未来 12 个月 PE —— 收盘 ÷ NTM EPS，NTM = w × 本财年 + (1 − w) × 下财年，w = 本财年剩余
+    年份比例（forward()）。表上替代了原来的「本财年 PE」列（本财年 PE 仍在 JSON 里）：12 月结账的
+    公司到 12 月本财年几乎报完、≈ TTM，各家财年截止月份不同也没法横比。
+  EPS 增速 —— 下财年 ÷ 本财年一致预期 − 1，两期都为正才算。和 2026-10-12 删掉的 Yahoo PEG
+    不是一回事：那个分母是分析师 5 年增速，这里只用两年的一致预期。
+  ⇡ —— 增速 ≥ HG_GROWTH 且 TTM 分位 < HG_RANK：分位低来自盈利涨得快，不是历史级别的便宜。
+  P/S —— pe_band metric="rps"（市值 ÷ TTM 营收），带 10/5/3 年分位；亏损股（PE 全空）主要看它。
+  营业线 PE —— 表上合成一列，分位进 JSON / 网页悬停；与 GAAP 10 年分位差 ≥ OP_DIVERGE 时标 ≠。
   本财年 / 下财年 PE —— 收盘 ÷ yfinance 一致预期 0y / +1y（分析师口径，通常是调整后，
     与 TTM 的 GAAP 不同口径）。Yahoo 的 forwardPE 就是「下财年」这一列，不是 NTM——
     错位财年（NVDA 1 月底）会领先约 16 个月，看起来特别便宜。区间 = 收盘÷预期 high …
@@ -69,7 +77,12 @@ OUT_DIR = ROOT / "reports" / "pe_rank"
 STALE_DAYS = 7    # 带子末点落后最新收盘超过这么多天 = 当前窗口被剔
 MIN_DAYS = 250    # 与 pe_band 的 thin_coverage 同一门槛（约一个财年的交易日）
 SKIP_KINDS = ("etf", "index")
-METRICS = (("gaap", "eps", "pe_trailing"), ("op", "opeps", "peop_trailing"))
+METRICS = (("gaap", "eps", "pe_trailing"), ("op", "opeps", "peop_trailing"),
+           ("ps", "rps", "ps_trailing"))
+# 高成长时 TTM 分位偏低的提示：下财年 EPS 预期增速 ≥ HG_GROWTH 且 TTM 分位 < HG_RANK。
+# 盈利涨得比股价快，TTM PE 一路往下走，分位低主要来自分母变大（NVDA 12/04：增速 72%、P0），
+# 不等于「历史级别的便宜」。只做提示，不改任何数
+HG_GROWTH, HG_RANK = 0.40, 10
 ET = ZoneInfo("America/New_York")
 # GAAP TTM 窗口的一次性成分（gaap_onetime）。税前利润两个 tag 与 fetch_facts 同序
 PRETAX_TAGS = [
@@ -393,17 +406,44 @@ def band_reading(t, email, inputs, metric, key, last_px_date, series=False):
     return summarize(b10, b5, last_px_date, key), b10
 
 
-def forward(close, cons):
-    """收盘 ÷ 一致预期 -> 本财年/下财年 PE 与下财年区间。纯函数。
+def fy1_end_of(last_fy_end):
+    """Yahoo lastFiscalYearEnd（ISO）-> 本财年（0y）的截止日 = 上个财年截止 + 1 年。纯函数。"""
+    if not last_fy_end:
+        return None
+    d = date.fromisoformat(last_fy_end)
+    try:
+        return d.replace(year=d.year + 1)
+    except ValueError:          # 2/29
+        return d.replace(year=d.year + 1, day=28)
+
+
+def _ok(v):
+    return isinstance(v, (int, float)) and math.isfinite(v)
+
+
+def forward(close, cons, fy1_end=None, asof=None):
+    """收盘 ÷ 一致预期 -> 本财年/下财年 PE、下财年区间、未来 12 个月 PE、EPS 增速。纯函数。
 
     预期 ≤0 或 NaN（NaN 比较恒假）的 PE 记 None；区间两端方向相反：
-    预期最高的分析师给出最低的 PE。"""
+    预期最高的分析师给出最低的 PE。
+    未来 12 个月（NTM）EPS = w × 本财年 + (1 − w) × 下财年，w = 本财年还剩的年份比例
+    （asof 到本财年截止的天数 ÷ 365.25，夹在 0–1），与 FactSet forward 12M 同一口径。
+    各家财年截止月份不同，本财年 PE 没法横比（12 月结账的 12 月份几乎等于 TTM），NTM 可以。
+    EPS 增速 = 下财年 ÷ 本财年 − 1，两期都为正才算（穿零的百分比没有意义）。"""
     pe = lambda eps: close / eps if eps is not None and eps > 0 else None  # noqa: E731
     out = {}
     for k in ("fy1", "fy2"):
         c = cons.get(k)
         if c:
             out[f"{k}_eps"], out[f"{k}_pe"], out[f"{k}_n"] = c["avg"], pe(c["avg"]), c["n"]
+    f1, f2 = out.get("fy1_eps"), out.get("fy2_eps")
+    if _ok(f1) and _ok(f2):
+        if f1 > 0 and f2 > 0:
+            out["growth"] = f2 / f1 - 1
+        if fy1_end and asof:
+            w = min(1.0, max(0.0, (fy1_end - asof).days / 365.25))
+            out["ntm_eps"] = w * f1 + (1 - w) * f2
+            out["ntm_pe"], out["ntm_w1"] = pe(out["ntm_eps"]), w
     c2 = cons.get("fy2")
     if c2:
         out["fy2_pe_lo"] = pe(c2["high"])
@@ -411,6 +451,34 @@ def forward(close, cons):
         # NaN（无预期）不算亏损：NaN <= 0 恒假，区间上沿留「—」
         out["fy2_low_nonpos"] = c2["low"] <= 0
     return out
+
+
+def growth_flag(row):
+    """下财年 EPS 预期增速 ≥ HG_GROWTH 且 TTM 分位（还原口径优先，10y 缺就退 5y、3y）
+    < HG_RANK -> {"growth", "rank"}，否则 None。纯函数。"""
+    g = (row.get("fwd") or {}).get("growth")
+    m = row.get("gaap") or {}
+    if g is None or g < HG_GROWTH or "err" in m:
+        return None
+    # 当前读数要是今天的：没还原的看 fresh（† = 显示的是旧的末个有效点，拿旧分位配今天的增速会误导）；
+    # 还原口径是按当天收盘重算的（onetime.asof），不受原始带 fresh 的影响
+    if m.get("onetime"):
+        if m["onetime"].get("asof") != row.get("px_date"):
+            return None
+        src = m["onetime"].get("clean") or {}
+    else:
+        if not m.get("fresh"):
+            return None
+        src = m
+    r = next((src.get(k) for k in ("r10", "r5", "r3") if src.get(k) is not None), None)
+    if r is None or r >= HG_RANK:
+        return None
+    return {"growth": g, "rank": r}
+
+
+def growth_note(hg):
+    return (f"下财年 EPS 预期增长 {hg['growth'] * 100:.0f}%，盈利涨得比股价快：TTM 分位 "
+            f"P{hg['rank']:.0f} 主要来自分母变大，不等于历史级别的便宜，看未来 12 个月 / 下财年 PE")
 
 
 def consensus_in_usd(row, cons, trend, foreign=False):
@@ -507,7 +575,8 @@ def collect(t, kind, email):
         cons, trend, why = consensus_in_usd(row, cons, trend, foreign=fb.foreign_shape(inputs))
         if why:
             row["notes"].append(why)
-        row["fwd"] = forward(row["close"], cons) if cons is not None else {}
+        row["fwd"] = (forward(row["close"], cons, fy1_end_of(row["yh"].get("last_fy_end")),
+                              row["px_date"]) if cons is not None else {})
         flag = one_time_flag(trend)
         if flag:
             row["fwd"]["fy1_suspect"] = flag
@@ -522,6 +591,10 @@ def collect(t, kind, email):
         rev = {k: (v / x["fx_now"] if k in ("eps", "eps_30d") and v is not None else v)
                for k, v in rev.items()}
     apply_revisions(row, rev)
+    hg = growth_flag(row)
+    if hg:
+        row["fwd"]["hg_low"] = hg
+        row["notes"].append(growth_note(hg))
     # 财年标签：Yahoo 的 lastFiscalYearEnd 覆盖所有票（XBRL 带缺席的 TSM/RKLB 也有）
     lfy = row["yh"].get("last_fy_end")
     src = {"fiscal_years": [{"fy_end": lfy}]} if lfy else (b10_eps or {})
@@ -558,7 +631,7 @@ def _band_cells(m):
 
 def _fwd_cells(fw):
     if not fw:
-        return ["—", "—", "—"]
+        return ["—", "—", "—", "—"]
     lo, hi = fw.get("fy2_pe_lo"), fw.get("fy2_pe_hi")
     if "fy2_pe_lo" not in fw:
         rng = "—"
@@ -566,15 +639,53 @@ def _fwd_cells(fw):
         rng = f"{_f(lo)}–含亏损"
     else:
         rng = f"{_f(lo)}–{_f(hi)}"
-    fy1 = _f(fw.get("fy1_pe"), suffix="x") + ("⚠" if fw.get("fy1_suspect") else "")
+    # NTM 权重 w = 0 时就是下财年，不含可疑的本财年预期，不标 ⚠
+    ntm = _f(fw.get("ntm_pe"), suffix="x") + (
+        "⚠" if fw.get("fy1_suspect") and (fw.get("ntm_w1") or 0) > 0 else "")
     fy2 = _f(fw.get("fy2_pe"), suffix="x") + ("↓" if fw.get("fy2_down") else "")
-    return [fy1, fy2, rng]
+    g = fw.get("growth")
+    return [ntm, fy2, rng, "—" if g is None else f"{g * 100:+.0f}%".replace("-", "−")]
 
 
-HEADER = ["票", "收盘", "TTM PE", "10y", "5y", "3y", "3y P10/50/90",
-          "营业线 PE", "10y", "5y", "3y", "3y P10/50/90",
-          "本财年 PE", "下财年 PE", "下财年区间", "下财年修正(30天)", "下财年",
-          "Yahoo tPE"]
+OP_DIVERGE = 20     # 营业线与 GAAP 的 10 年分位差 ≥ 这么多个百分点才提示（KO、MO 型）
+
+
+def op_divergence(row):
+    """GAAP（还原口径优先）与营业线的 10 年分位差（营业线 − GAAP），差不到 OP_DIVERGE 或
+    缺数时 None。纯函数。"""
+    g, o = row.get("gaap") or {}, row.get("op") or {}
+    src = (g["onetime"].get("clean") or {}) if g.get("onetime") else g
+    a, b = src.get("r10"), o.get("r10")
+    if a is None or b is None or abs(b - a) < OP_DIVERGE:
+        return None
+    return b - a
+
+
+def _op_cell(row):
+    m = row.get("op") or {}
+    if "err" in m:
+        return "n/a"
+    d = op_divergence(row)
+    return _f(m.get("pe"), suffix="x") + ("" if d is None else f"≠P{m['r10']:.0f}")
+
+
+def _hg(cells, row):
+    """高成长分位提示 ⇡ 标在 TTM PE 格上（与网页同位置）。"""
+    if (row.get("fwd") or {}).get("hg_low"):
+        cells = [cells[0] + "⇡"] + cells[1:]
+    return cells
+
+
+def _ps_cell(m):
+    if not m or "err" in m:
+        return "—"
+    r = m.get("r10")          # 只标 10 年分位（脚注口径）；10 年样本不足就不标，不拿 5 年冒充
+    return _f(m.get("pe"), suffix="x") + ("" if r is None else f"·P{r:.0f}")
+
+
+HEADER = ["票", "收盘", "TTM PE", "10y", "5y", "3y", "3y P10/50/90", "营业线 PE",
+          "未来12个月 PE", "下财年 PE", "下财年区间", "EPS 增速", "下财年修正(30天)", "下财年",
+          "P/S", "Yahoo tPE"]
 
 
 INTRADAY_NOTE = "⚠ 运行时美股在盘中：「收盘」列是盘中价，分位与前瞻 PE 随之浮动"
@@ -597,10 +708,13 @@ def render(rows, asof, intraday=False):
     """-> (markdown 全文, 脚注列表)。纯函数。"""
     md = [f"# Watchlist PE 分位 · {asof}", "",
           "TTM PE 与分位 = SEC XBRL 已公告 TTM EPS × yfinance 收盘（pe_band trailing）；"
-          "营业线 PE = P/NOPAT（市值 ÷ 营业利润×(1−21%)）；"
+          "营业线 PE = P/NOPAT（市值 ÷ 营业利润×(1−21%)），≠Pxx = 它的 10 年分位和 GAAP 差 "
+          f"≥{OP_DIVERGE} 个百分点；"
           "P10/50/90 = 近 3 年 10%/一半/90% 的交易日 PE 低于该值；"
-          "† = 当前窗口被剔，显示末个有效点；本/下财年 PE = 收盘 ÷ yfinance 一致预期"
-          "（Yahoo forwardPE = 下财年列，不是 NTM）；⚠ = 疑含一次性项（本财年预期 / "
+          "† = 当前窗口被剔，显示末个有效点；未来 12 个月 / 下财年 PE = 收盘 ÷ yfinance 一致预期"
+          "（未来 12 个月 = 本财年与下财年按剩余月份加权；Yahoo forwardPE = 下财年列，不是 NTM）；"
+          "EPS 增速 = 下财年 ÷ 本财年预期 − 1；⇡ = 增速 ≥40% 且 TTM 分位 <P10（分位低来自盈利涨得快）；P/S = 市值 ÷ TTM 营收，·Pxx 为 10 年分位；"
+          "⚠ = 疑含一次性项（本财年预期 / "
           "GAAP TTM 窗口的营业外与税项，见脚注的还原值）；"
           "下财年修正 = 近 30 天上调/下调下财年 EPS 预期的分析师家数 · 一致预期较 30 天前"
           "（亏损股报绝对值），只做展示、未经回测；"
@@ -618,9 +732,9 @@ def render(rows, asof, intraday=False):
             continue
         yh = r.get("yh", {})
         md.append("| " + " | ".join(
-            [t, f"{r['close']:.2f}"] + _band_cells(r["gaap"]) + _band_cells(r["op"])
+            [t, f"{r['close']:.2f}"] + _hg(_band_cells(r["gaap"]), r) + [_op_cell(r)]
             + _fwd_cells(r.get("fwd")) + [revision_cell(r.get("rev")), r["fy_labels"][1],
-                                          _f(yh.get("tpe"))]) + " |")
+                                          _ps_cell(r.get("ps")), _f(yh.get("tpe"))]) + " |")
         for lbl, m in (("TTM", r["gaap"]), ("营业线", r["op"])):
             if "err" in m:
                 notes.append(f"{t} {lbl}: {m['err']}")
@@ -651,13 +765,14 @@ def csv_rows(rows):
                 rec[f"{name}_3y_p{q}"] = p3.get(q)
         fw = r.get("fwd") or {}
         for k in ("fy1_eps", "fy1_pe", "fy1_n", "fy2_eps", "fy2_pe", "fy2_n",
-                  "fy2_pe_lo", "fy2_pe_hi"):
+                  "fy2_pe_lo", "fy2_pe_hi", "ntm_eps", "ntm_pe", "ntm_w1", "growth"):
             rec[k] = fw.get(k)
         rec["fy1_suspect"] = bool(fw.get("fy1_suspect"))
         rv = r.get("rev") or {}
         for k in ("up30", "down30", "eps", "eps_30d"):
             rec[f"fy2_rev_{k}"] = rv.get(k)
         rec["fy2_down"] = bool(fw.get("fy2_down"))
+        rec["hg_low"] = bool(fw.get("hg_low"))
         ot = (r.get("gaap") or {}).get("onetime") or {}
         rec["gaap_src"] = (r.get("gaap") or {}).get("src") or ("sec" if "gaap" in r else None)
         rec["gaap_onetime"], rec["gaap_clean_pe"] = bool(ot), ot.get("pe")
