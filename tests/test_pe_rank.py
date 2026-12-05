@@ -180,12 +180,14 @@ def _trend(a0, c0, a1, c1):
 
 
 def test_one_time_flag_marks_only_fy1_cell():
+    from datetime import date
     # AMZN 2026-08 实测：0y 8.57→12.11（+41%），+1y 只 +5.5%
     flag = pr.one_time_flag(_trend(8.57, 12.11, 9.90, 10.45))
     assert round(flag["j0"], 2) == 0.41 and round(flag["j1"], 3) == 0.056
     assert "+41%" in pr.one_time_note(flag)
     fw = dict(pr.forward(249.27, {"fy1": {"avg": 12.87, "low": 9, "high": 15, "n": 50},
-                                  "fy2": {"avg": 10.47, "low": 8.69, "high": 15.04, "n": 50}}),
+                                  "fy2": {"avg": 10.47, "low": 8.69, "high": 15.04, "n": 50}},
+                         date(2026, 12, 31), date(2026, 8, 15)),
               fy1_suspect=flag)
     cells = pr._fwd_cells(fw)
     assert cells[0].endswith("⚠") and "⚠" not in cells[1] + cells[2]
@@ -197,9 +199,11 @@ def test_one_time_flag_marks_only_fy1_cell():
 def test_fy1_suspect_reaches_csv_and_table():
     flag = {"j0": 0.48, "j1": 0.05}
     r = _row()
-    r["fwd"] = dict(r["fwd"], ntm_pe=19.4, fy1_suspect=flag)
+    r["fwd"] = dict(r["fwd"], ntm_pe=19.4, ntm_w1=0.3, fy1_suspect=flag)
     text, _ = pr.render([r], "2026-09-24")
     assert "19.4x⚠" in text           # NTM 混了本财年预期，⚠ 跟着标在 NTM 格
+    r["fwd"]["ntm_w1"] = 0.0          # 权重 0 = NTM 就是下财年，不标
+    assert "19.4x⚠" not in pr.render([r], "2026-09-24")[0]
     assert pr.csv_rows([r])[0]["fy1_suspect"] is True
     assert pr.csv_rows([_row()])[0]["fy1_suspect"] is False
 
@@ -554,7 +558,7 @@ def test_revision_mark_and_one_time_flag_independent():
     """⚠ 标本财年格（一次性收益进了本财年预期）、↓ 标下财年格（分母在被下修）：同一行可同时出现，
     各自一条脚注，互不覆盖。"""
     r = _row()
-    r["fwd"] = dict(r["fwd"], ntm_pe=19.4, fy1_suspect={"j0": 0.48, "j1": 0.05})
+    r["fwd"] = dict(r["fwd"], ntm_pe=19.4, ntm_w1=0.3, fy1_suspect={"j0": 0.48, "j1": 0.05})
     r["notes"].append(pr.one_time_note(r["fwd"]["fy1_suspect"]))
     pr.apply_revisions(r, _rev(3, 12, 15.20, 15.68))
     cells = pr._fwd_cells(r["fwd"])
@@ -675,14 +679,21 @@ def test_fy1_end_of():
 
 
 def test_growth_flag_uses_clean_rank_and_thresholds():
-    row = {"gaap": {"r10": 3.0}, "fwd": {"growth": 0.72}}
+    row = {"gaap": {"r10": 3.0, "fresh": True}, "fwd": {"growth": 0.72}}
     hg = pr.growth_flag(row)
     assert hg == {"growth": 0.72, "rank": 3.0} and "72%" in pr.growth_note(hg)
-    assert pr.growth_flag({"gaap": {"r10": 30.0}, "fwd": {"growth": 0.72}}) is None
-    assert pr.growth_flag({"gaap": {"r10": 3.0}, "fwd": {"growth": 0.2}}) is None
-    # 一次性项还原口径优先；10y 缺退 5y
-    row = {"gaap": {"r10": 1.0, "onetime": {"clean": {"r10": None, "r5": 40.0}}},
+    assert pr.growth_flag({"gaap": {"r10": 30.0, "fresh": True}, "fwd": {"growth": 0.72}}) is None
+    assert pr.growth_flag({"gaap": {"r10": 3.0, "fresh": True}, "fwd": {"growth": 0.2}}) is None
+    # † 旧读数：分位是旧的，不配今天的增速
+    assert pr.growth_flag({"gaap": {"r10": 3.0, "fresh": False}, "fwd": {"growth": 0.72}}) is None
+    # 一次性项还原口径优先（按当天收盘重算才算数）；10y 缺退 5y
+    ot = {"asof": "2026-12-04", "clean": {"r10": None, "r5": 40.0}}
+    row = {"px_date": "2026-12-04", "gaap": {"r10": 1.0, "fresh": False, "onetime": ot},
            "fwd": {"growth": 0.9}}
+    assert pr.growth_flag(row) is None
+    ot["clean"]["r5"] = 4.0
+    assert pr.growth_flag(row) == {"growth": 0.9, "rank": 4.0}
+    row["px_date"] = "2026-12-05"
     assert pr.growth_flag(row) is None
     assert pr.growth_flag({"gaap": {"err": "x"}, "fwd": {"growth": 0.9}}) is None
 
@@ -699,7 +710,7 @@ def test_op_column_merged_with_divergence_mark():
 
 def test_ps_cell_and_table_shape():
     assert pr._ps_cell({"pe": 12.34, "r10": 40.2}) == "12.3x·P40"
-    assert pr._ps_cell({"pe": 12.34, "r10": None, "r5": None}) == "12.3x"
+    assert pr._ps_cell({"pe": 12.34, "r10": None, "r5": 30.0}) == "12.3x"     # 不拿 5 年冒充 10 年
     assert pr._ps_cell({"err": "x"}) == "—" and pr._ps_cell(None) == "—"
     r = _row()
     r["ps"] = {"pe": 5.0, "r10": 20.0}

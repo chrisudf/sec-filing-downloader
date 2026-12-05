@@ -460,7 +460,16 @@ def growth_flag(row):
     m = row.get("gaap") or {}
     if g is None or g < HG_GROWTH or "err" in m:
         return None
-    src = (m["onetime"].get("clean") or {}) if m.get("onetime") else m
+    # 当前读数要是今天的：没还原的看 fresh（† = 显示的是旧的末个有效点，拿旧分位配今天的增速会误导）；
+    # 还原口径是按当天收盘重算的（onetime.asof），不受原始带 fresh 的影响
+    if m.get("onetime"):
+        if m["onetime"].get("asof") != row.get("px_date"):
+            return None
+        src = m["onetime"].get("clean") or {}
+    else:
+        if not m.get("fresh"):
+            return None
+        src = m
     r = next((src.get(k) for k in ("r10", "r5", "r3") if src.get(k) is not None), None)
     if r is None or r >= HG_RANK:
         return None
@@ -630,7 +639,9 @@ def _fwd_cells(fw):
         rng = f"{_f(lo)}–含亏损"
     else:
         rng = f"{_f(lo)}–{_f(hi)}"
-    ntm = _f(fw.get("ntm_pe"), suffix="x") + ("⚠" if fw.get("fy1_suspect") else "")
+    # NTM 权重 w = 0 时就是下财年，不含可疑的本财年预期，不标 ⚠
+    ntm = _f(fw.get("ntm_pe"), suffix="x") + (
+        "⚠" if fw.get("fy1_suspect") and (fw.get("ntm_w1") or 0) > 0 else "")
     fy2 = _f(fw.get("fy2_pe"), suffix="x") + ("↓" if fw.get("fy2_down") else "")
     g = fw.get("growth")
     return [ntm, fy2, rng, "—" if g is None else f"{g * 100:+.0f}%".replace("-", "−")]
@@ -668,7 +679,7 @@ def _hg(cells, row):
 def _ps_cell(m):
     if not m or "err" in m:
         return "—"
-    r = m.get("r10") if m.get("r10") is not None else m.get("r5")
+    r = m.get("r10")          # 只标 10 年分位（脚注口径）；10 年样本不足就不标，不拿 5 年冒充
     return _f(m.get("pe"), suffix="x") + ("" if r is None else f"·P{r:.0f}")
 
 

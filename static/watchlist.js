@@ -134,12 +134,12 @@ function bandCells(m, hg) {
   // 外国发行人（20-F 无季度 XBRL）：分子换成 Yahoo 季度 EPS、经 20-F 年度数核对（foreign_band.py）
   if (m.src === "yahoo") pe.append(mark("ʸ", m.src_note || "TTM 分子 = Yahoo 季度 EPS，经 20-F 年度数核对"));
   if (ot) pe.append(mark("⚠", onetimeText(ot, m)));
-  if (hg) pe.append(mark("⇡", `下财年 EPS 预期增长 ${Math.round(hg.growth * 100)}%：盈利涨得比股价快，`
-                              + `TTM 分位 P${Math.round(hg.rank)} 主要来自分母变大，不等于历史级别的便宜。`
-                              + "看未来 12 个月 / 下财年 PE"));
   else if (!m.fresh) {
     pe.append(mark("†", `当前 TTM 窗口被剔（一次性畸变/亏损/近零），显示的是 ${m.date} 的末个有效点`));
   }
+  if (hg) pe.append(mark("⇡", `下财年 EPS 预期增长 ${Math.round(hg.growth * 100)}%：盈利涨得比股价快，`
+                              + `TTM 分位 P${Math.round(hg.rank)} 主要来自分母变大，不等于历史级别的便宜。`
+                              + "看未来 12 个月 / 下财年 PE"));
   const why = m.etf ? "ETF：成分股合成，没有历史 EPS，不给分位"
     : ot ? "还原口径有效样本不足 250 天"
     : m.thin ? `有效样本仅 ${m.days10} 天，不给分位` : "该窗口有效样本不足 250 天";
@@ -218,7 +218,7 @@ function fwdCells(fw, labels, rv) {
     ? "旧结果没有这一项，或缺财年截止日"
     : `未来 12 个月 EPS ${fw.ntm_eps.toFixed(2)} = ${Math.round(w * 100)}% × 本财年 + `
       + `${Math.round((1 - w) * 100)}% × 下财年。本财年 PE ${fmtPE(fw.fy1_pe)}（${eps("fy1") || "—"}）` });
-  if (fw.fy1_suspect) {
+  if (fw.fy1_suspect && w > 0) {      // w = 0 时 NTM 就是下财年，不含可疑的本财年预期
     const f = fw.fy1_suspect;
     ntm.append(mark("⚠", `本财年一致预期 90 天内 ${pctPct(f.j0)}、下财年仅 ${pctPct(f.j1)}——`
                           + "疑似一次性收益进了预期，混了本财年的 NTM PE 偏低不可信，看下财年"));
