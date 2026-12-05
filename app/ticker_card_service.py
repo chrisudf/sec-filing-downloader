@@ -77,6 +77,12 @@ def valuation_block(ticker: str, out_dir: Path | None = None) -> dict | None:
 NOT_IN_TABLE = "不在 watchlist PE 表里"
 
 
+def _p3(p3: dict, k: str):
+    """近 3 年分位点：读文件来的 JSON 键是 "10"，内存里的是 10。"""
+    v = p3.get(k)
+    return p3.get(int(k)) if v is None else v
+
+
 def valuation_from(d: dict | None, ticker: str) -> dict | None:
     """已读进来的 PE 批量表 -> 这只票的估值块 (手机接口一次读表、逐票取行)。"""
     if not d:
@@ -93,9 +99,10 @@ def valuation_from(d: dict | None, ticker: str) -> dict | None:
     fwd = row.get("fwd") or {}
     if one:
         clean = one.get("clean") or {}
-        ttm_pe, r10, r3 = one.get("pe"), clean.get("r10"), clean.get("r3")
+        ttm_pe, src = one.get("pe"), clean
     else:
-        ttm_pe, r10, r3 = g.get("pe"), g.get("r10"), g.get("r3")
+        ttm_pe, src = g.get("pe"), g
+    ps = row.get("ps") or {}
     return {
         # 行自己带 asof 的是从另一份文件并进来的（手机用户加的票），日期可能和主表不同
         "asof": row.get("asof") or d.get("asof"),
@@ -103,8 +110,18 @@ def valuation_from(d: dict | None, ticker: str) -> dict | None:
         "ttm_pe": ttm_pe,
         "ttm_clean": bool(one),
         "ttm_loss": bool(one) and ttm_pe is None,
-        "r10": r10, "r3": r3,
+        "r10": src.get("r10"), "r5": src.get("r5"), "r3": src.get("r3"),
+        # 近 3 年 PE 的 P10 / P50 / P90（倍数，可直接乘 EPS 算价格）；JSON 里键是字符串
+        "p3": ({k: _p3(src["p3"], k) for k in ("10", "50", "90")} if src.get("p3") else None),
         "fy1_pe": fwd.get("fy1_pe"), "fy2_pe": fwd.get("fy2_pe"),
+        # 未来 12 个月 PE（本财年 / 下财年按剩余月份加权）、EPS 增速（下财年 ÷ 本财年 − 1）
+        "ntm_pe": fwd.get("ntm_pe"), "growth": fwd.get("growth"),
+        "fy1_suspect": bool(fwd.get("fy1_suspect")),
+        "fy2_down": bool(fwd.get("fy2_down")),
+        # 增速高、TTM 分位低：分位低来自分母变大，不是历史级别的便宜
+        "hg_low": bool(fwd.get("hg_low")),
+        "ps": None if "err" in ps else ps.get("pe"),
+        "ps_r10": None if "err" in ps else ps.get("r10"),
         "fy2_lo": fwd.get("fy2_pe_lo"), "fy2_hi": fwd.get("fy2_pe_hi"),
         "fy_labels": row.get("fy_labels"),
         "rev": row.get("rev"),

@@ -253,7 +253,8 @@ def test_default_watchlist_follows_toml_order(env):
     assert a["zone_pos"]["where"] == "in" and a["below_floor"] is False
     assert a["close"] == 95.0 and a["earnings"] == "2026-12-02"
     assert a["name"] == "Triple A Corp" and _row(d, "IDX")["name"] is None    # ETF 不在 SEC 的表里
-    assert a["pe"] == {"ttm_pe": 30.0, "r10": 40.0, "fy2_pe": 21.0, "asof": "2026-11-27"}
+    assert a["pe"] == {"ttm_pe": 30.0, "r10": 40.0, "fy2_pe": 21.0, "ntm_pe": None,
+                       "fy2_down": False, "asof": "2026-11-27"}
     assert _row(d, "BBB")["pe"] is None                           # 不在 PE 表里
     idx = _row(d, "IDX")
     assert idx["pe"] is None and idx["zone"] is None and idx["zone_pos"] is None

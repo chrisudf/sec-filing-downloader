@@ -309,7 +309,9 @@ class _Ctx:
             "earnings": (res or {}).get("earnings") or None,
             "exdiv": (res or {}).get("exdiv") or None,
             "pe": ({"ttm_pe": v.get("ttm_pe"), "r10": v.get("r10"),
-                    "fy2_pe": v.get("fy2_pe"), "asof": v.get("asof")} if has_pe else None),
+                    "fy2_pe": v.get("fy2_pe"), "ntm_pe": v.get("ntm_pe"),
+                    "fy2_down": v.get("fy2_down", False),
+                    "asof": v.get("asof")} if has_pe else None),
             # 后台正在现算这只票的 PE：app 看到就隔几秒重取，算完即显示
             "pe_pending": bool(v and v.get("pending")),
         }
