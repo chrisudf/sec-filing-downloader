@@ -463,7 +463,8 @@ def growth_flag(row):
     # 当前读数要是今天的：没还原的看 fresh（† = 显示的是旧的末个有效点，拿旧分位配今天的增速会误导）；
     # 还原口径是按当天收盘重算的（onetime.asof），不受原始带 fresh 的影响
     if m.get("onetime"):
-        if m["onetime"].get("asof") != row.get("px_date"):
+        # collect() 里 px_date 是 date，读回来的 JSON 里是字符串：统一成 ISO 字符串再比
+        if str(m["onetime"].get("asof")) != str(row.get("px_date")):
             return None
         src = m["onetime"].get("clean") or {}
     else:

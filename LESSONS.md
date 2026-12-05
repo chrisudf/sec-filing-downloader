@@ -1503,3 +1503,13 @@ TODO 里写「公开模式价格只显示扫描时的收盘价」，Copilot 在 
 - **给另一个端做适配层时，测试要对照源数据逐项列出「传 / 不传」**，不传的写明原因。只断言传了什么，
   漏传永远是绿的。
 - 已固化为：`tests/test_ticker_card_service.py` 的 `test_valuation_carries_r5_band_ntm_growth_ps`。
+
+## 2026-12-05 · ⇡ 在线上漏标：date 和 ISO 字符串比较，测试只喂了字符串
+
+`growth_flag` 要求还原口径的读数是当天的：`onetime.asof == px_date`。collect() 里 `px_date` 是 `date`，
+`onetime.asof` 是字符串，两者永远不相等，于是 NVDA 这类有一次性项的票都不出 ⇡（#67 部署后重跑才发现）。
+单测用的是从 JSON 读回来的字符串，两边类型一致，所以一直是绿的。
+
+- 改成 `str(...)` 两边统一再比；测试补上 `date` 对象的情况。
+- **可复用的规则**：纯函数如果既吃内存里的行（date），又吃 JSON 读回来的行（str），测试两种形态都要喂；
+  日期比较前先统一类型。
