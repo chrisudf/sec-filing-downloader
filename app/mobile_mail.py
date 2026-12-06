@@ -43,6 +43,12 @@ def verify_text(code: str, minutes: int) -> tuple[str, str]:
             f"{minutes} 分钟内有效。不是你本人操作的话，忽略这封邮件就行。\n")
 
 
+def signup_text(code: str, minutes: int) -> tuple[str, str]:
+    return (f"TickerWing 注册验证码 {code}",
+            f"你在用这个邮箱注册 TickerWing，验证码是：\n\n    {code}\n\n"
+            f"{minutes} 分钟内有效，填对了账号才会建好。不是你本人操作的话，忽略这封邮件就行。\n")
+
+
 def reset_text(name: str, code: str, minutes: int) -> tuple[str, str]:
     return (f"TickerWing 重置密码：{code}",
             f"有人（希望是你）在 TickerWing 里给用户 {name} 申请了重置密码。重置码是：\n\n"

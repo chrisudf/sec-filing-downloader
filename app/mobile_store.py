@@ -155,6 +155,18 @@ CREATE TABLE IF NOT EXISTS email_codes (
     created   REAL NOT NULL,
     failures  INTEGER NOT NULL DEFAULT 0
 );
+-- 邮箱注册等验证的人：邀请码、用户名、密码（已加盐散列）先放这里，填对邮件里的验证码才开号、
+-- 才算用掉邀请码。一个邮箱同时只有一条；过了 EMAIL_CODE_MINUTES 的下次有人注册时顺手清掉
+CREATE TABLE IF NOT EXISTS signups (
+    email       TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    invite_hash TEXT NOT NULL,
+    salt        BLOB NOT NULL,
+    hash        BLOB NOT NULL,
+    code_hash   TEXT NOT NULL,
+    created     REAL NOT NULL,
+    failures    INTEGER NOT NULL DEFAULT 0
+);
 """
 
 PREF_KEYS = ("state", "filing", "insider", "calendar")
@@ -726,7 +738,7 @@ def start_email_verify(uid: int, email: str, *, now: float | None = None,
     """要绑这个邮箱：生成 6 位验证码，返回 (规范化的邮箱, 明文码)，由接口层发邮件。"""
     now = time.time() if now is None else now
     email = normalize_email(email)
-    code = "".join(secrets.choice("0123456789") for _ in range(6))
+    code = _email_code()
     with connect(path) as con:
         # 先拿写锁再查「刚发过没有」：不然两个并发请求都能过检查，各发一封、前一封的码作废
         con.execute("BEGIN IMMEDIATE")
@@ -766,6 +778,101 @@ def confirm_email(uid: int, code: str, *, now: float | None = None,
             raise AccountError("这个邮箱已经绑在别的账号上了") from None
         con.execute("DELETE FROM email_codes WHERE user_id = ?", (uid,))
         return row["email"]
+
+
+def _email_code() -> str:
+    return "".join(secrets.choice("0123456789") for _ in range(6))
+
+
+def start_signup(invite: str, name: str, password: str, email: str, *, now: float | None = None,
+                 path: Path | None = None) -> tuple[str, str]:
+    """邮箱注册第一步：查邀请码、用户名、邮箱都能用，把注册信息存进 signups（还不开号、
+    不用掉邀请码），返回 (规范化的邮箱, 6 位明文验证码)，由接口层发到这个邮箱。
+    同一个邮箱 RESEND_SECONDS 内只发一次；重发时用新填的用户名和密码覆盖上一次的。"""
+    now = time.time() if now is None else now
+    name = normalize_name(name)
+    check_new_account(name, password)
+    email = normalize_email(email)
+    code = _email_code()
+    salt = secrets.token_bytes(16)
+    pw_hash = _scrypt(password, salt)           # 慢，放在拿写锁之前算
+    invite_hash = _hash(invite.strip())
+    with connect(path) as con:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM signups WHERE created < ?", (now - EMAIL_CODE_MINUTES * 60,))
+        row = con.execute("SELECT created, used_by, permanent FROM invites WHERE code_hash = ?",
+                          (invite_hash,)).fetchone()
+        if not _invite_open(row, now):
+            raise AccountError("邀请码不对，或者已经用过、过期了")
+        if con.execute("SELECT 1 FROM users WHERE name = ?", (name,)).fetchone():
+            raise AccountError("这个用户名已经有人用了")
+        if con.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+            raise AccountError("这个邮箱已经注册过了：直接登录，忘了密码可以用邮箱找回")
+        prev = con.execute("SELECT created FROM signups WHERE email = ?", (email,)).fetchone()
+        if prev and now - prev["created"] < RESEND_SECONDS:
+            raise AccountError(f"刚发过，{int(RESEND_SECONDS - (now - prev['created'])) + 1} 秒后再试")
+        con.execute(
+            "INSERT INTO signups (email, name, invite_hash, salt, hash, code_hash, created, failures) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (email) DO UPDATE SET "
+            "name = excluded.name, invite_hash = excluded.invite_hash, salt = excluded.salt, "
+            "hash = excluded.hash, code_hash = excluded.code_hash, created = excluded.created, "
+            "failures = 0",
+            (email, name, invite_hash, salt, pw_hash, _hash(code), now))
+    return email, code
+
+
+def drop_signup(email: str, code: str, *, path: Path | None = None) -> None:
+    """验证邮件没发出去：把这条撤掉，让对方马上能重试（不用等 RESEND_SECONDS）。
+    只删还是这个码的那条：发信卡了很久的话，同一个邮箱可能已经重发过，新的那条不能删。"""
+    with connect(path) as con:
+        con.execute("DELETE FROM signups WHERE email = ? AND code_hash = ?", (email, _hash(code)))
+
+
+def confirm_signup(email: str, code: str, *, now: float | None = None,
+                   path: Path | None = None) -> tuple[dict, str]:
+    """邮箱注册第二步：验证码对了才开号（邮箱记成已验证）、用掉邀请码，返回 (用户, token)。
+    错 EMAIL_CODE_MAX_FAILURES 次这次注册作废，要从头再来。"""
+    now = time.time() if now is None else now
+    bad = AccountError("验证码不对或已过期")
+    try:
+        email = normalize_email(email)
+    except AccountError:
+        raise bad from None
+    with connect(path) as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT * FROM signups WHERE email = ?", (email,)).fetchone()
+        if row is None or now - row["created"] > EMAIL_CODE_MINUTES * 60:
+            raise bad
+        if not hmac.compare_digest(_hash(re.sub(r"\s", "", code)), row["code_hash"]):
+            if row["failures"] + 1 >= EMAIL_CODE_MAX_FAILURES:
+                con.execute("DELETE FROM signups WHERE email = ?", (email,))
+            else:
+                con.execute("UPDATE signups SET failures = failures + 1 WHERE email = ?", (email,))
+            con.commit()
+            raise bad
+
+        def give_up(msg: str):
+            # 码是对的，但开不了号：这条留着也没用，删掉让对方从头填
+            con.execute("DELETE FROM signups WHERE email = ?", (email,))
+            con.commit()
+            return AccountError(msg)
+
+        inv = con.execute("SELECT created, used_by, permanent FROM invites WHERE code_hash = ?",
+                          (row["invite_hash"],)).fetchone()
+        if not _invite_open(inv, now):
+            raise give_up("邀请码在这期间被用掉或过期了，找发码的人要个新的")
+        if con.execute("SELECT 1 FROM users WHERE name = ?", (row["name"],)).fetchone():
+            raise give_up("这个用户名刚被别人注册了，回去换一个")
+        if con.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+            raise give_up("这个邮箱已经注册过了：直接登录，忘了密码可以用邮箱找回")
+        uid = con.execute("INSERT INTO users (name, is_owner, created, email) VALUES (?, 0, ?, ?)",
+                          (row["name"], now, email)).lastrowid
+        con.execute("INSERT INTO credentials (user_id, salt, hash, updated) VALUES (?, ?, ?, ?)",
+                    (uid, row["salt"], row["hash"], now))
+        con.execute("UPDATE invites SET used_by = ?, used_at = ? WHERE code_hash = ?",
+                    (row["name"], now, row["invite_hash"]))
+        con.execute("DELETE FROM signups WHERE email = ?", (email,))
+        return _user_row(con, uid), _issue(con, uid)
 
 
 def remove_email(uid: int, *, path: Path | None = None) -> None:

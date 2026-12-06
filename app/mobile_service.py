@@ -27,7 +27,10 @@
     GET    /api/m/insider/{ticker}      内部人交易明细（Form 4，近一年；首次约 10-60 秒）
     GET    /api/m/offering/{ticker}     最近一次定价增发和 ATM 额度（一句话 + 明细）
 
-    POST   /api/m/auth/register         用邀请码注册 {"invite", "username", "password"} -> {"token", "user"}
+    POST   /api/m/auth/register/start   邮箱注册第一步 {"invite", "username", "password", "email"}：
+                                        发 6 位验证码到邮箱，还不开号 -> {"sent", "minutes"}
+    POST   /api/m/auth/register/verify  第二步 {"email", "code"}：码对了才开号 -> {"token", "user"}
+    POST   /api/m/auth/register         老的直接注册（不验邮箱）：服务器开了邮件时回 400 code=need_email
     POST   /api/m/auth/login            密码登录 {"username", "password"} -> {"token", "user"}
     POST   /api/m/auth/logout           作废当前这个 token
     POST   /api/m/me/password           改密码 {"old", "new"}，别的设备要重新登录
@@ -35,7 +38,7 @@
     POST   /api/m/auth/reset            凭重置码（管理员给的或邮件收到的）设新密码 {"username", "code", "password"}
                                         （username 的值可以是用户名或绑定的邮箱）
                                         -> {"token", "user"}；别的设备全部退出
-    GET    /api/m/auth/config           登录页开哪些按钮 -> {"google_client_id", "mail"}
+    GET    /api/m/auth/config           登录页开哪些按钮 -> {"google_client_id", "mail", "signup_email"}
     POST   /api/m/auth/google           Google 登录 {"id_token"} -> {"token", "user"}；还没账号时
                                         回 409 code=need_invite，再带 {"invite", "username"} 开号
     POST   /api/m/auth/forgot           忘记密码 {"login": 用户名或邮箱}：发重置码到绑定的邮箱
@@ -548,6 +551,18 @@ class RegisterBody(BaseModel):
     password: str
 
 
+class SignupBody(BaseModel):
+    invite: str = Field(..., max_length=100)
+    username: str = Field(..., max_length=64)
+    password: str = Field(..., max_length=400)
+    email: str = Field(..., max_length=254)
+
+
+class SignupVerifyBody(BaseModel):
+    email: str = Field(..., max_length=254)
+    code: str = Field(..., max_length=32)
+
+
 class LoginBody(BaseModel):
     username: str
     password: str
@@ -585,6 +600,11 @@ def _account_error(e: store.AccountError) -> edgar.EdgarError:
 
 @router.post("/auth/register", dependencies=[Depends(auth_gate)])
 def register(body: RegisterBody):
+    """老的直接注册。服务器开了邮件就只认先验邮箱的 /auth/register/start + verify，
+    免得有人拿一个邀请码不验邮箱就开号；老版本 app 收到 need_email 提示升级。"""
+    if mobile_mail.enabled():
+        raise edgar.EdgarError(400, "现在注册要先验证邮箱：请把 app 升级到最新版再注册",
+                               code="need_email")
     try:
         uid, token = store.register(body.invite, body.username, body.password)
     except store.AccountError as e:
@@ -667,7 +687,10 @@ class ForgotBody(BaseModel):
 @router.get("/auth/config")
 def auth_config():
     """登录页开哪些按钮：Google 登录（给 app 用的 Web 客户端 ID）、邮件找回。不用登录。"""
-    return {"google_client_id": mobile_google.web_client_id(), "mail": mobile_mail.enabled()}
+    # signup_email：注册要先验邮箱（走 /auth/register/start + verify）。老服务器没有这个字段，
+    # app 据此决定走新注册还是老的 /auth/register
+    mail = mobile_mail.enabled()
+    return {"google_client_id": mobile_google.web_client_id(), "mail": mail, "signup_email": mail}
 
 
 @router.post("/auth/google", dependencies=[Depends(auth_gate)])
@@ -714,6 +737,33 @@ def _send(to: str, subject_text: tuple[str, str]) -> None:
     except mobile_mail.MailError as e:
         log.warning("mobile mail: %s", e)
         raise edgar.EdgarError(503, "邮件暂时发不出去，稍后再试") from None
+
+
+@router.post("/auth/register/start", dependencies=[Depends(auth_gate)])
+def register_start(body: SignupBody, request: Request):
+    """邮箱注册第一步：邀请码、用户名、邮箱都能用就发验证码，填对了（/auth/register/verify）才开号。"""
+    if not mobile_mail.enabled():
+        raise edgar.EdgarError(503, "服务器还没开通邮件")
+    _throttle(mobile_limit.MAIL, mobile_limit.client_ip(request))
+    try:
+        email, code = store.start_signup(body.invite, body.username, body.password, body.email)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    try:
+        _send(email, mobile_mail.signup_text(code, store.EMAIL_CODE_MINUTES))
+    except edgar.EdgarError:
+        store.drop_signup(email, code)
+        raise
+    return {"sent": email, "minutes": store.EMAIL_CODE_MINUTES}
+
+
+@router.post("/auth/register/verify", dependencies=[Depends(auth_gate)])
+def register_verify(body: SignupVerifyBody):
+    try:
+        user, token = store.confirm_signup(body.email, body.code)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    return {"token": token, "user": _public_user(user)}
 
 
 @router.post("/me/email")

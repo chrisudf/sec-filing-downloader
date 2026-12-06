@@ -176,11 +176,13 @@ def test_auth_config(env, monkeypatch):
     client, _, _ = env
     monkeypatch.delenv("MOBILE_GOOGLE_CLIENT_IDS", raising=False)
     monkeypatch.delenv("RESEND_API_KEY", raising=False)
-    assert client.get("/api/m/auth/config").json() == {"google_client_id": None, "mail": False}
+    assert client.get("/api/m/auth/config").json() == {"google_client_id": None, "mail": False,
+                                                       "signup_email": False}
     monkeypatch.setenv("MOBILE_GOOGLE_CLIENT_IDS", " web-id , android-id")
     monkeypatch.setenv("RESEND_API_KEY", "re_x")
     monkeypatch.setenv("MOBILE_MAIL_FROM", "a <b@c.com>")
-    assert client.get("/api/m/auth/config").json() == {"google_client_id": "web-id", "mail": True}
+    assert client.get("/api/m/auth/config").json() == {"google_client_id": "web-id", "mail": True,
+                                                       "signup_email": True}
 
 
 def test_google_endpoint_needs_invite_then_logs_in(env, fake_google):
@@ -219,9 +221,8 @@ def test_link_google_endpoint(env, fake_google):
 
 def test_email_bind_and_forgot_flow(env, outbox):
     client, _, _ = env
-    reg = client.post("/api/m/auth/register", json={"invite": store.add_invite(),
-                                                    "username": "alice", "password": PW}).json()
-    h = {"Authorization": f"Bearer {reg['token']}"}
+    _, token = store.register(store.add_invite(), "alice", PW)   # 开了邮件，接口只认先验邮箱的注册
+    h = {"Authorization": f"Bearer {token}"}
     r = client.post("/api/m/me/email", json={"email": "Alice@Example.com"}, headers=h)
     assert r.json()["sent"] == "alice@example.com"
     (to, subject, text), = outbox
