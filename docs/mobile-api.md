@@ -45,7 +45,7 @@
 | POST | `/api/m/auth/logout` | 作废当前这个 token |
 | POST | `/api/m/me/password` | 改密码 `{"old", "new"}`；别的设备的 token 一并作废 |
 | POST | `/api/m/me/delete` | 删除账号 `{"password"}`（没设过密码的 Google 用户改带 `{"id_token"}`）；这个人的所有数据一并删掉 |
-| POST | `/api/m/auth/reset` | 凭重置码（管理员给的或邮件收到的）设新密码 `{"username"（也可填绑定的邮箱）, "code", "password"}` → `{"token", "user"}`；别的设备全部退出 |
+| POST | `/api/m/auth/reset` | 凭重置码（管理员给的或邮件收到的）设新密码 `{"username", "code", "password"}`（`username` 的值可以是用户名，也可以是绑定的邮箱） → `{"token", "user"}`；别的设备全部退出 |
 | GET | `/api/m/auth/config` | 登录页开哪些按钮 → `{"google_client_id", "mail"}`，不用登录 |
 | POST | `/api/m/auth/google` | Google 登录 `{"id_token"}` → `{"token", "user"}`；没对应的账号回 409 `code=need_invite`，再带 `{"invite", "username"}` 开号 |
 | POST | `/api/m/auth/forgot` | 忘记密码 `{"login": 用户名或邮箱}`：给绑定的邮箱发重置码；有没有这个人回应都一样 |

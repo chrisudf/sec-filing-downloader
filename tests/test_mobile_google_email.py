@@ -289,3 +289,4 @@ def test_resend_request_shape(monkeypatch):
     R.status_code = 422
     with pytest.raises(mobile_mail.MailError, match="422"):
         mobile_mail.send("to@x.com", "s", "t")
+

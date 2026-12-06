@@ -499,14 +499,18 @@ def new_reset_code(uid: int, *, now: float | None = None, path: Path | None = No
     """给这个人生成一个重置密码的一次性码（明文只返回这一次），之前没用的作废。
     RESET_MINUTES 分钟内有效；对他的用户名输错 RESET_MAX_FAILURES 次也作废。"""
     now = time.time() if now is None else now
-    code = "".join(secrets.choice(RESET_ALPHABET) for _ in range(8))
     with connect(path) as con:
         if con.execute("SELECT 1 FROM users WHERE id = ?", (uid,)).fetchone() is None:
             raise ValueError("没有这个用户")
-        con.execute(
-            "INSERT INTO reset_codes (user_id, code_hash, created, failures) VALUES (?, ?, ?, 0) "
-            "ON CONFLICT (user_id) DO UPDATE SET code_hash = excluded.code_hash, "
-            "created = excluded.created, failures = 0", (uid, _hash(code), now))
+        return _new_reset_code(con, uid, now)
+
+
+def _new_reset_code(con, uid: int, now: float) -> str:
+    code = "".join(secrets.choice(RESET_ALPHABET) for _ in range(8))
+    con.execute(
+        "INSERT INTO reset_codes (user_id, code_hash, created, failures) VALUES (?, ?, ?, 0) "
+        "ON CONFLICT (user_id) DO UPDATE SET code_hash = excluded.code_hash, "
+        "created = excluded.created, failures = 0", (uid, _hash(code), now))
     return code
 
 
@@ -623,9 +627,13 @@ def google_login(sub: str, email: str | None, *, path: Path | None = None
         if row is None and email:
             u = con.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
             if u is not None:
+                # 同一个 Google 账号两个请求同时进来（连点两下）时，另一个可能刚插过：
+                # 冲突就跳过，再读一次以落库的那行为准
                 con.execute("INSERT INTO identities (provider, subject, user_id, email, created) "
-                            "VALUES ('google', ?, ?, ?, ?)", (sub, u["id"], email, time.time()))
-                row = {"user_id": u["id"]}
+                            "VALUES ('google', ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                            (sub, u["id"], email, time.time()))
+                row = con.execute("SELECT user_id FROM identities WHERE provider = 'google' "
+                                  "AND subject = ?", (sub,)).fetchone()
         if row is None:
             return None
         return _user_row(con, row["user_id"]), _issue(con, row["user_id"])
@@ -698,6 +706,8 @@ def start_email_verify(uid: int, email: str, *, now: float | None = None,
     email = normalize_email(email)
     code = "".join(secrets.choice("0123456789") for _ in range(6))
     with connect(path) as con:
+        # 先拿写锁再查「刚发过没有」：不然两个并发请求都能过检查，各发一封、前一封的码作废
+        con.execute("BEGIN IMMEDIATE")
         if con.execute("SELECT 1 FROM users WHERE email = ? AND id != ?", (email, uid)).fetchone():
             raise AccountError("这个邮箱已经绑在别的账号上了")
         prev = con.execute("SELECT created FROM email_codes WHERE user_id = ?", (uid,)).fetchone()
@@ -749,6 +759,8 @@ def start_email_reset(login: str, *, now: float | None = None,
     RESEND_SECONDS 都返回 None —— 接口层对外一律说「如果有，已发出」，不让人试出谁有账号。"""
     now = time.time() if now is None else now
     with connect(path) as con:
+        # 查「刚发过没有」和换新码在同一个拿了写锁的事务里：并发的两个请求只有一个能发信
+        con.execute("BEGIN IMMEDIATE")
         user = _find_user(con, login)
         if user is None:
             return None
@@ -759,7 +771,7 @@ def start_email_reset(login: str, *, now: float | None = None,
                            (user["id"],)).fetchone()
         if prev and now - prev["created"] < RESEND_SECONDS:
             return None
-    return email, user["name"], new_reset_code(user["id"], now=now, path=path)
+        return email, user["name"], _new_reset_code(con, user["id"], now)
 
 
 def _issue(con, uid: int) -> str:

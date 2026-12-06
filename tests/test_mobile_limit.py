@@ -99,3 +99,14 @@ def test_general_budget_per_user(env, monkeypatch):  # noqa: F811
     # 没登录的请求不占任何人的额度，直接 401
     assert client.get("/api/m/me").status_code == 401
     assert store.user_for_token(a["Authorization"].split()[1]) is not None
+
+
+def test_prune_keeps_mail_counts_for_the_whole_hour():
+    """邮件档的窗口是一小时：key 多了清理时不能提前清掉，否则每小时 5 封的额度会提前重置。"""
+    clock = Clock()
+    lim = ml.Limiter(clock)
+    for _ in range(ml.MAIL[1]):
+        lim.allow(ml.MAIL, "u1")
+    clock.t += 30 * 60                   # 比别的档的窗口都长，但还在一小时内
+    lim._prune(clock.t)
+    assert lim.allow(ml.MAIL, "u1") > 0
