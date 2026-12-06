@@ -28,8 +28,12 @@
 | GET | `/api/m/company/search?q=apple&limit=10` | 按公司名或代码找票 → `{"results": [{"ticker", "name"}], "table_loaded"}`（见下面「按公司名找票」） |
 | GET | `/api/m/quotes?tickers=A,B` | 实时报价：现价、涨跌、盘前 / 盘后价、交易时段（见下面「实时报价」） |
 | WS | `/api/m/stream` | 推送报价：有成交就推，每秒最多一次（见下面「推送报价」） |
-| GET | `/api/m/me/notify` | 推送：服务器开没开、我登记了几台设备、各类别开关 |
+| GET | `/api/m/me/notify` | 推送：服务器开没开（`server_enabled`）、盘中提醒开没开（`alerts_enabled`）、我登记了几台设备、各类别开关（`prefs`，含 `zone_live`）、静音时段 |
 | PUT | `/api/m/me/notify` | 改类别开关和静音时段，只改给了的项 `{"calendar": true}`、`{"quiet": {"start": "22:00", "end": "07:30", "tz": "Australia/Brisbane"}}`；`{"quiet": null}` 取消 |
+| GET | `/api/m/me/alerts` | 价格提醒 → `{"alerts": [{"id", "ticker", "kind": "above"\|"below", "price", "created", "triggered_at"}], "max": 50, "server_enabled"}`（见下面「盘中提醒」） |
+| POST | `/api/m/me/alerts` | 加一条 `{"ticker", "kind", "price"}` → 同 GET；填得不对 400，满 50 条 400 `code=alert_limit`，和一条还在等的一模一样 400 `code=alert_duplicate` |
+| DELETE | `/api/m/me/alerts/{id}` | 删一条 → 同 GET；不是自己的 / 没有回 404 |
+| POST | `/api/m/me/alerts/{id}/rearm` | 触发过的重新打开，接着等 → 同 GET；没有回 404 |
 | PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}`；安卓可多带 `"fcm"`（Firebase 设备号，见「推送」） |
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
@@ -455,6 +459,7 @@ Dataroma 的，那边只给自己看；这里是多用户 app，不转发别人�
 | `filing` | 近 7 天 8-K 里要紧的两档 | 开 |
 | `insider` | 内部人买入汇总的笔数或人数变了 | 开 |
 | `calendar` | 财报 / 除息在 2 天内 | 关 |
+| `zone_live` | 盘中现价进入自己的价值区 / 跌破下沿（不等尾盘扫描；要服务器开 `MOBILE_ALERTS`，见「盘中提醒」） | 关 |
 
 几条规则：
 
@@ -474,6 +479,46 @@ Dataroma 的，那边只给自己看；这里是多用户 app，不转发别人�
 
 发送走 Expo 推送服务，不需要密钥（除非在 Expo 后台开了 enhanced push security，那时配
 `EXPO_ACCESS_TOKEN`）。**通知内容（代码和事件标题）会经过 Expo 的服务器。**
+
+### 盘中提醒：价格提醒和现价进价值区
+
+代码在 `app/mobile_alerts.py`。扫描一天只有开盘、尾盘两份，这两样等不了，所以服务器自己盘中取
+报价来比。**默认不启动**：`MOBILE_PUSH=1` 而且 `MOBILE_ALERTS=1` 才起（发送、回执都用上面那一套）。
+没开时接口照常能增删提醒，`GET /me/alerts` 回 `server_enabled: false`、`GET /me/notify` 回
+`alerts_enabled: false`，app 据此提示「服务器没开，不会响」。同样只支持单进程部署。
+
+**价格提醒**：`{"ticker", "kind": "above" | "below", "price"}`，每人最多 50 条（触发过的也算，
+删掉或重新打开）。`above` 是现价 ≥ 设的价，`below` 是现价 ≤ 设的价。触发一次就记下 `triggered_at`、
+不再推；要再等一次，`POST /me/alerts/{id}/rearm`。建的时候（或重新打开时）现价已经在那一边的，
+下一轮就触发。票不用在自己的名单里。价格 0 到一百万之间，存四位小数。
+
+**`zone_live`**（通知类别，默认关，`PUT /me/notify {"zone_live": true}`）：名单里有价值区的票，
+现价从上方进到区内推「进入价值区」，从区内或上方掉到下沿以下推「跌破价值区下沿」。同一只票同一个
+方向纽约时间一天最多一次（在边上来回穿不会连着响）。第一次看到这只票、或者价值区改过（自己改、
+默认区间改）只记位置不报。从下沿以下回到区内不算「进入」（和尾盘那条一个口径）。尾盘扫描的
+「进入价值区」照常另推一条 —— 那是收盘确认，归 `state`。老版本 app 只读写它认识的类别，
+`prefs` 里多一个键不影响它。
+
+检查循环：
+
+- **什么时候**：每分钟一轮（`MOBILE_ALERTS_INTERVAL`，最小 30 秒）；只在纽约时间工作日
+  4:00–20:00（盘前到盘后，按 `America/New_York` 算，夏令时自动跟）取报价。节假日不认：那天
+  没有新成交，拿到的价太旧，不会触发。
+- **看哪些票**：所有人还在等的价格提醒的票 ∪ 开了 `zone_live`（而且登记了设备）的人名单里有
+  价值区的票。一轮最多 150 只，超了先保价格提醒（先建的在前），其余这一轮不看，记一条日志。
+- **用哪个价**：和 app 报价同一个来源（`mobile_quotes`，共用 15 秒缓存）。盘前 / 盘后有成交就用
+  那一笔，否则用常规时段最新价；这一笔成交超过 15 分钟没更新就不用 —— 盘前还没成交时拿到的是
+  昨天的收盘价，不能当现价去触发。通知里写明是「盘前 / 盘中 / 盘后」。
+- **Yahoo 的轮询量**：一只没缓存的票一轮一次请求，另加每 10 分钟一次日线（昨收）。只有自己
+  一个人、三十只票时约每分钟 33 次、一天（16 小时）约 3 万次；顶到 150 只上限是每分钟约 165 次、
+  一天约 16 万次，占全局额度（每分钟 600 次，和 app 的报价共用）的四分之一多。这是 Yahoo 的
+  非正式接口，量大了可能被限流或封 IP：人多了以后要么调大间隔，要么换有授权的行情源。
+- **怎么发**：一个用户一轮合成一条。只有一只票的事，标题是代码、点开是那只票（`/ticker/XXX`）；
+  好几只票，标题是「N 条盘中提醒」、点开是动态页（`/feed`）—— app 只认这两种跳转。一律高优先级。
+- **静音时段里触发的**：价格提醒照样当场记成已触发（价格是那时候到的），通知先留着，静音结束后的
+  那一轮把攒下的合成一条补推，文字说的是触发那一刻的价和时段。补推不依赖开盘：静音在收盘后才
+  结束也照常发。`zone_live` 同样处理。推送服务暂时不通也是留着下一轮再发。留了超过 24 小时还没
+  发出去的丢掉；触发时这个人一台设备都没有的不留。
 
 ### 安卓直发（Firebase）
 
@@ -538,6 +583,8 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_FEED_HISTORY_DIR` | 用户库旁边的 `feed-history/` | 动态历史快照放哪 |
 | `MOBILE_PUSH` | 空（不推） | 设成 `1` 才起推送轮询 |
 | `MOBILE_PUSH_INTERVAL` | `60` | 轮询间隔（秒），最小 10 |
+| `MOBILE_ALERTS` | 空（不开） | 设成 `1`（而且 `MOBILE_PUSH=1`）才起盘中提醒的检查循环：价格提醒和 `zone_live` |
+| `MOBILE_ALERTS_INTERVAL` | `60` | 盘中提醒多久取一轮报价（秒），最小 30 |
 | `EXPO_ACCESS_TOKEN` | 空 | 只有在 Expo 后台开了 enhanced push security 才需要 |
 | `FCM_SERVICE_ACCOUNT` | compose 里是 `/secrets/fcm.json` | Firebase 服务账号密钥的路径。文件不存在 = 不直发，全走 Expo |
 | `MOBILE_GOOGLE_CLIENT_IDS` | 空（不开 Google 登录） | 逗号分隔的 OAuth 客户端 ID，第一个是 Web 客户端（app 用它当 webClientId，ID token 的 aud 就是它） |
@@ -570,6 +617,8 @@ handle {
   仍然只有最近一份扫描。
 - 用户自己填的价值区没有「上一次的位置」可比，所以「进入价值区」这类事件只有默认区间能报。
 - 没有邮箱验证和自助找回密码（忘了要找管理员生成重置码）。
+- 盘中提醒靠每分钟取一次报价：两轮之间一闪而过的价（冲到又回来）看不到；报价源是 Yahoo 的
+  非正式接口。
 - 限流的计数在进程内存里：单进程部署没问题，多进程要换成共享存储。
 - 实时报价用的 Yahoo 接口只限个人使用，也没有服务保证；被限流时那一轮显示扫描里的价。
 - 图标的默认上游没有授权条款，图的质量也参差（个别 ETF 给的是发行商的标志）。

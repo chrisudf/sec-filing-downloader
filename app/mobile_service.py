@@ -19,8 +19,14 @@
     GET    /api/m/scan-tickers          给 watchlist-scanner 用：用户们加的、默认名单以外的票
                                         （不是用户 token，是 MOBILE_SCANNER_KEY）
     GET    /api/m/me/notify             推送：服务器开没开、我登记了几台设备、各类别的开关
-    PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..}
+    PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..,
+                                        "zone_live": ..}
                                         和静音时段 {"quiet": {"start": "22:00", "end": "07:30", "tz": ".."} | null}
+    GET    /api/m/me/alerts             价格提醒 -> {"alerts": [{"id", "ticker", "kind", "price", "created",
+                                        "triggered_at"}], "max", "server_enabled"}
+    POST   /api/m/me/alerts             加一条 {"ticker", "kind": "above" | "below", "price"}
+    DELETE /api/m/me/alerts/{id}        删一条
+    POST   /api/m/me/alerts/{id}/rearm  触发过的重新打开
     PUT    /api/m/me/devices            登记这台设备 {"token": "ExponentPushToken[..]", "platform": "ios"}
                                         安卓可多带 "fcm": Firebase 设备号（有就直发，见 mobile_fcm）
     DELETE /api/m/me/devices/{token}    注销这台设备（退出登录时调）
@@ -668,6 +674,7 @@ class NotifyBody(BaseModel):
     filing: bool | None = None
     insider: bool | None = None
     calendar: bool | None = None
+    zone_live: bool | None = None       # 盘中现价进入价值区 / 跌破下沿（默认关，见 mobile_alerts）
     # 不带这个字段 = 不动；带 null = 取消静音时段
     quiet: QuietBody | None = None
 
@@ -1326,8 +1333,10 @@ def feed(days: int | None = Query(None, ge=1), user: dict = Depends(current_user
 # --------------------------------------------------------------------------
 
 def _notify(user: dict) -> dict:
-    from . import mobile_push       # 轮询模块反过来依赖本模块，这里用到时再引
+    from . import mobile_alerts, mobile_push    # 轮询模块反过来依赖本模块，这里用到时再引
     return {"server_enabled": mobile_push.enabled(),
+            # 盘中提醒（价格提醒、zone_live）服务器开没开：没开时 zone_live 这一项开了也不会推
+            "alerts_enabled": mobile_alerts.enabled(),
             "devices": len(store.get_devices(user["id"])),
             "prefs": store.get_prefs(user["id"]),
             "quiet": store.get_quiet(user["id"])}
@@ -1350,6 +1359,51 @@ def put_notify(body: NotifyBody, user: dict = Depends(current_user)):
         store.set_quiet(user["id"], q.model_dump() if q else None)
     store.set_prefs(user["id"], body.model_dump(exclude={"quiet"}))
     return _notify(user)
+
+
+# ---- 价格提醒：现价涨到 / 跌到某个数推一条（检查和发送在 mobile_alerts.py）----
+
+class AlertBody(BaseModel):
+    ticker: str = Field(..., max_length=20)
+    kind: str = Field(..., max_length=10)
+    price: float
+
+
+def _alerts(user: dict) -> dict:
+    from . import mobile_alerts
+    return {"alerts": store.list_alerts(user["id"]), "max": store.MAX_ALERTS,
+            "server_enabled": mobile_alerts.enabled()}
+
+
+@router.get("/me/alerts")
+def get_alerts(user: dict = Depends(current_user)):
+    return _alerts(user)
+
+
+@router.post("/me/alerts")
+def add_alert(body: AlertBody, user: dict = Depends(current_user)):
+    """加一条。服务器没开盘中提醒（server_enabled=false）时照常能加，只是不会触发。"""
+    ticker = validate_ticker(body.ticker)
+    try:
+        store.add_alert(user["id"], ticker, body.kind.strip().lower(), body.price)
+    except store.AlertError as e:
+        raise edgar.EdgarError(400, str(e), code=e.code) from None
+    return _alerts(user)
+
+
+@router.delete("/me/alerts/{aid}")
+def delete_alert(aid: int, user: dict = Depends(current_user)):
+    if not store.delete_alert(user["id"], aid):
+        raise edgar.EdgarError(404, "没有这条提醒")
+    return _alerts(user)
+
+
+@router.post("/me/alerts/{aid}/rearm")
+def rearm_alert(aid: int, user: dict = Depends(current_user)):
+    """触发过的重新打开，接着等下一次。"""
+    if not store.rearm_alert(user["id"], aid):
+        raise edgar.EdgarError(404, "没有这条提醒")
+    return _alerts(user)
 
 
 @router.put("/me/devices")

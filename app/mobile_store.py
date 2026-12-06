@@ -177,11 +177,49 @@ CREATE TABLE IF NOT EXISTS signups (
     created     REAL NOT NULL,
     failures    INTEGER NOT NULL DEFAULT 0
 );
+-- 价格提醒：现价涨到 / 跌到某个数就推一条。触发一次记下时间、不再推，重新打开（rearm）才再等
+CREATE TABLE IF NOT EXISTS price_alerts (
+    id           INTEGER PRIMARY KEY,
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker       TEXT NOT NULL,
+    kind         TEXT NOT NULL,         -- above：现价 >= price；below：现价 <= price
+    price        REAL NOT NULL,
+    created      REAL NOT NULL,
+    triggered_at REAL                   -- NULL = 还在等
+);
+CREATE INDEX IF NOT EXISTS price_alerts_user ON price_alerts(user_id);
+-- 盘中进价值区提醒（zone_live）的记账：上一次看到这只票在这个人价值区的哪一边、当时的区间
+-- （区间变了就重新记，不当成行情变化）、「进入」和「跌破」各自上一次推是纽约时间哪一天
+CREATE TABLE IF NOT EXISTS zone_live (
+    user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker    TEXT NOT NULL,
+    pos       TEXT NOT NULL,
+    lo        REAL NOT NULL,
+    hi        REAL NOT NULL,
+    in_day    TEXT,
+    below_day TEXT,
+    PRIMARY KEY (user_id, ticker)
+);
+-- 盘中提醒（价格提醒 + zone_live）要发、还没发出去的：静音时段里触发的、推送服务暂时不通的
+-- 都先放这里，下一轮合成一条发
+CREATE TABLE IF NOT EXISTS alert_outbox (
+    id      INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker  TEXT NOT NULL,
+    text    TEXT NOT NULL,
+    created REAL NOT NULL
+);
 """
 
-PREF_KEYS = ("state", "filing", "insider", "calendar")
-# 日历（财报 / 除息）默认不推：它是已知的日程，不是新发生的事
-PREF_DEFAULTS = {"state": True, "filing": True, "insider": True, "calendar": False}
+PREF_KEYS = ("state", "filing", "insider", "calendar", "zone_live")
+# 日历（财报 / 除息）默认不推：它是已知的日程，不是新发生的事。
+# zone_live（盘中现价进入价值区 / 跌破下沿）默认不推：要服务器盘中一直去取报价，想要的人自己开
+PREF_DEFAULTS = {"state": True, "filing": True, "insider": True, "calendar": False,
+                 "zone_live": False}
+MAX_ALERTS = 50             # 每人最多这么多条价格提醒（触发过的也算，删掉或重新打开）
+ALERT_KINDS = ("above", "below")
+ALERT_PRICE_MAX = 1_000_000.0
+OUTBOX_KEEP = 24 * 3600     # 没发出去的盘中提醒最多留这么久
 MAX_DEVICES = 10
 INVITE_DAYS = 30
 # 永久码给的 expires：老版本 app 直接拿 expires 比大小，给 None 会显示成「已过期」，所以给个很远的时间
@@ -258,6 +296,8 @@ def _migrate(con) -> None:
     # 这条推送登记是哪个登录（token 摘要）报上来的：单独让一台设备退出时，把它的登记一起摘掉。
     # 老行是 NULL，那台设备下次打开 app 重新登记时补上
     _add_column(con, "devices", "session", "TEXT")
+    # 通知类别 zone_live：老库里已有的人一律是关
+    _add_column(con, "notify_prefs", "zone_live", "INTEGER NOT NULL DEFAULT 0")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) "
                 "WHERE email IS NOT NULL")
 
@@ -1366,7 +1406,7 @@ def users_with_devices(*, path: Path | None = None) -> list[dict]:
 
 def get_prefs(uid: int, *, path: Path | None = None) -> dict[str, bool]:
     with connect(path) as con:
-        row = con.execute("SELECT state, filing, insider, calendar FROM notify_prefs "
+        row = con.execute("SELECT state, filing, insider, calendar, zone_live FROM notify_prefs "
                           "WHERE user_id = ?", (uid,)).fetchone()
     return {k: bool(row[k]) for k in PREF_KEYS} if row else dict(PREF_DEFAULTS)
 
@@ -1377,9 +1417,10 @@ def set_prefs(uid: int, changes: dict[str, bool], *, path: Path | None = None) -
              **{k: bool(v) for k, v in changes.items() if k in PREF_KEYS and v is not None}}
     with connect(path) as con:
         con.execute(
-            "INSERT INTO notify_prefs (user_id, state, filing, insider, calendar) "
-            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET state = excluded.state, "
-            "filing = excluded.filing, insider = excluded.insider, calendar = excluded.calendar",
+            "INSERT INTO notify_prefs (user_id, state, filing, insider, calendar, zone_live) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET state = excluded.state, "
+            "filing = excluded.filing, insider = excluded.insider, calendar = excluded.calendar, "
+            "zone_live = excluded.zone_live",
             (uid, *(int(prefs[k]) for k in PREF_KEYS)))
     return prefs
 
@@ -1403,6 +1444,149 @@ def set_quiet(uid: int, quiet: dict | None, *, path: Path | None = None) -> None
                 "ON CONFLICT (user_id) DO UPDATE SET start = excluded.start, "
                 "end = excluded.end, tz = excluded.tz",
                 (uid, quiet["start"], quiet["end"], quiet["tz"]))
+
+
+# --------------------------------------------------------------------------
+# 盘中提醒：价格提醒、zone_live 的记账、待发的（检查和发送在 mobile_alerts.py）
+# --------------------------------------------------------------------------
+
+class AlertError(ValueError):
+    """价格提醒填得不对 / 超了上限。接口回 400，code 给 app 分辨。"""
+
+    def __init__(self, msg: str, code: str | None = None):
+        super().__init__(msg)
+        self.code = code
+
+
+def _alert_row(r) -> dict:
+    return {"id": r["id"], "ticker": r["ticker"], "kind": r["kind"], "price": r["price"],
+            "created": r["created"], "triggered_at": r["triggered_at"]}
+
+
+def list_alerts(uid: int, *, path: Path | None = None) -> list[dict]:
+    """这个人的价格提醒：还在等的在前（新建的在前），触发过的在后（刚触发的在前）。"""
+    with connect(path) as con:
+        return [_alert_row(r) for r in con.execute(
+            "SELECT id, ticker, kind, price, created, triggered_at FROM price_alerts "
+            "WHERE user_id = ? ORDER BY triggered_at IS NOT NULL, "
+            "COALESCE(triggered_at, created) DESC, id DESC", (uid,))]
+
+
+def add_alert(uid: int, ticker: str, kind: str, price: float, *, now: float | None = None,
+              path: Path | None = None) -> dict:
+    """加一条。ticker 的格式由调用方先验过。上限 MAX_ALERTS（触发过的也算）。"""
+    if kind not in ALERT_KINDS:
+        raise AlertError("kind 只能是 above（涨到）或 below（跌到）")
+    try:
+        price = round(float(price), 4)
+    except (TypeError, ValueError, OverflowError):
+        raise AlertError("价格要是一个正数") from None
+    if not 0 < price <= ALERT_PRICE_MAX:        # NaN 两头都不满足，也落在这里
+        raise AlertError("价格要是一个正数")
+    with connect(path) as con:
+        con.execute("BEGIN IMMEDIATE")          # 数条数和插入在一个写事务里：连点两下不会超上限
+        if con.execute("SELECT COUNT(*) FROM price_alerts WHERE user_id = ?",
+                       (uid,)).fetchone()[0] >= MAX_ALERTS:
+            raise AlertError(f"最多 {MAX_ALERTS} 条价格提醒：先删掉几条用不着的", code="alert_limit")
+        if con.execute("SELECT 1 FROM price_alerts WHERE user_id = ? AND ticker = ? AND kind = ? "
+                       "AND price = ? AND triggered_at IS NULL", (uid, ticker, kind, price)).fetchone():
+            raise AlertError("已经有一条一样的提醒了", code="alert_duplicate")
+        aid = con.execute(
+            "INSERT INTO price_alerts (user_id, ticker, kind, price, created) VALUES (?, ?, ?, ?, ?)",
+            (uid, ticker, kind, price, time.time() if now is None else now)).lastrowid
+        return _alert_row(con.execute("SELECT * FROM price_alerts WHERE id = ?", (aid,)).fetchone())
+
+
+def delete_alert(uid: int, aid: int, *, path: Path | None = None) -> bool:
+    with connect(path) as con:
+        return con.execute("DELETE FROM price_alerts WHERE id = ? AND user_id = ?",
+                           (aid, uid)).rowcount > 0
+
+
+def rearm_alert(uid: int, aid: int, *, path: Path | None = None) -> bool:
+    """触发过的重新打开，接着等。本来就在等的不动。没有这一条返回 False。"""
+    with connect(path) as con:
+        return con.execute("UPDATE price_alerts SET triggered_at = NULL WHERE id = ? AND user_id = ?",
+                           (aid, uid)).rowcount > 0
+
+
+def pending_alerts(*, path: Path | None = None) -> list[dict]:
+    """所有人还在等的价格提醒，先建的在前（票太多要截断时先建的先保）。停用的账号不算。"""
+    with connect(path) as con:
+        return [dict(r) for r in con.execute(
+            "SELECT a.id, a.user_id, a.ticker, a.kind, a.price FROM price_alerts a "
+            "JOIN users u ON u.id = a.user_id WHERE a.triggered_at IS NULL AND u.disabled = 0 "
+            "ORDER BY a.created, a.id")]
+
+
+def trigger_alert(aid: int, ts: float, *, path: Path | None = None) -> bool:
+    """记成已触发。已经触发过 / 刚被删掉返回 False（不重复推）。"""
+    with connect(path) as con:
+        return con.execute("UPDATE price_alerts SET triggered_at = ? WHERE id = ? "
+                           "AND triggered_at IS NULL", (ts, aid)).rowcount > 0
+
+
+def zone_live_users(*, path: Path | None = None) -> list[dict]:
+    """开了 zone_live、而且有设备可推的人。停用的账号不算。"""
+    with connect(path) as con:
+        rows = con.execute(
+            "SELECT u.id, u.name, u.is_owner FROM users u JOIN notify_prefs p ON p.user_id = u.id "
+            "WHERE p.zone_live = 1 AND u.disabled = 0 "
+            "AND EXISTS (SELECT 1 FROM devices d WHERE d.user_id = u.id) ORDER BY u.id").fetchall()
+    return [{"id": r["id"], "name": r["name"], "is_owner": bool(r["is_owner"])} for r in rows]
+
+
+def get_zone_live(uid: int, *, path: Path | None = None) -> dict[str, dict]:
+    with connect(path) as con:
+        return {r["ticker"]: dict(r) for r in con.execute(
+            "SELECT ticker, pos, lo, hi, in_day, below_day FROM zone_live WHERE user_id = ?", (uid,))}
+
+
+def save_zone_live(uid: int, rows: dict[str, dict], *, path: Path | None = None) -> None:
+    """rows: {代码: {"pos", "lo", "hi", "in_day", "below_day"}}，只写给了的这些票。"""
+    with connect(path) as con:
+        con.executemany(
+            "INSERT INTO zone_live (user_id, ticker, pos, lo, hi, in_day, below_day) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, ticker) DO UPDATE SET "
+            "pos = excluded.pos, lo = excluded.lo, hi = excluded.hi, in_day = excluded.in_day, "
+            "below_day = excluded.below_day",
+            [(uid, t, r["pos"], r["lo"], r["hi"], r.get("in_day"), r.get("below_day"))
+             for t, r in rows.items()])
+
+
+def add_outbox(rows: list[tuple[int, str, str]], ts: float, *, path: Path | None = None) -> None:
+    """rows: [(用户 id, 代码, 一句话)]。"""
+    if not rows:
+        return
+    with connect(path) as con:
+        con.executemany("INSERT INTO alert_outbox (user_id, ticker, text, created) "
+                        "VALUES (?, ?, ?, ?)", [(u, t, x, ts) for u, t, x in rows])
+
+
+def get_outbox(*, before: float | None = None, path: Path | None = None) -> dict[int, list[dict]]:
+    """待发的盘中提醒，按用户分组、先来的在前。before 给了就先删掉比它更早的（过期不发了）。"""
+    with connect(path) as con:
+        if before is not None:
+            con.execute("DELETE FROM alert_outbox WHERE created < ?", (before,))
+        out: dict[int, list[dict]] = {}
+        for r in con.execute("SELECT id, user_id, ticker, text, created FROM alert_outbox "
+                             "ORDER BY created, id"):
+            out.setdefault(r["user_id"], []).append(dict(r))
+        return out
+
+
+def drop_outbox(ids: list[int], *, path: Path | None = None) -> None:
+    if not ids:
+        return
+    with connect(path) as con:
+        con.executemany("DELETE FROM alert_outbox WHERE id = ?", [(i,) for i in ids])
+
+
+def get_user(uid: int, *, path: Path | None = None) -> dict | None:
+    with connect(path) as con:
+        r = con.execute("SELECT id, name, is_owner FROM users WHERE id = ? AND disabled = 0",
+                        (uid,)).fetchone()
+    return {"id": r["id"], "name": r["name"], "is_owner": bool(r["is_owner"])} if r else None
 
 
 # --------------------------------------------------------------------------
