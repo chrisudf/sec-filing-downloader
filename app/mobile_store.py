@@ -1112,7 +1112,7 @@ def start_signup(invite: str, name: str, password: str, email: str, *, now: floa
     email = normalize_email(email)
     code = _email_code()
     salt = secrets.token_bytes(16)
-    pw_hash = _scrypt(password, salt)           # 慢，放在拿写锁之前算
+    pw_hash = _scrypt(password, salt, KDF)      # 慢，放在拿写锁之前算；开号时 kdf 记成 KDF
     invite_hash = _hash(invite.strip())
     with connect(path) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -1184,8 +1184,9 @@ def confirm_signup(email: str, code: str, *, now: float | None = None,
             raise give_up("这个邮箱已经注册过了：直接登录，忘了密码可以用邮箱找回")
         uid = con.execute("INSERT INTO users (name, is_owner, created, email) VALUES (?, 0, ?, ?)",
                           (row["name"], now, email)).lastrowid
-        con.execute("INSERT INTO credentials (user_id, salt, hash, updated) VALUES (?, ?, ?, ?)",
-                    (uid, row["salt"], row["hash"], now))
+        # kdf 要写明：不写就落成列默认的 KDF_LEGACY，按旧参数验新参数算的摘要，登录永远不对
+        con.execute("INSERT INTO credentials (user_id, salt, hash, updated, kdf) "
+                    "VALUES (?, ?, ?, ?, ?)", (uid, row["salt"], row["hash"], now, KDF))
         con.execute("UPDATE invites SET used_by = ?, used_at = ? WHERE code_hash = ?",
                     (row["name"], now, row["invite_hash"]))
         con.execute("DELETE FROM signups WHERE email = ?", (email,))

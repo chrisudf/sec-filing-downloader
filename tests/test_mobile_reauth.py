@@ -54,9 +54,9 @@ def test_require_reauth_rules(db):
 # --------------------------------------------------------------------------
 
 def _register(client, name="alice", pw=PW):
-    reg = client.post("/api/m/auth/register", json={"invite": store.add_invite(),
-                                                    "username": name, "password": pw}).json()
-    return {"Authorization": f"Bearer {reg['token']}"}
+    # 开了邮件时 /auth/register 只认先验邮箱的注册（回 400 need_email），这里直接在库里开号
+    _, token = store.register(store.add_invite(), name, pw)
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _bind(client, h, outbox, email, pw=PW):

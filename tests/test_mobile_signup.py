@@ -43,6 +43,8 @@ def test_signup_creates_account_only_after_code(db):
     assert _users(db) == [{"name": "alice", "email": "alice@example.com"}]
     assert store.list_invites(path=db)[0]["used_by"] == "alice"
     assert store.login("alice", PW, path=db)[0]["name"] == "alice"
+    with store.connect(db) as con:                                  # 摘要按现行参数算、也按它记
+        assert con.execute("SELECT kdf FROM credentials").fetchone()["kdf"] == store.KDF
     assert store.user_for_token(token, path=db)["name"] == "alice"
     with pytest.raises(store.AccountError):                         # 码用过就没了
         store.confirm_signup(email, code, now=1003, path=db)
