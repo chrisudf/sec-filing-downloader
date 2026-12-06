@@ -261,6 +261,29 @@ def test_default_watchlist_follows_toml_order(env):
     assert idx["pe"] is None and idx["zone"] is None and idx["zone_pos"] is None
 
 
+
+def test_risk_lights_pass_through_whitelisted(env):
+    """scanner 的风险灯原样给 app：只留三盏灯，档位按灯重新数；旧扫描没有就是 None。"""
+    client, login, sdir = env
+    _write_scan(sdir, [
+        _res("AAA", "LEFT_ZONE", 95.0, risk={"dd52": True, "below200": None, "market": True,
+                                             "count": 2, "level": "reduce", "label": "降敞口",
+                                             "secret": SECRET}),
+        _res("BBB", "UPTREND", 60.0, risk={"dd52": False, "below200": "yes", "market": False,
+                                           "level": "reduce"}),
+        _res("IDX", "PULLBACK", 500.0)])
+    h = login("alice")
+    d = client.get("/api/m/me/watchlist", headers=h).json()
+    assert _row(d, "AAA")["risk"] == {"dd52": True, "below200": None, "market": True,
+                                      "count": 2, "level": "reduce"}
+    # 坏值当"数据不够"，档位按灯数而不是照抄 scanner 的 level
+    assert _row(d, "BBB")["risk"] == {"dd52": False, "below200": None, "market": False,
+                                      "count": 0, "level": "normal"}
+    assert _row(d, "IDX")["risk"] is None
+    card = client.get("/api/m/ticker/AAA", headers=h).json()
+    assert card["row"]["risk"]["level"] == "reduce"
+    assert SECRET not in json.dumps(d) + json.dumps(card)
+
 def test_own_zone_relabels_state(env):
     client, login, _ = env
     h = login("alice")
