@@ -114,6 +114,7 @@ from . import insider_service  # noqa: E402
 from . import offering_service  # noqa: E402
 from . import ticker_card_service  # noqa: E402
 from . import mobile_service  # noqa: E402
+from . import mobile_legal  # noqa: E402
 
 if VALUATION_ENABLED:
     from . import valuation_service  # noqa: E402
@@ -125,6 +126,7 @@ app.include_router(insider_service.router)
 app.include_router(offering_service.router)
 app.include_router(ticker_card_service.router)
 app.include_router(mobile_service.router)
+app.include_router(mobile_legal.router)
 
 # 手机 app 本身不受 CORS 限制；只有用浏览器调试 app 的网页版 (expo start --web) 时才需要。
 # 逗号分隔的来源，默认不开。
