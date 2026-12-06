@@ -526,6 +526,16 @@ def test_mobile_default_list_replaces_toml_for_default_followers(env, monkeypatc
     assert [r["ticker"] for r in client.get("/api/m/me/watchlist", headers=b).json()["rows"]] ==         ["AAA", "BBB", "IDX"]
 
 
+def test_mobile_default_list_is_capped(env, monkeypatch, caplog):
+    from app import mobile_service as ms
+    monkeypatch.setenv("MOBILE_DEFAULT_TICKERS", ",".join(f"Q{chr(65 + i // 26)}{chr(65 + i % 26)}"
+                                                   for i in range(ms.MOBILE_DEFAULT_MAX + 5)))
+    out = ms._mobile_default_tickers()
+    assert len(out) == ms.MOBILE_DEFAULT_MAX and out[0] == "QAA"
+    assert "只用前" in caplog.text
+    assert ms.MOBILE_DEFAULT_MAX <= ms.SCAN_TICKERS_MAX - 100      # 给个人自选留够名额
+
+
 def test_scan_tickers_include_mobile_defaults_scanner_lacks(env, monkeypatch):
     client, login, _ = env
     a = login("a")

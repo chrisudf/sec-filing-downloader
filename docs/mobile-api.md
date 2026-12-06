@@ -324,7 +324,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 |---|---|---|
 | `MOBILE_DB` | `jobs/mobile/mobile.db` | 用户库路径 |
 | `MOBILE_TOKEN_IDLE_DAYS` | `90` | token 闲置这么多天没用就作废；`0` = 永不过期 |
-| `MOBILE_DEFAULT_TICKERS` | 空（跟 watchlist.toml） | 逗号分隔，没改过自己名单的用户看到的默认名单（按这个顺序）。实时跟随，不在注册时复制；里面 scanner 没有的票会经 `/scan-tickers` 交给 scanner 一起扫 |
+| `MOBILE_DEFAULT_TICKERS` | 空（跟 watchlist.toml） | 逗号分隔，没改过自己名单的用户看到的默认名单（按这个顺序，最多 50 个，多的截掉）。实时跟随，不在注册时复制；里面 scanner 没有的票会经 `/scan-tickers` 交给 scanner 一起扫 |
 | `MOBILE_PUBLIC_DEFAULT_ZONES` | `1` | 设成 `0` 后，非 owner 用户看不到默认价值区，只剩自己填的 |
 | `MOBILE_TRUST_PROXY` | 空 | 设成 `1` 后限流按 `X-Forwarded-For` 认来源 IP。只有服务只能经反向代理访问时才能开（compose 里已开） |
 | `MOBILE_CORS_ORIGINS` | 空 | 逗号分隔的来源。只有用浏览器调试 app 的网页版时才需要 |

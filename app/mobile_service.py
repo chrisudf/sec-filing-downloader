@@ -136,9 +136,13 @@ def auth_gate(request: Request) -> None:
     _throttle(mobile_limit.AUTH, mobile_limit.client_ip(request))
 
 
+MOBILE_DEFAULT_MAX = 50     # SCAN_TICKERS_MAX 是 200，至少给个人自选留 150 个
+
+
 def _mobile_default_tickers() -> list[str]:
     """MOBILE_DEFAULT_TICKERS：手机端单独的默认名单。不设 = 跟 watchlist.toml 走。
-    格式不对的代码跳过（记一条日志），重复的只留第一个。"""
+    格式不对的代码跳过（记一条日志），重复的只留第一个；最多 MOBILE_DEFAULT_MAX 个，
+    多的截掉并记日志 —— /scan-tickers 把这些排在最前，要给个人自选留出名额。"""
     out: list[str] = []
     for raw in os.environ.get("MOBILE_DEFAULT_TICKERS", "").split(","):
         if not raw.strip():
@@ -150,6 +154,9 @@ def _mobile_default_tickers() -> list[str]:
             continue
         if t not in out:
             out.append(t)
+    if len(out) > MOBILE_DEFAULT_MAX:
+        log.warning("MOBILE_DEFAULT_TICKERS 有 %d 个，只用前 %d 个", len(out), MOBILE_DEFAULT_MAX)
+        out = out[:MOBILE_DEFAULT_MAX]
     return out
 
 
