@@ -663,8 +663,12 @@ def delete_zone(uid: int, ticker: str, *, path: Path | None = None) -> None:
 def add_device(uid: int, token: str, platform: str, fcm: str | None = None, *,
                path: Path | None = None) -> int:
     """登记一台设备（已存在就更新，换了用户就换人），返回这个用户现在有几台。
-    fcm 每次登记都整个换掉：旧版 app 不报，就清掉，回到只走 Expo。"""
+    fcm 每次登记都整个换掉：旧版 app 不报，就清掉，回到只走 Expo。
+    Firebase 设备号认的是手机上这次安装，不认账号：别的用户名下还挂着同一个号（换账号登录、
+    旧行没删），就从那边摘掉，免得把别人的通知直发到这台手机。"""
     with connect(path) as con:
+        if fcm:
+            con.execute("UPDATE devices SET fcm = NULL WHERE fcm = ? AND user_id != ?", (fcm, uid))
         con.execute(
             "INSERT INTO devices (token, user_id, platform, updated, fcm) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT (token) DO UPDATE SET user_id = excluded.user_id, "

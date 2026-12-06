@@ -230,3 +230,27 @@ def test_expo_retry_does_not_resend_direct(droid, configured):
     assert [m["to"] for m in expo.sent] == [TOKEN_B, TOKEN_B]    # iOS 第二轮补上
     assert _tick2(expo, fake) == 0 and len(fake.sent) == 1      # 记过账，不再发
     assert push._direct_sent == {}
+
+
+def test_fcm_moves_to_the_user_who_registers_it(env):  # noqa: F811
+    """同一台手机换账号登录：Firebase 设备号只留在新账号名下，旧账号的行回到只走 Expo。"""
+    client, login, _ = env
+    ha, hb = login("alice"), login("bob")
+    client.put("/api/m/me/devices", json={"token": TOKEN_A, "platform": "android", "fcm": FCM_A},
+               headers=ha)
+    client.put("/api/m/me/devices", json={"token": TOKEN_B, "platform": "android", "fcm": FCM_A},
+               headers=hb)
+    with store.connect() as c:
+        rows = dict(c.execute("SELECT token, fcm FROM devices").fetchall())
+    assert rows == {TOKEN_A: None, TOKEN_B: FCM_A}
+
+
+def test_retry_resends_to_a_device_that_re_registered_with_a_new_fcm(droid, configured):
+    _event(droid)
+    expo, fake = FakeExpo(), FakeFcm()
+    expo.status = 503
+    _tick2(expo, fake)
+    store.add_device(_uid("alice"), TOKEN_A, "android", FCM_B)     # 中间换了设备号
+    expo.status = 200
+    _tick2(expo, fake)
+    assert [m["message"]["token"] for m in fake.sent] == [FCM_A, FCM_B]

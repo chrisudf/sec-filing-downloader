@@ -314,9 +314,14 @@ async def deliver(msg: dict, devices: list[dict], post=_post, fcm_post=None) -> 
     return out
 
 
-# 用户 id -> (这份计划的 cursor, 已经直发成功的设备行)。Expo 那边临时失败、整份下一轮重来时，
-# 已经直发收到的安卓不再发一次。只在内存里：进程重启最多重复一条，不值得落库。
-_direct_sent: dict[int, tuple[str, set[str]]] = {}
+# 用户 id -> (这份计划的 cursor, 已经直发成功的 (Expo token, Firebase 设备号))。Expo 那边临时失败、
+# 整份下一轮重来时，已经直发收到的安卓不再发一次。连设备号一起记：中间重新登记换了号的，算新的照发。
+# 只在内存里：进程重启最多重复一条，不值得落库。
+_direct_sent: dict[int, tuple[str, set[tuple[str, str | None]]]] = {}
+
+
+def _reg(d: dict) -> tuple[str, str | None]:
+    return d["token"], d.get("fcm")
 
 
 def _commit(user: dict, p: dict) -> None:
@@ -338,7 +343,7 @@ async def tick(post=_post, now: datetime | None = None, fcm_post=None) -> int:
             if msg and devices:
                 prev = _direct_sent.get(user["id"])
                 already = prev[1] if prev and prev[0] == p["cursor"] else set()
-                todo = [d for d in devices if d["token"] not in already]
+                todo = [d for d in devices if _reg(d) not in already]
                 result = await deliver(msg, todo, post, fcm_post)
                 for token in result["dead"]:
                     await asyncio.to_thread(store.remove_device, token)
@@ -348,7 +353,9 @@ async def tick(post=_post, now: datetime | None = None, fcm_post=None) -> int:
                     await asyncio.to_thread(store.add_tickets, result["tickets"], now.timestamp())
                 if result["retry"]:
                     # 不记账，下一轮整份重来；已经直发到的记下，下一轮跳过
-                    _direct_sent[user["id"]] = (p["cursor"], already | set(result["direct"]))
+                    done = set(result["direct"])
+                    _direct_sent[user["id"]] = (p["cursor"],
+                                                already | {_reg(d) for d in todo if d["token"] in done})
                     continue
                 sent += len(devices) - len(result["dead"])
             await asyncio.to_thread(_commit, user, p)
