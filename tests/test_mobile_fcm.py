@@ -254,3 +254,14 @@ def test_retry_resends_to_a_device_that_re_registered_with_a_new_fcm(droid, conf
     expo.status = 200
     _tick2(expo, fake)
     assert [m["message"]["token"] for m in fake.sent] == [FCM_A, FCM_B]
+
+
+def test_failed_direct_falls_back_once_per_handset(droid, configured):
+    """两行同一个设备号、直发失败：只经最新登记的那行退回 Expo。"""
+    newer = TOKEN_A.replace("a", "c")
+    store.add_device(_uid("alice"), newer, "android", FCM_A)
+    _event(droid)
+    expo, fake = FakeExpo(), FakeFcm()
+    fake.fail = {FCM_A: (500, "INTERNAL")}
+    _tick2(expo, fake)
+    assert sorted(m["to"] for m in expo.sent) == sorted([newer, TOKEN_B])

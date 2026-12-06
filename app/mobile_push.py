@@ -307,8 +307,10 @@ async def deliver(msg: dict, devices: list[dict], post=_post, fcm_post=None) -> 
     for err in r["errors"]:
         log.warning("Firebase 直发: %s", err)
     done = {d["token"] for f in r["ok"] for d in groups[f]}
-    # 设备号失效的也退回 Expo：可能只是换了号，Expo 那边还认
-    rest = [d for d in devices if d["token"] not in done]
+    # 直发没成的退回 Expo（设备号失效的也退：可能只是换了号，Expo 那边还认）。同一台手机挂了
+    # 几行的，只经最新登记的那行退（get_devices 按 updated 升序），不然一台手机收几条
+    stale = {d["token"] for f, rows in groups.items() if f not in r["ok"] for d in rows[:-1]}
+    rest = [d for d in devices if d["token"] not in done and d["token"] not in stale]
     out = await send([{"to": d["token"], **msg} for d in rest], post) if rest else         {"retry": False, "dead": [], "errors": [], "tickets": []}
     out["direct"] = sorted(done)
     return out
