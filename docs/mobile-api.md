@@ -45,7 +45,11 @@
 | POST | `/api/m/auth/register/verify` | 第二步 `{"email", "code"}`：码对了才开号（邮箱记成已验证）、用掉邀请码 → `{"token", "user"}`；错 5 次这次注册作废 |
 | POST | `/api/m/auth/register` | 老的直接注册 `{"invite", "username", "password"}` → `{"token", "user"}`。服务器开了邮件时一律回 400 `code=need_email`（老版本 app 提示升级），没开邮件时照旧能用 |
 | POST | `/api/m/auth/login` | 密码登录 `{"username", "password"}` → `{"token", "user"}` |
-| POST | `/api/m/auth/logout` | 作废当前这个 token |
+| POST | `/api/m/auth/logout` | 作废当前这个 token，它登记的推送设备一起摘掉 |
+| GET | `/api/m/me/sessions` | 我在哪些设备上登录着 → `{"sessions": [{"id", "created", "last_used", "current"}]}`，最近用过的在前；`id` 是 token 摘要的前 12 位，`current` 标出发请求的这一台。`last_used` 一小时最多刷新一次 |
+| DELETE | `/api/m/me/sessions/{id}` | 让那一台退出 → `{"ok": true}`；是当前这台回 400 `code=current_session`（用 `/auth/logout`）；没有这个编号回 404 |
+| POST | `/api/m/me/sessions/revoke-others` | 除了这一台全部退出 → `{"ok", "revoked", "reregister"}`；`reregister` 为真时 app 要把本机的推送重新登记一次（见下面「登录设备」） |
+| POST | `/api/m/me/reauth` | 再确认一次是本人 `{"password"}`（没密码、绑了 Google 的带 `{"id_token"}`）→ `{"ok", "minutes"}`：当前这个登录在 `minutes`（10）分钟内算「刚确认过」，管理员的写操作要它 |
 | POST | `/api/m/me/password` | 改密码 `{"old", "new"}`；别的设备的 token 一并作废 |
 | POST | `/api/m/me/delete` | 删除账号 `{"password"}`（没设过密码的 Google 用户改带 `{"id_token"}`）；这个人的所有数据一并删掉 |
 | POST | `/api/m/auth/reset` | 凭重置码（管理员给的或邮件收到的）设新密码 `{"username", "code", "password"}`（`username` 的值可以是用户名，也可以是绑定的邮箱） → `{"token", "user"}`；别的设备全部退出 |
@@ -59,7 +63,9 @@
 | POST | `/api/m/me/email/remove` | 解绑邮箱 `{"password"}`（或 `{"id_token"}`） |
 | DELETE | `/api/m/me/google`、`/api/m/me/email` | 老版本 app 的解绑，带不了密码：只对既没密码也没绑 Google 的账号放行，其余回 400 `code=reauth_required` |
 
-管理员（`is_owner`）才能用的，别人调回 403：
+管理员（`is_owner`）才能用的，别人调回 403。**会改东西的那几个**（发 / 改 / 作废邀请码、生成重置码、
+让人退出、停用、删除）还要求当前这个登录刚确认过是本人，否则回 403 + `code: "reauth_required"`
+（见下面「管理员的写操作要先确认」）；两个 GET 不用：
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
@@ -67,9 +73,11 @@
 | POST | `/api/m/admin/invites` | 发一个邀请码 `{"note": "给妈妈", "permanent": false}`（备注最多 60 字；`permanent` = 不过期，仍然只能注册一个账号）→ 同上一行的字段加 `code`。**明文只给这一次** |
 | PATCH | `/api/m/admin/invites/{id}` | 没用过的码改成永久 / 改回按天过期 `{"permanent": true}` → 改后的这一条；改回时仍从生成那天算，超过了立刻失效；用过的或找不到回 404 |
 | DELETE | `/api/m/admin/invites/{id}` | 作废一个还没用的邀请码；用过的或找不到回 404 |
-| GET | `/api/m/admin/users` | 用户列表：`id`、`name`、`is_owner`、`created`、`last_seen`（最近用 token 的时间）、`sessions`（登录着的设备数）、`devices`（登记推送的设备数）、`has_password`、`me` |
-| POST | `/api/m/admin/users/{id}/reset-code` | 给这个人生成重置码 → `{"code", "name", "minutes"}`；之前没用的作废 |
+| GET | `/api/m/admin/users` | 用户列表：`id`、`name`、`is_owner`、`created`、`last_seen`（最近用 token 的时间）、`sessions`（登录着的设备数）、`devices`（登记推送的设备数）、`has_password`、`disabled`（停用了没有）、`me` |
+| POST | `/api/m/admin/users/{id}/reset-code` | 给这个人生成重置码 → `{"code", "name", "minutes"}`；之前没用的作废；停用的账号回 400（先恢复） |
 | POST | `/api/m/admin/users/{id}/sign-out` | 让这个人所有设备退出登录、删掉他的推送设备（手机丢了时用）；不能对自己用 |
+| POST | `/api/m/admin/users/{id}/disable` | 停用 / 恢复 `{"disabled": true}` → `{"ok", "disabled", "revoked"}`。停用 = 全部登录作废、推送设备摘掉、没用的重置码和邮箱验证码作废，之后密码、Google、重置码都登录不了（403 `code=account_disabled`「账号已停用，找管理员」）；名单、价值区、设置留着，恢复后重新登录接着用。不能对自己、对别的管理员用（400） |
+| POST | `/api/m/admin/users/{id}/delete` | 删号 → `{"ok", "name"}`：和本人在 app 里删号删的是同一批东西，找不回来。不能对自己、对别的管理员用（400） |
 
 ## 用户、token 和密码
 
@@ -101,7 +109,8 @@ python -m app.mobile_store backup /app/jobs/backup-tmp/x.db   # 在线备份 + �
   （OWASP 现行建议里的一档，一次约 32 MB 内存、0.2 秒，同时最多算两个），跟着每条记录存在
   `credentials.kdf` 里。老库里的是 N=2^14、r=8、p=1 算的：照样能登录，本人下次用密码登录
   成功时顺手按现行参数重算，不用谁动手。以后要再调，改 `mobile_store.KDF` 一行。
-- 每登录一次发一个新 token（一台设备一个）。退出登录作废当前这一个；改密码作废别的设备的。
+- 每登录一次发一个新 token（一台设备一个）。退出登录作废当前这一个；改密码作废别的设备的；
+  也可以在「登录设备」里单独让某一台退出（`/me/sessions`）。
 - 同一个来源 IP 对同一个用户名密码连错 5 次，这个来源锁 15 分钟（锁着的时候密码对也不行）。
   只锁试密码的那个来源：按用户名锁的话，知道用户名的人随便输几次错密码就能把本人一直挡在
   外面。另有一道兜底防换着 IP 试：一个用户名 15 分钟里不分来源总共错 50 次，所有来源都停到
@@ -156,6 +165,40 @@ Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号 / 换绑�
 - 改动之后发通知邮件（开通了邮件、而且这个人绑着邮箱时）：邮箱被换掉 / 解绑 → 发到**原来的**
   邮箱；绑定 / 换绑 / 解绑 Google、密码被重置码改掉 → 发到绑定的邮箱。回应发出去以后才发信，
   发不出去只记日志，不影响这次操作。通知里提到别的邮箱时只写 `a***@example.com`。
+
+### 登录设备
+
+每登录一次发一个 token，一个 token 就是一台「登录着的设备」。`GET /me/sessions` 列出来，可以单独
+让某一台退出，或者一次把别的全退掉（手机丢了、在别人电脑上登过）。服务器不知道设备型号，只有
+登录时间和最近用的时间，app 按这两个时间让人认。
+
+推送登记跟着走：`PUT /me/devices` 现在会记下是哪个登录报上来的，那个登录被作废（单独退出、
+「别的全部退出」、改密码、重置密码、退出登录）时这条登记一起摘掉 —— 退出了的设备不该接着收这个
+账号的通知。升级之前登记的没记这一项，分不清是哪台的：单独退出一台时不动它们；「别的全部退出」
+时一起摘掉（和管理员「让他退出」一个口径），本机那条可能也在里面，所以回应里 `reregister` 为真时
+app 要把本机重新登记一次（再调一次 `PUT /me/devices`）。每台设备打开新版 app 重新登记一次以后，
+就都记上了。
+
+被退出的设备上，报价推送的 WebSocket 最多 5 分钟后断开（`STREAM_RECHECK`，和退出登录、改密码
+一样）；管理员让人退出、停用、删号是马上断（4401）。
+
+### 管理员的写操作要先确认
+
+管理员的 token 被人拿到（手机没锁屏、token 泄露）时，不能直接拿它发邀请码、给别人生成重置码、
+停用和删别人的号。这些接口要求**当前这个登录**在 10 分钟内确认过是本人：
+
+- `POST /me/reauth` 带密码（没设过密码、绑了 Google 的带刚重新登录拿到的 `id_token`），对了就记在
+  这个 token 上（`tokens.reauth_at`，存库：服务重启、多个 worker 都认）。错误和上一节一样：没带
+  400 `reauth_required`，不对 400 `reauth_failed`，额度也是那一份（10 分钟 10 次）。
+- 刚用密码 / Google / 重置码登录（或刚注册）换来的 token 直接算确认过，10 分钟内不用再输。
+  老版本 app 没有确认的界面：重新登录一次，10 分钟内照常能用管理页。
+- 没确认过或过期了：403 + `code: "reauth_required"`。app 弹输密码的框 → `/me/reauth` → 重试。
+- 只认确认的那一个 token，别的设备各确认各的。
+- 既没密码也没绑 Google 的管理员（命令行建的号）没有东西可以确认，放行。这种号只靠 token 保护，
+  **建议给管理员设个密码**（`python -m app.mobile_store set-password 名字`），这道关才生效。
+
+停用和恢复也可以在服务器上用命令行做：`python -m app.mobile_store disable-user 名字` /
+`enable-user 名字`（管理员互相停用不了，要停用管理员只能走这里）。
 
 备份：`python -m app.mobile_store backup 路径` 在线备份一份（服务照跑）并做完整性检查；droplet 上
 每天怎么跑见 README「部署到 droplet」。

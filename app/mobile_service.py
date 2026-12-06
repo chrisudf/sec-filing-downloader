@@ -34,6 +34,10 @@
     POST   /api/m/auth/register         老的直接注册（不验邮箱）：服务器开了邮件时回 400 code=need_email
     POST   /api/m/auth/login            密码登录 {"username", "password"} -> {"token", "user"}
     POST   /api/m/auth/logout           作废当前这个 token
+    GET    /api/m/me/sessions           我在哪些设备上登录着 -> {"sessions": [{"id", "created", "last_used", "current"}]}
+    DELETE /api/m/me/sessions/{id}      让那一台退出（当前这台用 logout）
+    POST   /api/m/me/sessions/revoke-others  除了这一台全部退出 -> {"ok", "revoked", "reregister"}
+    POST   /api/m/me/reauth             再确认一次是本人 {"password" | "id_token"} -> {"ok", "minutes"}
     POST   /api/m/me/password           改密码 {"old", "new"}，别的设备要重新登录
     POST   /api/m/me/delete             删除账号 {"password"}：这个人的所有数据一并删掉
     POST   /api/m/auth/reset            凭重置码（管理员给的或邮件收到的）设新密码 {"username", "code", "password"}
@@ -58,6 +62,10 @@
     GET    /api/m/admin/users           用户列表（最后活跃、登录设备数）
     POST   /api/m/admin/users/{id}/reset-code   给这个人生成重置码 -> {"code", "name", "minutes"}
     POST   /api/m/admin/users/{id}/sign-out     让这个人所有设备退出登录
+    POST   /api/m/admin/users/{id}/disable      停用 / 恢复 {"disabled": bool}
+    POST   /api/m/admin/users/{id}/delete       删号
+                                        （会改东西的几个要求当前登录 10 分钟内确认过是本人：
+                                        POST /me/reauth，否则 403 code=reauth_required）
 
 登录：请求头 Authorization: Bearer <token>。token 要么用 `python -m app.mobile_store` 发，
 要么来自上面的注册 / 密码登录（auth 开头的两个不用带 token）。
@@ -127,6 +135,20 @@ def current_user(authorization: str | None = Header(default=None)) -> dict:
 def owner_user(user: dict = Depends(current_user)) -> dict:
     if not user["is_owner"]:
         raise edgar.EdgarError(403, "只有管理员能用")
+    return user
+
+
+REAUTH_NEEDED = "这一步要先确认是你本人（再输一次密码）。看不到输入框的话，把 app 更新到最新版"
+
+
+def owner_confirmed(user: dict = Depends(owner_user)) -> dict:
+    """管理员的写操作用这个：当前这个登录要在 REAUTH_MINUTES 分钟内确认过是本人
+    （POST /me/reauth，或者刚用密码 / Google 登录）。管理员的 token 被人拿到时，
+    不能直接拿它发邀请码、给人生成重置码、停用和删别人的号。
+    既没密码也没绑 Google 的管理员（命令行建的号）没有可以拿来确认的东西，放行 ——
+    这种号等于只靠 token 保护，最好给它设个密码。"""
+    if not store.reauth_exempt(user["id"]) and not store.reauth_fresh(user["token"]):
+        raise edgar.EdgarError(403, REAUTH_NEEDED, code="reauth_required")
     return user
 
 
@@ -622,7 +644,8 @@ class InvitePatch(BaseModel):
 
 
 def _account_error(e: store.AccountError) -> edgar.EdgarError:
-    return edgar.EdgarError(429 if e.locked else 400, str(e), code=e.code)
+    status = 429 if e.locked else 403 if e.code == "account_disabled" else 400
+    return edgar.EdgarError(status, str(e), code=e.code)
 
 
 @router.post("/auth/register", dependencies=[Depends(auth_gate)])
@@ -669,6 +692,31 @@ def logout(user: dict = Depends(current_user)):
     return {"ok": True}
 
 
+# ---- 登录设备：看自己在哪些设备上登录着，让别的退出 ----
+
+@router.get("/me/sessions")
+def my_sessions(user: dict = Depends(current_user)):
+    return {"sessions": store.list_sessions(user["id"], user["token"])}
+
+
+@router.delete("/me/sessions/{sid}")
+def revoke_session(sid: str, user: dict = Depends(current_user)):
+    done = store.revoke_session(user["id"], sid.strip().lower(), current=user["token"])
+    if done == "current":
+        raise edgar.EdgarError(400, "这是你现在用的这台：要退出就用「退出登录」",
+                               code="current_session")
+    if done != "ok":
+        raise edgar.EdgarError(404, "没有这个登录，可能已经退出了")
+    return {"ok": True}
+
+
+@router.post("/me/sessions/revoke-others")
+def revoke_other_sessions(user: dict = Depends(current_user)):
+    revoked, reregister = store.revoke_other_sessions(user["id"], user["token"])
+    # reregister：摘掉了分不清是哪台的老推送登记，本机的可能也在里面 —— app 把本机重新登记一次
+    return {"ok": True, "revoked": revoked, "reregister": reregister}
+
+
 def _google_sub(id_token: str | None) -> str | None:
     return mobile_google.verify(id_token)["sub"] if id_token else None
 
@@ -684,6 +732,24 @@ def _require_reauth(user: dict, password: str | None, id_token: str | None) -> N
     """换绑 / 解绑邮箱和 Google 之前：再确认一次是本人（store.require_reauth）。"""
     _reauth_throttle(user, password, id_token)
     store.require_reauth(user["id"], password, _google_sub(id_token))
+
+
+class ReauthBody(BaseModel):
+    """再确认一次是本人：有密码的给 password；没设过密码、绑了 Google 的给刚重新登录拿到的 id_token。"""
+    password: str | None = Field(default=None, max_length=200)
+    id_token: str | None = Field(default=None, max_length=8192)
+
+
+@router.post("/me/reauth")
+def reauth(body: ReauthBody, user: dict = Depends(current_user)):
+    """把当前这个登录记成「刚确认过是本人」，REAUTH_MINUTES 分钟内管理员的写操作不用再问。
+    只认当前这一个 token，别的设备各确认各的。"""
+    try:
+        _require_reauth(user, body.password, body.id_token)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    store.mark_reauth(user["token"])
+    return {"ok": True, "minutes": store.REAUTH_MINUTES}
 
 
 def _notify_mail(background: BackgroundTasks, to: str | None, subject_text: tuple[str, str]) -> None:
@@ -735,12 +801,6 @@ class GoogleBody(BaseModel):
     # 没密码的带 reauth_id_token —— 现在绑着的那个 Google 账号刚重新登录拿到的 ID token
     password: str | None = Field(default=None, max_length=200)
     reauth_id_token: str | None = Field(default=None, max_length=8192)
-
-
-class ReauthBody(BaseModel):
-    """再确认一次是本人：有密码的带 password，没密码、绑了 Google 的带 id_token。"""
-    password: str | None = Field(default=None, max_length=200)
-    id_token: str | None = Field(default=None, max_length=8192)
 
 
 class EmailBody(ReauthBody):
@@ -962,7 +1022,7 @@ def admin_invites(user: dict = Depends(owner_user)):
 
 
 @router.post("/admin/invites")
-def admin_new_invite(body: InviteBody, user: dict = Depends(owner_user)):
+def admin_new_invite(body: InviteBody, user: dict = Depends(owner_confirmed)):
     note = body.note.strip()
     if len(note) > NOTE_MAX:
         raise edgar.EdgarError(400, f"备注最多 {NOTE_MAX} 个字")
@@ -972,7 +1032,7 @@ def admin_new_invite(body: InviteBody, user: dict = Depends(owner_user)):
 
 
 @router.patch("/admin/invites/{iid}")
-def admin_patch_invite(iid: str, body: InvitePatch, user: dict = Depends(owner_user)):
+def admin_patch_invite(iid: str, body: InvitePatch, user: dict = Depends(owner_confirmed)):
     """没用过的码改成永久 / 改回按天过期（改回时仍从生成那天算，超过了就立刻失效）。"""
     if not store.set_invite_permanent(iid, body.permanent):
         raise edgar.EdgarError(404, "没有这个邀请码，或者已经用过了")
@@ -980,7 +1040,7 @@ def admin_patch_invite(iid: str, body: InvitePatch, user: dict = Depends(owner_u
 
 
 @router.delete("/admin/invites/{iid}")
-def admin_revoke_invite(iid: str, user: dict = Depends(owner_user)):
+def admin_revoke_invite(iid: str, user: dict = Depends(owner_confirmed)):
     if not store.revoke_invite(iid):
         raise edgar.EdgarError(404, "没有这个邀请码，或者已经用过了")
     return {"ok": True}
@@ -991,7 +1051,8 @@ def admin_users(user: dict = Depends(owner_user)):
     return {"users": [{"id": u["id"], "name": u["name"], "is_owner": bool(u["is_owner"]),
                        "created": u["created"], "last_seen": u["last_seen"],
                        "sessions": u["tokens"], "devices": u["devices"],
-                       "has_password": bool(u["has_password"]), "me": u["id"] == user["id"]}
+                       "has_password": bool(u["has_password"]), "disabled": bool(u["disabled"]),
+                       "me": u["id"] == user["id"]}
                       for u in store.list_users()],
             "token_idle_days": store.token_idle_days()}
 
@@ -1004,18 +1065,64 @@ def _target(uid: int) -> dict:
 
 
 @router.post("/admin/users/{uid}/reset-code")
-def admin_reset_code(uid: int, user: dict = Depends(owner_user)):
+def admin_reset_code(uid: int, user: dict = Depends(owner_confirmed)):
     target = _target(uid)
+    if target["disabled"]:
+        raise edgar.EdgarError(400, "这个账号已停用：先恢复，再给重置码")
     code = store.new_reset_code(uid)
     return {"code": code, "name": target["name"], "minutes": store.RESET_MINUTES}
 
 
+async def _kick_streams(uid: int) -> None:
+    """登录全被作废的人：连着的报价推送马上断开（不然要等 STREAM_RECHECK 才发现）。"""
+    try:
+        await mobile_stream.hub.kick_user(uid)
+    except Exception as e:      # noqa: BLE001 —— 断不掉也不影响这次操作，最多晚几分钟
+        log.warning("mobile stream kick: %s", e)
+
+
+def _other_member(uid: int, me: dict, verb: str) -> dict:
+    """停用 / 删除的对象：不能是自己，不能是别的管理员（管理员之间互相动不了，要动用命令行）。"""
+    target = _target(uid)
+    if uid == me["id"]:
+        raise edgar.EdgarError(400, f"不能{verb}自己")
+    if target["is_owner"]:
+        raise edgar.EdgarError(400, f"不能{verb}别的管理员")
+    return target
+
+
 @router.post("/admin/users/{uid}/sign-out")
-def admin_sign_out(uid: int, user: dict = Depends(owner_user)):
+async def admin_sign_out(uid: int, user: dict = Depends(owner_confirmed)):
     _target(uid)
     if uid == user["id"]:
         raise edgar.EdgarError(400, "不能让自己退出：在设置里退出登录，或改密码")
-    return {"ok": True, "revoked": store.sign_out_user(uid)}
+    revoked = store.sign_out_user(uid)
+    await _kick_streams(uid)
+    return {"ok": True, "revoked": revoked}
+
+
+class DisableBody(BaseModel):
+    disabled: bool
+
+
+@router.post("/admin/users/{uid}/disable")
+async def admin_disable(uid: int, body: DisableBody, user: dict = Depends(owner_confirmed)):
+    """停用 / 恢复。停用 = 全部登录作废、推送设备摘掉、之后什么方式都登录不了；
+    名单、价值区、设置留着。恢复后对方要重新登录。"""
+    _other_member(uid, user, "停用")
+    revoked = store.set_disabled(uid, body.disabled)
+    if body.disabled:
+        await _kick_streams(uid)
+    return {"ok": True, "disabled": body.disabled, "revoked": revoked}
+
+
+@router.post("/admin/users/{uid}/delete")
+async def admin_delete(uid: int, user: dict = Depends(owner_confirmed)):
+    """删号：和本人在 app 里删号删的是同一批东西，删了找不回来。"""
+    _other_member(uid, user, "删除")
+    name = store.admin_delete_user(uid)
+    await _kick_streams(uid)
+    return {"ok": True, "name": name}
 
 
 @router.get("/me/watchlist")
@@ -1133,7 +1240,8 @@ def put_device(body: DeviceBody, user: dict = Depends(current_user)):
     fcm = (body.fcm or "").strip() or None
     if fcm is not None and (body.platform != "android" or not mobile_push.valid_fcm(fcm)):
         raise edgar.EdgarError(400, "Firebase 设备号格式不对")
-    store.add_device(user["id"], token, body.platform, fcm)
+    # 记下是哪个登录报上来的：这个登录被单独作废时，这条登记一起摘掉
+    store.add_device(user["id"], token, body.platform, fcm, session=user["token"])
     return _notify(user)
 
 
@@ -1487,7 +1595,8 @@ async def stream(ws: WebSocket):
     if user is None:
         await ws.close(4401)
         return
-    client = mobile_stream.Client(ws.send_json, user, close=lambda: ws.close(4429))
+    client = mobile_stream.Client(ws.send_json, user, close=lambda: ws.close(4429),
+                                  kick=lambda: ws.close(4401))
     try:
         mobile_stream.hub.join(client)
     except mobile_stream.Full:

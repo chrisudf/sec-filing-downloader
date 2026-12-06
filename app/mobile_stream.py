@@ -264,9 +264,10 @@ def make_source():
 # --------------------------------------------------------------------------
 
 class Client:
-    def __init__(self, send, user: dict, close=None):
+    def __init__(self, send, user: dict, close=None, kick=None):
         self.send = send                # async (dict) -> None
         self.close = close              # async () -> None：被中枢踢掉时关掉连接
+        self.kick = kick                # async () -> None：这个人的登录被作废时关掉连接（没给就用 close）
         self.user = user
         self.tickers: list[str] = []
 
@@ -324,6 +325,18 @@ class Hub:
             await self.stop()
         else:
             await self._sync_upstream()
+
+    async def kick_user(self, uid: int) -> int:
+        """这个人的登录全被作废了（管理员让他退出、停用、删号）：他连着的手机马上断开，
+        不等下一次重查 token。返回断了几条。"""
+        mine = [c for c in self.clients if c.user["id"] == uid]
+        for c in mine:
+            shut = c.kick or c.close
+            if shut:
+                with contextlib.suppress(Exception):
+                    await shut()
+            await self.leave(c)
+        return len(mine)
 
     async def set_tickers(self, client: Client, tickers: list[str]) -> None:
         others = {t for c in self.clients if c is not client for t in c.tickers}
