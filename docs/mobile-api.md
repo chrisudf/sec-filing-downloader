@@ -28,7 +28,7 @@
 | GET | `/api/m/company/search?q=apple&limit=10` | 按公司名或代码找票 → `{"results": [{"ticker", "name"}], "table_loaded"}`（见下面「按公司名找票」） |
 | GET | `/api/m/quotes?tickers=A,B` | 实时报价：现价、涨跌、盘前 / 盘后价、交易时段（见下面「实时报价」） |
 | WS | `/api/m/stream` | 推送报价：有成交就推，每秒最多一次（见下面「推送报价」） |
-| GET | `/api/m/me/notify` | 推送：服务器开没开（`server_enabled`）、盘中提醒开没开（`alerts_enabled`）、我登记了几台设备、各类别开关（`prefs`，含 `zone_live`）、静音时段 |
+| GET | `/api/m/me/notify` | 推送：服务器开没开（`server_enabled`）、盘中提醒开没开（`alerts_enabled`）、我登记了几台设备、各类别开关（`prefs`，含 `zone_live`、`brief`）、静音时段 |
 | PUT | `/api/m/me/notify` | 改类别开关和静音时段，只改给了的项 `{"calendar": true}`、`{"quiet": {"start": "22:00", "end": "07:30", "tz": "Australia/Brisbane"}}`；`{"quiet": null}` 取消 |
 | GET | `/api/m/me/alerts` | 价格提醒 → `{"alerts": [{"id", "ticker", "kind": "above"\|"below", "price", "created", "triggered_at"}], "max": 50, "server_enabled"}`（见下面「盘中提醒」） |
 | POST | `/api/m/me/alerts` | 加一条 `{"ticker", "kind", "price"}` → 同 GET；填得不对 400，满 50 条 400 `code=alert_limit`，和一条还在等的一模一样 400 `code=alert_duplicate` |
@@ -38,6 +38,7 @@
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
 | GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒） |
+| GET | `/api/m/earnings/{ticker}` | 财报速看：最近一份业绩新闻稿的实际数、和预期差多少、要点；下次财报前的预期（见下面「财报速看」） |
 | GET | `/api/m/13f/{ticker}` | 13F 大佬动向：跟踪的管理人上一季建 / 加 / 减 / 清（见下面「13F 大佬动向」）；数据还没生成回 503 |
 
 | GET | `/api/m/logo/{ticker}` | 标的图标，128×128 PNG。**不用登录**；没有回 404 |
@@ -85,6 +86,8 @@
 | POST | `/api/m/admin/users/{id}/sign-out` | 让这个人所有设备退出登录、删掉他的推送设备（手机丢了时用）；不能对自己用 |
 | POST | `/api/m/admin/users/{id}/disable` | 停用 / 恢复 `{"disabled": true}` → `{"ok", "disabled", "revoked"}`。停用 = 全部登录作废、推送设备摘掉、没用的重置码和邮箱验证码作废，之后密码、Google、重置码都登录不了（403 `code=account_disabled`「账号已停用，找管理员」）；名单、价值区、设置留着，恢复后重新登录接着用。不能对自己、对别的管理员用（400） |
 | POST | `/api/m/admin/users/{id}/delete` | 删号 → `{"ok", "name"}`：和本人在 app 里删号删的是同一批东西，找不回来。不能对自己、对别的管理员用（400） |
+| GET | `/api/m/admin/earnings` | 财报速看的状态：轮询在不在跑、模型配了哪家、最近 10 份各自的结果和用量 |
+| POST | `/api/m/admin/earnings/run` | `{"ticker"}`：现在就把这只票最近一份业绩 8-K 跑一遍（不推送）。配好 key 后用它确认整条链是通的 |
 
 ## 用户、token 和密码
 
@@ -445,6 +448,160 @@ Dataroma 的，那边只给自己看；这里是多用户 app，不转发别人�
 0 12 * * * cd /opt/sec-filing-downloader/deploy && docker compose exec -T sec-downloader python -m app.mobile_13f >> /root/logs/sec-13f.log 2>&1
 ```
 
+## 财报速看
+
+公司的业绩新闻稿一到 SEC，就取下来让大模型读，抽出各项数字和要点，和事先存好的一致预期比，
+推到手机、放进个股页和动态页。代码在 `app/mobile_earnings.py`（盯、取、存、推）、
+`app/earnings_extract.py`（提示词、校验、判定，纯函数）、`app/llm.py`（调哪家模型）。
+
+**默认不启动**，`MOBILE_EARNINGS=1` 才在服务启动时起轮询（和推送一样只支持单进程部署）。
+不开时接口照常在，只是没有内容。
+
+### 一份速看怎么来的
+
+1. **事先存预期**：每个工作日美东中午给名单里每只票存一次一致预期（yfinance：本季和下季的
+   营收、EPS）。财报一出 Yahoo 就把「本季」换成下一季，所以必须提前存；比的时候用文件到 SEC
+   之前存下的最后一份（不超过 14 天）。
+2. **盯申报列表**：日历上今天前后一天要出财报的公司，在盘前（06:00–09:35）和盘后
+   （16:00–18:30，美东）每 10 秒读一次；其余公司窗口内每 5 分钟、窗口外每 30 分钟读一次，
+   兜住日历不准和临时公告。只认 8-K 里带 2.02 条目（业绩）的。
+3. **取新闻稿**：8-K 的 EX-99.1 附件，转成文字。
+4. **模型填表**：让模型按固定的 JSON 表填数字（每个数字带原文片段）、指引、要点、一句话摘要。
+5. **程序校验和判定**：每个数字必须能在它给的原文片段里找到、片段必须能在新闻稿里找到，
+   对不上的丢掉；要点的出处在原文里找不到的也丢。超预期 / 不及 / 符合是程序算的
+   （营收差 0.5% 以内算符合；EPS 到分相同或差 1% 以内算符合；指引差 1% 以内算符合），不由模型判断。EPS 用 GAAP 还是
+   调整后，看哪一个和预期的同比基数对得上。
+6. **存盘、推送**：按 SEC 的 accession 号存一个文件（`jobs/earnings/filings/`），之后谁来看都读它，
+   不再调模型。
+
+没配模型、模型失败、新闻稿是图片时照样存一份、照样推一条「XX 业绩已公布」带事先存好的预期，
+只是没有实际数；配好以后管理员可以重跑。
+
+### 能比的和不能比的
+
+| 项目 | 实际数 | 预期 |
+|---|---|---|
+| 营收、EPS | 新闻稿 | 有（yfinance 的一致预期） |
+| 下季营收 / EPS 指引 | 新闻稿（给了才有） | 有（下季的一致预期） |
+| 毛利率、营业利润、净利润 | 新闻稿 | **没有**——免费数据源不给，只列实际数和同比 |
+| 分部数字 | 只进要点，不单列 | 没有 |
+
+外国发行人（TSM、ASML 这类交 6-K 的）不处理。
+
+### `GET /api/m/earnings/{ticker}`
+
+只读已经存好的文件，不联网、不调模型。
+
+```json
+{
+  "ticker": "NVDA",
+  "watching": true,            // 服务器开没开 MOBILE_EARNINGS
+  "llm": true,                 // 服务器配没配模型
+  "upcoming": {                // 下次财报前的预期；没存过是 null
+    "date": "2027-02-24", "taken_at": "2026-12-07T17:00:03+00:00",
+    "revenue": "$65.20B", "eps": "2.88", "analysts": 41
+  },
+  "brief": {                   // 最近一份；没有是 null
+    "accession": "0001045810-26-000088", "ticker": "NVDA", "company": "NVIDIA CORP",
+    "form": "8-K", "filed": "2026-11-17", "accepted_at": "2026-11-17T21:20:51+00:00",
+    "status": "complete",      // 不是 complete 时 rows 为空，title / body 里是预期和原因
+    "title": "NVDA Q3 FY2027 财报",
+    "body": "营收 $57.01B 超预期 +3.6% · EPS 2.68（non-GAAP） 超预期 +6.1%",
+    "report_type": "quarterly_results", "fiscal_period": "Q3 FY2027",
+    "summary": "一句话摘要（模型写的）",
+    "rows": [
+      {"key": "revenue", "label": "营收", "actual": "$57.01B", "expected": "$55.00B",
+       "diff": "+3.6%", "verdict": "beat", "verdict_text": "超预期", "yoy": "+20.0%",
+       "primary": true}
+    ],
+    "points": [{"text": "数据中心营收同比增长 66%", "quote": "原文那一句"}],
+    "highlights": [{"label": "数据中心营收", "raw": "51.2", "unit": "B", "quote": "原文那一句"}],
+    "notes": ["给人看的说明，比如 EPS 用的是调整后口径"],
+    "sources": [{"label": "本期营收", "raw": "57,006", "quote": "Revenue | $57,006 | $47,505"}],
+    "urls": {"index": "SEC 申报页", "exhibit": "新闻稿原文"},
+    "consensus_at": "2026-11-17T17:00:00+00:00",
+    "model": "claude-opus-5-5"
+  }
+}
+```
+
+`rows` 里先是营收和 EPS，然后是毛利率、营业利润、净利润（有就列），最后是指引。`verdict` 是
+`beat` / `miss` / `inline` / `null`（没有预期可比）。数字都已经排好版，app 不用再算。
+`primary` 为假的行（另一个口径的 EPS 和毛利率、营业利润、净利润、营收和 EPS 以外的指引）app 默认收在
+「更多指标」里。
+用量、失败原因、被校验丢掉的字段只在管理接口里。
+
+动态页（`/api/m/feed`）里最近 7 天的速看各占一条：`kind` 是 `brief`，`id` 是 `brief:{accession}`。
+
+### 推送
+
+类别 `brief`（默认开）。登记了设备、名单里有这只票、开着这一类的人各一条，标题和正文就是上面的
+`title` / `body`，点进去是那只票。文件到 SEC 超过 6 小时才发现的（重启、补录）不推。落在静音
+时段里的先排着，静音结束再发；排了超过一天的不发了。要 `MOBILE_PUSH=1`。
+
+### 用哪家模型
+
+`app/llm.py` 一个入口，三种接法，换一家只改环境变量：
+
+| `LLM_PROVIDER` | 是什么 | 必填 |
+|---|---|---|
+| `anthropic` | Claude，官方 SDK | `ANTHROPIC_API_KEY`（或 `LLM_API_KEY`）。模型默认 `claude-opus-5-5` |
+| `openai` | OpenAI，官方 SDK | `OPENAI_API_KEY`（或 `LLM_API_KEY`）+ `LLM_MODEL` |
+| `compatible` | 任何说 OpenAI 接口的服务：自己起的 Ollama / vLLM / LM Studio，或 Together、Groq、DeepSeek、OpenRouter | `LLM_BASE_URL` + `LLM_MODEL`；要 key 的再给 `LLM_API_KEY` |
+
+`LLM_PROVIDER` 不设时看有哪把 key（先 Anthropic 后 OpenAI）。例子：
+
+```
+# Claude
+ANTHROPIC_API_KEY=...
+
+# OpenAI
+OPENAI_API_KEY=...
+LLM_MODEL=<模型名>
+
+# 本机 Ollama 起的开源模型
+LLM_PROVIDER=compatible
+LLM_BASE_URL=http://host.docker.internal:11434/v1
+LLM_MODEL=<模型名>
+
+# 托管的开源模型（以 OpenRouter 为例）
+LLM_PROVIDER=compatible
+LLM_BASE_URL=https://openrouter.ai/api/v1
+LLM_API_KEY=...
+LLM_MODEL=<模型名>
+```
+
+还可以配一个后备（`LLM_FALLBACK_PROVIDER` / `_MODEL` / `_API_KEY` / `_BASE_URL`）：首选没成功时
+换它再试一次，可以是同一家的另一个模型，也可以是另一家。
+
+`compatible` 的服务不一定支持按 JSON Schema 输出：默认先按 Schema 要，服务回 400 / 422 就退到
+普通 JSON 模式，再不行只靠提示词。不管哪种，回答都当成不可信的输入过一遍第 5 步的校验。
+小的开源模型常见的问题是漏填、填错单位，结果是那几项被丢掉、显示「没抽到」，不会显示错的数。
+
+配好以后先确认是通的（各调一次模型）：
+
+```
+docker compose exec sec-downloader python -m app.llm                   # 只问模型一句
+docker compose exec sec-downloader python -m app.mobile_earnings NVDA  # 跑一只票最近一份，打印结果
+```
+
+或者在 app 的管理页点「跑一遍」（`POST /api/m/admin/earnings/run`）。
+
+**新闻稿全文会发给配的那家模型服务。**内容本身是公开文件，不含用户数据。
+
+### 花多少
+
+一份新闻稿转成文字一般 1–4 万字符，一次调用进去约 1–3 万 token、出来 2–4 千 token。一只票一个季度
+一次，名单 100 只票一年约 400 次。具体多少钱看用哪个模型，以那家的价目为准。
+`MOBILE_EARNINGS_BACKFILL=1` 会在第一次见到每只票时把它最近一份也跑一遍（每只票多一次调用），
+默认关。
+
+### 出事了怎么知道
+
+服务器或进程挂了什么都发不出来，所以另有一条带外的心跳：`MOBILE_EARNINGS_HEARTBEAT_URL` 配一个
+心跳服务（healthchecks.io 这类）的地址，轮询正常时每 5 分钟报一次平安；连续 3 轮一家公司的
+申报列表都没读成（被 SEC 限流、断网）就不报，由那边按「好久没收到」来告警。
+
 ## 推送
 
 代码在 `app/mobile_push.py`。**默认不启动**，`MOBILE_PUSH=1` 才在服务启动时起一个轮询
@@ -460,6 +617,7 @@ Dataroma 的，那边只给自己看；这里是多用户 app，不转发别人�
 | `insider` | 内部人买入汇总的笔数或人数变了 | 开 |
 | `calendar` | 财报 / 除息在 2 天内 | 关 |
 | `zone_live` | 盘中现价进入自己的价值区 / 跌破下沿（不等尾盘扫描；要服务器开 `MOBILE_ALERTS`，见「盘中提醒」） | 关 |
+| `brief` | 财报速看：业绩新闻稿一到 SEC 就推（不跟着扫描走，见「财报速看」） | 开 |
 
 几条规则：
 
@@ -559,6 +717,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | 普通 | 用户 | 每分钟 240 次 | 登录后的所有请求 |
 | 取数 | 用户 | 每分钟 30 次 | 财务、分部、内部人、增发（要去 SEC 的那几个） |
 | 图标 | 来源 IP | 每分钟 600 次 | `/logo/{ticker}` |
+| 模型 | 用户 | 每 10 分钟 6 次 | `/admin/earnings/run`（每次调一回模型，要花钱） |
 
 取数那一档单独数、上限低：服务器对 SEC 用的是同一个联系邮箱、同一份 10 次 / 秒的额度，
 一个人刷不能连累所有人。密码登录另有按「用户名 + 来源 IP」的连错锁定和按用户名的总上限（见上面「规则」），
@@ -590,6 +749,16 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_GOOGLE_CLIENT_IDS` | 空（不开 Google 登录） | 逗号分隔的 OAuth 客户端 ID，第一个是 Web 客户端（app 用它当 webClientId，ID token 的 aud 就是它） |
 | `RESEND_API_KEY` | 空（不发邮件） | Resend 的 API key；和下一个都设了才开绑定邮箱和邮件找回 |
 | `MOBILE_MAIL_FROM` | 空 | 发件人，如 `TickerWing <no-reply@mail.example.com>`，域名要先在 Resend 验证 |
+| `MOBILE_EARNINGS` | 空（不盯） | 设成 `1` 才起财报速看的轮询 |
+| `MOBILE_EARNINGS_BACKFILL` | 空 | 设成 `1`：第一次见到一只票时把它最近一份业绩 8-K 也跑一遍（不推送），个股页一上线就有内容；每只票多调一次模型 |
+| `MOBILE_EARNINGS_TICKERS` | 空（默认名单 + watchlist.toml + 用户们加的票，最多 300 只） | 逗号分隔，整个覆盖要盯的名单。试跑时可以只填两三只 |
+| `MOBILE_EARNINGS_HEARTBEAT_URL` | 空 | 心跳服务的地址，轮询正常时每 5 分钟 GET 一次 |
+| `LLM_PROVIDER` | 空（看有哪把 key） | `anthropic` / `openai` / `compatible`，见「财报速看 · 用哪家模型」 |
+| `LLM_MODEL` | anthropic 是 `claude-opus-5-5`，另两种必填 | 模型名 |
+| `LLM_API_KEY` | 空 | key；不设时 anthropic 读 `ANTHROPIC_API_KEY`、openai 读 `OPENAI_API_KEY`。放 `.env`，不进仓库 |
+| `LLM_BASE_URL` | 空 | 接口地址，`compatible` 必填 |
+| `LLM_EFFORT` / `LLM_JSON_MODE` / `LLM_MAX_TOKENS` / `LLM_TIMEOUT` | 见 `app/llm.py` 开头 | 思考力度、怎么要 JSON、回答上限、超时（秒，默认 180） |
+| `LLM_FALLBACK_PROVIDER` / `_MODEL` / `_API_KEY` / `_BASE_URL` | 空 | 后备模型：首选没成功时换它再试一次 |
 | `OPENFIGI_API_KEY` | 空 | 13F 批量把 CUSIP 换成代码时用。不设也能跑，只是头一次慢（见「13F 大佬动向」） |
 
 ## 部署要改的一处
@@ -621,6 +790,8 @@ handle {
   非正式接口。
 - 限流的计数在进程内存里：单进程部署没问题，多进程要换成共享存储。
 - 实时报价用的 Yahoo 接口只限个人使用，也没有服务保证；被限流时那一轮显示扫描里的价。
+- 财报速看只管交 8-K 的公司；毛利率、营业利润这些没有预期可比；预期来自 Yahoo，和彭博 / FactSet
+  的口径会有出入；模型抽出来的数字过了程序校验才显示，但要点和摘要是模型写的，要紧的事看原文。
 - 图标的默认上游没有授权条款，图的质量也参差（个别 ETF 给的是发行商的标志）。
 - 额外的票多了以后跑表会变慢：PE 每只约 10 秒（上限 80 只），申报和内部人第一次要翻一年的
   Form 4（上限 40 只）。超出上限的票没有这几项，不会报错。
