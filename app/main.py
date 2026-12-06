@@ -22,9 +22,13 @@ async def lifespan(_app: FastAPI):
     alerts = mobile_alerts.start()
     # 动态页的历史：scanner 每次覆盖 latest-*.json，这里每两分钟看一眼、留一份精简的（见 mobile_history）
     history = mobile_history.start()
+    # 财报速看的轮询：MOBILE_EARNINGS=1 才起（见 app/mobile_earnings.py）
+    from . import mobile_earnings
+    earnings_task = mobile_earnings.start()
     try:
         yield
     finally:
+        await mobile_earnings.stop(earnings_task)
         await mobile_push.stop(task)
         await mobile_alerts.stop(alerts)
         await mobile_history.stop(history)
@@ -121,6 +125,7 @@ from . import offering_service  # noqa: E402
 from . import ticker_card_service  # noqa: E402
 from . import mobile_service  # noqa: E402
 from . import mobile_legal  # noqa: E402
+from . import mobile_earnings  # noqa: E402
 
 if VALUATION_ENABLED:
     from . import valuation_service  # noqa: E402
@@ -133,6 +138,7 @@ app.include_router(offering_service.router)
 app.include_router(ticker_card_service.router)
 app.include_router(mobile_service.router)
 app.include_router(mobile_legal.router)
+app.include_router(mobile_earnings.router)
 
 # 手机 app 本身不受 CORS 限制；只有用浏览器调试 app 的网页版 (expo start --web) 时才需要。
 # 逗号分隔的来源，默认不开。

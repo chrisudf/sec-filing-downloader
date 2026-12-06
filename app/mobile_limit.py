@@ -25,9 +25,10 @@ MAIL = ("mail", 5, 3600.0)      # 每个用户 / IP 每小时 5 封验证或找�
 # 不能靠它们一分钟试两百多次密码
 REAUTH = ("reauth", 10, 600.0)  # 每个用户 10 分钟 10 次
 LOGO = ("logo", 600, 60.0)      # 每个 IP 每分钟 600 次图标（不用登录；一屏名单几十个）
+LLM = ("llm", 6, 600.0)         # 每个管理员 10 分钟 6 次手动重跑财报速看（每次调一回模型，要花钱）
 
 _MAX_KEYS = 20_000
-_WINDOWS = {b[0]: b[2] for b in (AUTH, USER, SEC, MAIL, REAUTH, LOGO)}
+_WINDOWS = {b[0]: b[2] for b in (AUTH, USER, SEC, MAIL, REAUTH, LOGO, LLM)}
 _LONGEST = max(_WINDOWS.values())
 
 

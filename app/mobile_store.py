@@ -141,6 +141,13 @@ CREATE TABLE IF NOT EXISTS push_tickets (
     token TEXT NOT NULL,
     sent  REAL NOT NULL
 );
+-- 财报速看的待发通知：一份速报对一个用户一行，发出去（或过期）就删。静音时段里的先留着
+CREATE TABLE IF NOT EXISTS brief_outbox (
+    user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    accession TEXT NOT NULL,
+    created   REAL NOT NULL,
+    PRIMARY KEY (user_id, accession)
+);
 CREATE TABLE IF NOT EXISTS push_seen (
     user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     event_id TEXT NOT NULL,
@@ -212,11 +219,12 @@ CREATE TABLE IF NOT EXISTS alert_outbox (
 );
 """
 
-PREF_KEYS = ("state", "filing", "insider", "calendar", "zone_live")
+PREF_KEYS = ("state", "filing", "insider", "calendar", "zone_live", "brief")
 # 日历（财报 / 除息）默认不推：它是已知的日程，不是新发生的事。
+# brief = 财报速看：业绩新闻稿一出就推一条（实际数和预期差多少），默认开。
 # zone_live（盘中现价进入价值区 / 跌破下沿）默认不推：要服务器盘中一直去取报价，想要的人自己开
 PREF_DEFAULTS = {"state": True, "filing": True, "insider": True, "calendar": False,
-                 "zone_live": False}
+                 "zone_live": False, "brief": True}
 MAX_ALERTS = 50             # 每人最多这么多条价格提醒（触发过的也算，删掉或重新打开）
 ALERT_KINDS = ("above", "below")
 ALERT_PRICE_MAX = 1_000_000.0
@@ -301,6 +309,8 @@ def _migrate(con) -> None:
     _add_column(con, "devices", "session", "TEXT")
     # 通知类别 zone_live：老库里已有的人一律是关
     _add_column(con, "notify_prefs", "zone_live", "INTEGER NOT NULL DEFAULT 0")
+    # 财报速看的通知开关：老库里已经存过偏好的人默认开
+    _add_column(con, "notify_prefs", "brief", "INTEGER NOT NULL DEFAULT 1")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) "
                 "WHERE email IS NOT NULL")
 
@@ -1421,7 +1431,7 @@ def users_with_devices(*, path: Path | None = None) -> list[dict]:
 
 def get_prefs(uid: int, *, path: Path | None = None) -> dict[str, bool]:
     with connect(path) as con:
-        row = con.execute("SELECT state, filing, insider, calendar, zone_live FROM notify_prefs "
+        row = con.execute(f"SELECT {', '.join(PREF_KEYS)} FROM notify_prefs "
                           "WHERE user_id = ?", (uid,)).fetchone()
     return {k: bool(row[k]) for k in PREF_KEYS} if row else dict(PREF_DEFAULTS)
 
@@ -1432,12 +1442,46 @@ def set_prefs(uid: int, changes: dict[str, bool], *, path: Path | None = None) -
              **{k: bool(v) for k, v in changes.items() if k in PREF_KEYS and v is not None}}
     with connect(path) as con:
         con.execute(
-            "INSERT INTO notify_prefs (user_id, state, filing, insider, calendar, zone_live) "
-            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET state = excluded.state, "
-            "filing = excluded.filing, insider = excluded.insider, calendar = excluded.calendar, "
-            "zone_live = excluded.zone_live",
+            f"INSERT INTO notify_prefs (user_id, {', '.join(PREF_KEYS)}) "
+            f"VALUES (?, {', '.join('?' * len(PREF_KEYS))}) ON CONFLICT (user_id) DO UPDATE SET "
+            + ", ".join(f"{k} = excluded.{k}" for k in PREF_KEYS),
             (uid, *(int(prefs[k]) for k in PREF_KEYS)))
     return prefs
+
+
+# --------------------------------------------------------------------------
+# 财报速看的待发通知（谁该收、怎么发在 mobile_earnings.py）
+# --------------------------------------------------------------------------
+
+def queue_briefs(accession: str, uids: list[int], now: float, *, path: Path | None = None) -> int:
+    """给这些用户各排一条。同一份速报对同一个人只排一次（重新抽取不会再推一遍）。返回新排了几条。"""
+    with connect(path) as con:
+        cur = con.executemany(
+            "INSERT OR IGNORE INTO brief_outbox (user_id, accession, created) VALUES (?, ?, ?)",
+            [(uid, accession, now) for uid in uids])
+        return cur.rowcount
+
+
+def pending_briefs(*, path: Path | None = None) -> list[dict]:
+    with connect(path) as con:
+        rows = con.execute(
+            "SELECT b.user_id, b.accession, b.created, u.name, u.is_owner FROM brief_outbox b "
+            "JOIN users u ON u.id = b.user_id ORDER BY b.created, b.user_id").fetchall()
+    return [{"accession": r["accession"], "created": r["created"],
+             "user": {"id": r["user_id"], "name": r["name"], "is_owner": bool(r["is_owner"])}}
+            for r in rows]
+
+
+def drop_brief(uid: int, accession: str, *, path: Path | None = None) -> None:
+    with connect(path) as con:
+        con.execute("DELETE FROM brief_outbox WHERE user_id = ? AND accession = ?",
+                    (uid, accession))
+
+
+def purge_briefs(before: float, *, path: Path | None = None) -> int:
+    """排了太久还没发出去的不发了（隔了一天的财报不算新闻，动态页里还看得到）。"""
+    with connect(path) as con:
+        return con.execute("DELETE FROM brief_outbox WHERE created < ?", (before,)).rowcount
 
 
 def get_quiet(uid: int, *, path: Path | None = None) -> dict | None:
