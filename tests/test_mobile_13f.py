@@ -116,7 +116,8 @@ def test_map_cusips_caches_and_retries_rate_limit(tmp_path):
         calls.append([j["idValue"] for j in jobs])
         if limited.pop() if limited else False:
             return None                 # 第一次 429
-        return [{"data": [{"ticker": answers[j["idValue"]]}]} if answers[j["idValue"]]
+        return [{"data": [{"ticker": answers[j["idValue"]], "securityType2": "Common Stock"}]}
+                if answers[j["idValue"]]
                 else {"warning": "No identifier found."} for j in jobs]
 
     async def sleep(s):
@@ -362,3 +363,43 @@ def test_tiny_positions_are_minor_even_when_opened_or_closed():
     assert v["counts"] == {"new": 0, "add": 1, "reduce": 0, "sold": 0, "hold": 0, "minor": 2}
     assert [a["manager"] for a in v["top"]] == ["Carol"]
     assert v["summary"] == "1 家增持，没有减持的"
+
+
+def test_map_cusips_keeps_only_equity_types(tmp_path):
+    types = {"AAA111111": ("AAA", "Common Stock"), "QQQ111111": ("QQQ", "Mutual Fund"),
+             "WWW111111": ("FLYX-WS", "Warrant"), "PPP111111": ("XYZ-P", "Preferred")}
+
+    async def post(client, jobs):
+        return [{"data": [{"ticker": types[j["idValue"]][0], "securityType2": types[j["idValue"]][1]}]}
+                for j in jobs]
+
+    async def sleep(s):
+        pass
+
+    out = asyncio.run(f13.map_cusips(set(types), tmp_path / "m.json", post=post, sleep=sleep, now=1e9))
+    assert out == {"AAA111111": "AAA", "QQQ111111": "QQQ"}
+
+
+def test_fetch_errors_are_not_not_filed():
+    holdings = [{"prev": {"XYZ000001": [1, 10]}, "cur": {"XYZ000001": [2, 20]}},
+                {"cur": None, "prev": None, "filed": None, "error": "boom"},
+                {"cur": None, "prev": None, "filed": None}]
+    d = f13.build(MGRS[:3], holdings, {"XYZ000001": "XYZ"}, date(2026, 9, 30), date(2026, 6, 30),
+                  date(2026, 12, 6))
+    assert [m["status"] for m in d["managers"]] == ["ok", "error", "not_filed"]
+
+
+def test_refresh_keeps_previous_file_when_many_fetches_fail(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / f13.OUT_FILE).write_text('{"old": true}', encoding="utf-8")
+    monkeypatch.setattr(f13.edgar, "contact_email", lambda: "a@example.com")
+
+    async def boom(sec, cik, cur, prev, cache):
+        raise f13.httpx.ConnectError("down")
+
+    monkeypatch.setattr(f13, "manager_holdings", boom)
+    with pytest.raises(RuntimeError, match="不发布"):
+        asyncio.run(f13.refresh(date(2026, 12, 6), out_dir=out, cache_dir=tmp_path / "c",
+                                managers=MGRS))
+    assert json.loads((out / f13.OUT_FILE).read_text(encoding="utf-8")) == {"old": True}

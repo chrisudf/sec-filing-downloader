@@ -266,6 +266,10 @@ CIK 逐个在 EDGAR 核对过；Scion 2025 年起不再申报，没放进来）�
   当天不换，大家都在那天晚上才交。之后才补报的，第二天批量跑到时自动加进来。
 - 当前季没交 13F-HR 的（交 13F-NT、还没报）和上一季没有的（没法比）这季不算，
   `reported` 是算进来的家数。
+- 取数失败（SEC / 网络出错）记成 `error`，和没交的 `not_filed` 分开；超过一成的家取数失败时
+  这一份不发布，保留上一份 `latest.json`，批量以非零退出（看 cron 日志）。
+- 证券类型只算普通股、ADR、REIT、基金 / ETF（OpenFIGI 把 ETF 归在 Mutual Fund）、合伙份额；
+  权证、优先股等不算。
 - 只要普通股数（`SH`）：期权行（`putCall`）和债券（`PRN`）丢掉。同一代码的几个 CUSIP 合并。
   GOOG 和 GOOGL 是两只票，各算各的。
 - 修订：原件打底，`RESTATEMENT` 整份替换，`NEW HOLDINGS` 往上加，只改封面的不动。

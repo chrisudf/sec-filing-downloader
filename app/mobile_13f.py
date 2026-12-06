@@ -58,6 +58,12 @@ FIGI_BATCH, FIGI_GAP = 10, 2.5
 FIGI_BATCH_KEYED, FIGI_GAP_KEYED = 100, 0.25
 FIGI_MISS_RETRY_DAYS = 30       # 没查到的过一个月再试（新上市的票 OpenFIGI 会补）
 
+# 算进来的证券类型（OpenFIGI 的 securityType2）。ETF 在它那里叫 Mutual Fund，要留着（QQQ、SOXL）；
+# 权证、优先股、可转债单位这类不是「持有这家公司股票」，不算
+EQUITY_TYPES = {"Common Stock", "Depositary Receipt", "REIT", "Mutual Fund", "Partnership Shares"}
+# 这么多家取数失败（SEC / 网络出错，不是没交）就不发布这一份，留着上一份
+MAX_ERROR_SHARE = 0.1
+
 MINOR_PCT = 5.0                 # 加减不到 5% 算小变动：照样列出，但不进家数、不进结论
 TINY_WEIGHT = 0.1               # 两季都不到组合 0.1% 的仓位，怎么动都算小变动（几百股的试探仓）
 TOP_N = 3
@@ -333,7 +339,8 @@ async def map_cusips(cusips: set[str], cache_file: Path, *, post=None, sleep=asy
             _write(cache_file, cache)
             if i + size < len(todo):
                 await sleep(gap)
-    return {c: cache[c]["t"] for c in cusips if c in cache and cache[c].get("t")}
+    return {c: cache[c]["t"] for c in cusips
+            if c in cache and cache[c].get("t") and cache[c].get("type") in EQUITY_TYPES}
 
 
 def _write(path: Path, data) -> None:
@@ -353,7 +360,8 @@ def build(managers: list[dict], holdings: list[dict], tickers: dict[str, str],
     行 = [管理人序号, 上季股数, 本季股数, 上季市值, 本季市值]；同一代码的几个 CUSIP 合并。"""
     mgrs, by_ticker = [], {}
     for i, (m, h) in enumerate(zip(managers, holdings)):
-        status = ("ok" if h.get("cur") is not None and h.get("prev") is not None
+        status = ("error" if h.get("error")
+                  else "ok" if h.get("cur") is not None and h.get("prev") is not None
                   else "no_prev" if h.get("cur") is not None else "not_filed")
         tot = [sum(v[1] for v in (h.get(k) or {}).values()) for k in ("prev", "cur")]
         mgrs.append({"id": m["id"], "name": m["name"], "firm": m["firm"], "status": status,
@@ -394,8 +402,14 @@ async def refresh(today: date | None = None, *, out_dir: Path | None = None,
                 holdings.append(await manager_holdings(sec, int(m["cik"]), cur, prev,
                                                        cache_dir / "filings"))
             except (httpx.HTTPError, etree.XMLSyntaxError, KeyError, ValueError) as e:
+                # 记成 error，不是 not_filed：取数失败不等于这家没交
                 log.warning("13F %s (%s) 取数失败：%s", m["id"], m["cik"], e)
                 holdings.append({"cur": None, "prev": None, "filed": None, "error": str(e)})
+    errors = [m["id"] for m, h in zip(managers, holdings) if h.get("error")]
+    if len(errors) > MAX_ERROR_SHARE * len(managers):
+        # 多半是 SEC 或网络在出问题：发出去的会是一份缺一大块的数据，宁可留着上一份
+        raise RuntimeError(f"13F：{len(errors)}/{len(managers)} 家取数失败，不发布，保留上一份："
+                           + ", ".join(errors))
     cusips = {c for h in holdings for k in ("cur", "prev") for c in (h.get(k) or {})}
     tickers = await map_cusips(cusips, cache_dir / "cusip_map.json")
     data = build(managers, holdings, tickers, cur, prev, today)
