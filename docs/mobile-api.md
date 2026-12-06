@@ -261,8 +261,8 @@ Expo 发到安卓的是数据消息：要先把 app 叫醒，由 app 自己弹�
 Note 15 实测；开了自启动、省电不限制、在最近任务里锁住都不管用）。
 
 所以安卓设备登记时报了 Firebase 设备号（新版 app 带 `fcm` 字段），服务器又配了服务账号密钥
-（`FCM_SERVICE_ACCOUNT`）时，改成直接调 Firebase 发**通知消息**：由手机上的谷歌服务显示，
-不用叫醒 app。代码在 `app/mobile_fcm.py`。
+（`FCM_SERVICE_ACCOUNT`）时，改成直接调 Firebase 发**通知消息**：由 app 里的 Firebase 库
+直接弹出来，不用等 app 的界面和 JS 起来（进程被系统回收了也行，模拟器实测）。代码在 `app/mobile_fcm.py`。
 
 - 一律高优先级，发到 app 建的 `alerts` 渠道（高重要性，会弹横幅）。
 - Firebase 说设备号失效（`UNREGISTERED`）就清掉这一列，这台设备回到只走 Expo；
