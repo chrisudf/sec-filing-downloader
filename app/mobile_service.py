@@ -14,6 +14,7 @@
     GET    /api/m/chart/{ticker}?range=1Y  价格走势：日线收盘 + 20/200 日线（3M/6M/1Y/5Y；见 mobile_chart）
     WS     /api/m/stream                推送报价：有成交就推，每秒最多一次（协议见 mobile_stream）
     GET    /api/m/company/{ticker}      加票前查一下：SEC 的代码表里有没有、公司叫什么
+    GET    /api/m/company/search?q=..   按公司名或代码找票 -> {"results": [{"ticker", "name"}], "table_loaded"}
     GET    /api/m/scan-tickers          给 watchlist-scanner 用：用户们加的、默认名单以外的票
                                         （不是用户 token，是 MOBILE_SCANNER_KEY）
     GET    /api/m/me/notify             推送：服务器开没开、我登记了几台设备、各类别的开关
@@ -89,6 +90,7 @@ import asyncio
 import hmac
 import logging
 import os
+import re
 import tomllib
 from datetime import date, timedelta
 from pathlib import Path
@@ -267,6 +269,59 @@ def company_name(ticker: str) -> str | None:
     if entry and entry.get("title"):
         return entry["title"]
     return (symbol_dir.lookup(ticker) or {}).get("name") or None
+
+
+SEARCH_Q_MAX = 40
+SEARCH_LIMIT_MAX = 20
+_search_index: dict = {"sec": None, "dir": None, "rows": []}
+_WORD_RE = re.compile(r"[^0-9a-z]+")
+
+
+def _search_rows() -> list[tuple[str, str, str, list[str]]]:
+    """搜索用的一张平表：(代码, 名字, 小写名字, 名字里的词)，SEC 表在前、Nasdaq 目录里多出来的
+    （ETF 之类）在后。SEC 那份文件本身大致按市值从大到小排，这个顺序留着当「谁更可能是你要找的」。
+    两张源表整张换掉时（24 小时刷新一次）才重建。"""
+    sec = edgar._ticker_cache.get("map") or {}
+    extra = symbol_dir._cache.get("map") or {}
+    if _search_index["sec"] is sec and _search_index["dir"] is extra:
+        return _search_index["rows"]
+    rows, seen = [], set()
+    for ticker, name in ([(t, (v or {}).get("title")) for t, v in sec.items()]
+                         + [(t, (v or {}).get("name")) for t, v in extra.items()]):
+        key = ticker.replace(".", "-")      # BRK-B（SEC 的写法）和 BRK.B（Nasdaq 的写法）是同一只
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        low = str(name).lower()
+        rows.append((ticker, str(name), low, [w for w in _WORD_RE.split(low) if w]))
+    _search_index.update(sec=sec, dir=extra, rows=rows)
+    return rows
+
+
+def search_companies(q: str, limit: int = 10) -> list[dict]:
+    """按代码或公司名找票。不联网，只查内存里已有的两张表。排序：
+    代码一模一样 > 代码以它开头 > 名字以它开头 > 名字里某个词以它开头 > 名字里包含；
+    同一档里按表里的顺序（大公司在前）。"""
+    low = q.strip().lower()
+    as_ticker = low.upper().replace(".", "-")
+    tiers: list[list[dict]] = [[], [], [], [], []]
+    for ticker, name, name_low, words in _search_rows():
+        key = ticker.replace(".", "-")
+        if key == as_ticker:
+            tier = 0
+        elif key.startswith(as_ticker):
+            tier = 1
+        elif name_low.startswith(low):
+            tier = 2
+        elif any(w.startswith(low) for w in words):
+            tier = 3
+        elif low in name_low:
+            tier = 4
+        else:
+            continue
+        if len(tiers[tier]) < limit:
+            tiers[tier].append({"ticker": ticker, "name": name})
+    return [r for tier in tiers for r in tier][:limit]
 
 
 def merge_pe(main: dict | None, extra: dict | None) -> dict | None:
@@ -1134,6 +1189,20 @@ async def get_watchlist(user: dict = Depends(current_user)):
 def _watchlist_computing(ctx: _Ctx) -> dict:
     ctx.compute_missing_pe()
     return ctx.watchlist()
+
+
+@router.get("/company/search")
+def company_search(q: str = Query(..., max_length=200), limit: int = Query(10, ge=1, le=SEARCH_LIMIT_MAX),
+                   user: dict = Depends(current_user)):
+    """加票时按公司名或代码找：不用先知道代码怎么写。只查内存里已有的 SEC 公司表和 Nasdaq 代码目录，
+    不为这个去联网（打字时每停一下就查一次）—— 表是打开 Watchlist 页时顺手加载的，还没加载就回
+    table_loaded=false 和空结果，app 退回「直接填代码」。
+    （这条路由要写在 /company/{ticker} 前面，不然 search 会被当成一个代码。）"""
+    q = q.strip()
+    if not 1 <= len(q) <= SEARCH_Q_MAX:
+        raise edgar.EdgarError(400, f"要找的词 1–{SEARCH_Q_MAX} 个字")
+    loaded = bool(edgar._ticker_cache.get("map")) or symbol_dir.loaded()
+    return {"results": search_companies(q, limit) if loaded else [], "table_loaded": loaded}
 
 
 @router.get("/company/{ticker}")

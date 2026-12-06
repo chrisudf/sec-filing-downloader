@@ -23,6 +23,8 @@
 | DELETE | `/api/m/me/zones/{ticker}` | 清掉自己填的，回到默认区间 |
 | GET | `/api/m/ticker/{ticker}` | 个股卡片 |
 | GET | `/api/m/feed` | 动态：最近一份扫描里和我名单有关的事 |
+| GET | `/api/m/company/{ticker}` | 加票前查一下这个代码 → `{"ticker", "name", "found", "in_scan", "table_loaded"}`；查不到不报错（ETF、指数可能不在表里），让不让加由用户定 |
+| GET | `/api/m/company/search?q=apple&limit=10` | 按公司名或代码找票 → `{"results": [{"ticker", "name"}], "table_loaded"}`（见下面「按公司名找票」） |
 | GET | `/api/m/quotes?tickers=A,B` | 实时报价：现价、涨跌、盘前 / 盘后价、交易时段（见下面「实时报价」） |
 | WS | `/api/m/stream` | 推送报价：有成交就推，每秒最多一次（见下面「推送报价」） |
 | GET | `/api/m/me/notify` | 推送：服务器开没开、我登记了几台设备、各类别开关 |
@@ -215,6 +217,22 @@ app 要把本机重新登记一次（再调一次 `PUT /me/devices`）。每台�
   「收盘在 20 日线下、且不是右侧止损当天」时把 `PULLBACK` 改成 `LEFT_ZONE` / `NEAR_ZONE`，
   和 `scanner.next_state` 同一套判定。**改 scanner 的状态机或 `zone_position` 文案时要同步改
   `mobile_view.py`。**
+
+## 按公司名找票
+
+`GET /api/m/company/search?q=…&limit=10`：不用先知道代码怎么写。`q` 去掉首尾空白后 1–40 个字符
+（不合回 400），`limit` 1–20（默认 10，超出回 422）。回 `{"results": [{"ticker", "name"}], "table_loaded"}`。
+
+- 查的是内存里已有的两张表：SEC 的公司代码表（约一万家）和 Nasdaq 的代码目录（补 ETF）。
+  **不为搜索联网** —— app 是边打字边查的。两张表在打开自选页（`/me/watchlist`）和查单个代码
+  （`/company/{ticker}`）时顺手加载、24 小时刷新一次；服务刚重启、还没人打开过自选页时两张都
+  没有，回 `table_loaded: false` 和空结果，app 退回直接填代码。
+- 排序：代码一模一样 → 代码以它开头 → 名字以它开头 → 名字里某个词以它开头 → 名字里包含。
+  同一档里按 SEC 那份表的顺序（大致是市值从大到小），所以搜 `a` 先出 AAPL、AMZN 而不是按字母。
+- 不分大小写；代码里的 `.` 和 `-` 当成一样（`brk.b` 找得到 `BRK-B`）。同一只票两张表都有时只回
+  一条，用 SEC 的写法和名字。名字是表里的原样（多数是英文全大写），不翻译。
+- 只是找代码用的：回来的票不保证扫描器能扫、有价值区或 PE，加进名单以后和手填代码一样处理。
+- 走普通额度（每人每分钟 240 次），app 这边要做输入防抖。
 
 ## 别的用户加的票
 
