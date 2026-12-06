@@ -17,7 +17,8 @@ SQLite 一个文件（默认 jobs/mobile/mobile.db，compose 里 jobs 是持久�
     python -m app.mobile_store list-users
     python -m app.mobile_store backup 目标路径.db          # 在线备份一份（服务照跑），并做完整性检查
 
-token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐）。库被拿走也登不进来。
+token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐，参数跟着每条记录存，
+登录时发现参数旧了就顺手按现行参数重算）。库被拿走也登不进来。
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -68,7 +70,10 @@ CREATE TABLE IF NOT EXISTS credentials (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     salt    BLOB NOT NULL,
     hash    BLOB NOT NULL,
-    updated REAL NOT NULL
+    updated REAL NOT NULL,
+    -- 这条摘要是用什么参数算的（"scrypt:log2(N):r:p"）。默认值是加这一列之前一直用的那组：
+    -- 老库补列后，已有的行自然被标成它
+    kdf     TEXT NOT NULL DEFAULT 'scrypt:14:8:1'
 );
 -- 邀请码：一次性。used_by 不设外键 —— 用的人后来删号了，这个码也不能复活
 CREATE TABLE IF NOT EXISTS invites (
@@ -85,11 +90,16 @@ CREATE TABLE IF NOT EXISTS reset_codes (
     created   REAL NOT NULL,
     failures  INTEGER NOT NULL DEFAULT 0
 );
--- 密码连错几次就先锁一阵：按用户名记
-CREATE TABLE IF NOT EXISTS login_failures (
-    name  TEXT PRIMARY KEY,
+-- 密码连错几次就先锁一阵：按「用户名 + 来源 IP」记，只锁试的那个来源 —— 按用户名锁的话，
+-- 知道用户名的人随便输几次错密码就能把本人一直挡在外面。ip = '*' 的那一行是这个用户名
+-- 不分来源的总数（换着 IP 试密码的兜底），first 是它这一窗的起点
+CREATE TABLE IF NOT EXISTS login_fails (
+    name  TEXT NOT NULL,
+    ip    TEXT NOT NULL,
     count INTEGER NOT NULL,
-    last  REAL NOT NULL
+    first REAL NOT NULL,
+    last  REAL NOT NULL,
+    PRIMARY KEY (name, ip)
 );
 -- 推送：一台设备一行。token 是主键 —— 同一台手机换了登录用户，这一行跟着换人
 CREATE TABLE IF NOT EXISTS devices (
@@ -176,8 +186,17 @@ MAX_DEVICES = 10
 INVITE_DAYS = 30
 # 永久码给的 expires：老版本 app 直接拿 expires 比大小，给 None 会显示成「已过期」，所以给个很远的时间
 PERMANENT_EXPIRES = 4102444800.0      # 2100-01-01
-MAX_FAILURES = 5            # 密码连错这么多次
-LOCK_SECONDS = 15 * 60      # 就锁这么久
+MAX_FAILURES = 5            # 同一个来源对同一个用户名密码连错这么多次
+LOCK_SECONDS = 15 * 60      # 就把这个来源锁这么久
+NAME_MAX_FAILURES = 50      # 一个用户名在 NAME_WINDOW 里不分来源总共错这么多次，所有来源都先停
+NAME_WINDOW = 15 * 60
+ANY_IP = "*"
+# 密码摘要的现行参数："scrypt:log2(N):r:p"。OWASP 现行建议里的一档（N=2^15, r=8, p=3，
+# 一次约 32 MB 内存、0.2 秒）。要再调就改这一行：老的摘要在本人下次密码登录时自动重算
+KDF = "scrypt:15:8:3"
+KDF_LEGACY = "scrypt:14:8:1"
+# 同时最多算这么多个：一次 32 MB，登录请求一拥而上时不让它把小机器的内存吃光
+_KDF_GATE = threading.BoundedSemaphore(2)
 PASSWORD_MIN, PASSWORD_MAX = 8, 200
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{2,31}$")
 SEEN_KEEP_DAYS = 90
@@ -223,6 +242,11 @@ def _migrate(con) -> None:
     _add_column(con, "users", "email", "TEXT")
     # 永久邀请码：不过期，但仍然只能注册一个账号
     _add_column(con, "invites", "permanent", "INTEGER NOT NULL DEFAULT 0")
+    # 密码摘要的参数：老库里的都是加这一列之前那组参数算的
+    _add_column(con, "credentials", "kdf", f"TEXT NOT NULL DEFAULT '{KDF_LEGACY}'")
+    # 连错锁定原来按用户名记（login_failures），现在按「用户名 + 来源」记在 login_fails。
+    # 老表里只有还没过期的锁，丢掉最多是让被锁的人提前解锁
+    con.execute("DROP TABLE IF EXISTS login_failures")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) "
                 "WHERE email IS NOT NULL")
 
@@ -356,8 +380,16 @@ class AccountError(ValueError):
         self.code = code
 
 
-def _scrypt(password: str, salt: bytes) -> bytes:
-    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+def _scrypt(password: str, salt: bytes, kdf: str | None = None) -> bytes:
+    """按 kdf（"scrypt:log2(N):r:p"，不给 = 现行参数）算摘要。"""
+    algo, ln, r, p = (kdf or KDF).split(":")
+    if algo != "scrypt":
+        raise ValueError(f"不认识的密码摘要算法：{algo}")
+    n, r, p = 2 ** int(ln), int(r), int(p)
+    with _KDF_GATE:
+        # maxmem 默认 32 MiB，N=2^15、r=8 刚好超一点：按实际要用的两倍给
+        return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32,
+                              maxmem=2 * 128 * r * n)
 
 
 def normalize_name(name: str) -> str:
@@ -378,19 +410,33 @@ def check_password(password: str) -> None:
 
 def _set_password(con, uid: int, password: str) -> None:
     salt = secrets.token_bytes(16)
+    kdf = KDF
     con.execute(
-        "INSERT INTO credentials (user_id, salt, hash, updated) VALUES (?, ?, ?, ?) "
+        "INSERT INTO credentials (user_id, salt, hash, updated, kdf) VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT (user_id) DO UPDATE SET salt = excluded.salt, hash = excluded.hash, "
-        "updated = excluded.updated", (uid, salt, _scrypt(password, salt), time.time()))
+        "updated = excluded.updated, kdf = excluded.kdf",
+        (uid, salt, _scrypt(password, salt, kdf), time.time(), kdf))
 
 
 def _password_ok(con, uid: int, password: str) -> bool:
-    row = con.execute("SELECT salt, hash FROM credentials WHERE user_id = ?", (uid,)).fetchone()
+    row = con.execute("SELECT salt, hash, kdf FROM credentials WHERE user_id = ?",
+                      (uid,)).fetchone()
     if row is None:
         # 没有这个用户 / 没设过密码也照样算一次：不然从响应快慢就能看出用户名存不存在
         _scrypt(password, b"\0" * 16)
         return False
-    return hmac.compare_digest(_scrypt(password, row["salt"]), row["hash"])
+    return hmac.compare_digest(_scrypt(password, row["salt"], row["kdf"]), row["hash"])
+
+
+def _rehash_if_stale(con, uid: int, password: str) -> None:
+    """密码刚验对：摘要要是用旧参数算的，趁手里有明文按现行参数重算一遍（换新盐）。"""
+    row = con.execute("SELECT kdf FROM credentials WHERE user_id = ?", (uid,)).fetchone()
+    if row is not None and row["kdf"] != KDF:
+        _set_password(con, uid, password)
+
+
+def _clear_failures(con, name: str) -> None:
+    con.execute("DELETE FROM login_fails WHERE name = ?", (name,))
 
 
 def add_invite(note: str = "", *, permanent: bool = False, path: Path | None = None) -> str:
@@ -470,32 +516,48 @@ def register(invite: str, name: str, password: str, *, now: float | None = None,
         return uid, _issue(con, uid)
 
 
-def login(name: str, password: str, *, now: float | None = None,
+def login(name: str, password: str, *, ip: str = "", now: float | None = None,
           path: Path | None = None) -> tuple[dict, str]:
     """密码登录，返回 (用户, 新发的明文 token)。每登录一次发一个 token（一台设备一个）。
 
-    用户名不存在和密码不对给同一句话。同一个用户名连错 MAX_FAILURES 次锁 LOCK_SECONDS；
-    锁着的时候连密码都不验（不给继续试的机会）。"""
+    用户名不存在和密码不对给同一句话。同一个来源（ip）对同一个用户名连错 MAX_FAILURES 次，
+    这个来源锁 LOCK_SECONDS —— 别的来源不受影响，本人照常能登录。另有一道兜底：一个用户名在
+    NAME_WINDOW 里不分来源总共错了 NAME_MAX_FAILURES 次，所有来源都先停到这一窗结束（防换着
+    IP 试密码）。锁着的时候连密码都不验（不给继续试的机会）。"""
     now = time.time() if now is None else now
     name = normalize_name(name)
     with connect(path) as con:
-        fail = con.execute("SELECT count, last FROM login_failures WHERE name = ?",
-                           (name,)).fetchone()
+        fail = con.execute("SELECT count, last FROM login_fails WHERE name = ? AND ip = ?",
+                           (name, ip)).fetchone()
         if fail and fail["count"] >= MAX_FAILURES and now - fail["last"] < LOCK_SECONDS:
             wait = int((LOCK_SECONDS - (now - fail["last"])) // 60) + 1
             raise AccountError(f"密码连错太多次，{wait} 分钟后再试", locked=True)
+        total = con.execute("SELECT count, first FROM login_fails WHERE name = ? AND ip = ?",
+                            (name, ANY_IP)).fetchone()
+        if total and now - total["first"] >= NAME_WINDOW:
+            total = None                # 这一窗过了，重新数
+        if total and total["count"] >= NAME_MAX_FAILURES:
+            wait = int((NAME_WINDOW - (now - total["first"])) // 60) + 1
+            raise AccountError(f"这个账号被试了太多次密码，{wait} 分钟后再试", locked=True)
         user = con.execute("SELECT id, name, is_owner FROM users WHERE name = ?",
                            (name,)).fetchone()
         if _password_ok(con, user["id"] if user is not None else -1, password):
-            con.execute("DELETE FROM login_failures WHERE name = ?", (name,))
+            _rehash_if_stale(con, user["id"], password)
+            # 只清这个来源的：总数那一行是别人试出来的，不因为本人登录成功就给他们续上额度
+            con.execute("DELETE FROM login_fails WHERE name = ? AND ip = ?", (name, ip))
             return ({"id": user["id"], "name": user["name"], "is_owner": bool(user["is_owner"])},
                     _issue(con, user["id"]))
         # 锁过期后重新从 1 数
         count = 1 if not fail or now - fail["last"] >= LOCK_SECONDS else fail["count"] + 1
-        con.execute(
-            "INSERT INTO login_failures (name, count, last) VALUES (?, ?, ?) "
-            "ON CONFLICT (name) DO UPDATE SET count = excluded.count, last = excluded.last",
-            (name, count, now))
+        upsert = ("INSERT INTO login_fails (name, ip, count, first, last) VALUES (?, ?, ?, ?, ?) "
+                  "ON CONFLICT (name, ip) DO UPDATE SET count = excluded.count, "
+                  "first = excluded.first, last = excluded.last")
+        con.execute(upsert, (name, ip, count, now, now))
+        con.execute(upsert, (name, ANY_IP, total["count"] + 1 if total else 1,
+                             total["first"] if total else now, now))
+        # 顺手清掉早就过期的行：拿一堆不存在的用户名来试的话，不让这张表一直长
+        con.execute("DELETE FROM login_fails WHERE last < ?",
+                    (now - max(LOCK_SECONDS, NAME_WINDOW),))
         con.commit()                    # 记下这次失败，再抛（抛了会回滚）
         raise AccountError("用户名或密码不对")
 
@@ -528,7 +590,7 @@ def set_password(name: str, password: str, *, path: Path | None = None) -> None:
         if row is None:
             raise ValueError(f"没有用户 {name}")
         _set_password(con, row["id"], password)
-        con.execute("DELETE FROM login_failures WHERE name = ?", (normalize_name(name),))
+        _clear_failures(con, normalize_name(name))
 
 
 def new_reset_code(uid: int, *, now: float | None = None, path: Path | None = None) -> str:
@@ -588,7 +650,7 @@ def reset_password(name: str, code: str, password: str, *, now: float | None = N
         _set_password(con, uid, password)
         con.execute("DELETE FROM reset_codes WHERE user_id = ?", (uid,))
         con.execute("DELETE FROM tokens WHERE user_id = ?", (uid,))
-        con.execute("DELETE FROM login_failures WHERE name = ?", (user["name"],))
+        _clear_failures(con, user["name"])
         return ({"id": uid, "name": user["name"], "is_owner": bool(user["is_owner"])},
                 _issue(con, uid))
 
@@ -663,7 +725,7 @@ def delete_account(uid: int, password: str | None, *, google_sub: str | None = N
         name = con.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()["name"]
         con.execute("DELETE FROM push_tickets WHERE token IN "
                     "(SELECT token FROM devices WHERE user_id = ?)", (uid,))
-        con.execute("DELETE FROM login_failures WHERE name = ?", (name,))
+        _clear_failures(con, name)
         con.execute("DELETE FROM users WHERE id = ?", (uid,))
 
 

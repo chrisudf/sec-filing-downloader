@@ -641,9 +641,11 @@ def register(body: RegisterBody):
 
 
 @router.post("/auth/login", dependencies=[Depends(auth_gate)])
-def login(body: LoginBody):
+def login(body: LoginBody, request: Request):
     try:
-        user, token = store.login(body.username, body.password)
+        # 连错锁定按「用户名 + 来源 IP」：只锁试密码的那个来源，本人在别处照常能登录
+        user, token = store.login(body.username, body.password,
+                                  ip=mobile_limit.client_ip(request))
     except store.AccountError as e:
         raise _account_error(e) from None
     return {"token": token, "user": _public_user(user)}
