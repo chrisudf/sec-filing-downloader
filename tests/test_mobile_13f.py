@@ -403,3 +403,19 @@ def test_refresh_keeps_previous_file_when_many_fetches_fail(tmp_path, monkeypatc
         asyncio.run(f13.refresh(date(2026, 12, 6), out_dir=out, cache_dir=tmp_path / "c",
                                 managers=MGRS))
     assert json.loads((out / f13.OUT_FILE).read_text(encoding="utf-8")) == {"old": True}
+
+
+def test_split_factor_concurrent_requests_fetch_once():
+    calls = []
+
+    async def slow():
+        calls.append(1)
+        await asyncio.sleep(0.01)
+        return {"chart": {"result": [{}]}}
+
+    async def both():
+        q0, q1 = date(2026, 6, 30), date(2026, 9, 30)
+        return await asyncio.gather(*(f13.split_factor("XYZ", q0, q1, fetch=slow) for _ in range(5)))
+
+    assert asyncio.run(both()) == [1.0] * 5
+    assert calls == [1]

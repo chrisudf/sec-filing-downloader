@@ -38,6 +38,7 @@ import httpx
 from lxml import etree
 
 from . import edgar, mobile_quotes
+from .common import bounded_lock
 
 log = logging.getLogger(__name__)
 
@@ -425,12 +426,14 @@ async def refresh(today: date | None = None, *, out_dir: Path | None = None,
 
 _data_cache: dict = {"mtime": None, "data": None}
 _splits: dict[tuple[str, str], float] = {}
+_split_locks: dict = {}
 MAX_SPLITS = 2000
 
 
 def reset() -> None:
     _data_cache.update(mtime=None, data=None)
     _splits.clear()
+    _split_locks.clear()
 
 
 def load(out_dir: Path | None = None) -> dict | None:
@@ -478,11 +481,15 @@ async def split_factor(ticker: str, prev: date, cur: date, fetch=None) -> float 
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
             return await mobile_quotes._get_json(client, ticker, params)
 
-    factor = parse_splits(await (fetch or _fetch)())
-    if factor is not None:
-        if len(_splits) >= MAX_SPLITS:
-            _splits.clear()
-        _splits[key] = factor
+    # 同一只票同时来几个请求时只问一次 Yahoo：后到的在锁里再查一次缓存
+    async with bounded_lock(_split_locks, key):
+        if key in _splits:
+            return _splits[key]
+        factor = parse_splits(await (fetch or _fetch)())
+        if factor is not None:
+            if len(_splits) >= MAX_SPLITS:
+                _splits.clear()
+            _splits[key] = factor
     return factor
 
 
