@@ -752,7 +752,7 @@ def register_start(body: SignupBody, request: Request):
     try:
         _send(email, mobile_mail.signup_text(code, store.EMAIL_CODE_MINUTES))
     except edgar.EdgarError:
-        store.drop_signup(email)
+        store.drop_signup(email, code)
         raise
     return {"sent": email, "minutes": store.EMAIL_CODE_MINUTES}
 

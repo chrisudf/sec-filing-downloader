@@ -821,10 +821,11 @@ def start_signup(invite: str, name: str, password: str, email: str, *, now: floa
     return email, code
 
 
-def drop_signup(email: str, *, path: Path | None = None) -> None:
-    """验证邮件没发出去：把这条撤掉，让对方马上能重试（不用等 RESEND_SECONDS）。"""
+def drop_signup(email: str, code: str, *, path: Path | None = None) -> None:
+    """验证邮件没发出去：把这条撤掉，让对方马上能重试（不用等 RESEND_SECONDS）。
+    只删还是这个码的那条：发信卡了很久的话，同一个邮箱可能已经重发过，新的那条不能删。"""
     with connect(path) as con:
-        con.execute("DELETE FROM signups WHERE email = ?", (email,))
+        con.execute("DELETE FROM signups WHERE email = ? AND code_hash = ?", (email, _hash(code)))
 
 
 def confirm_signup(email: str, code: str, *, now: float | None = None,

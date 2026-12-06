@@ -107,6 +107,16 @@ def test_signup_rechecks_at_confirm(db):
     assert store.list_invites(path=db)[-1]["used_by"] is None       # inv3 没被用掉
 
 
+def test_drop_signup_only_removes_its_own_code(db):
+    """发信失败的清理晚到：同一个邮箱已经重发过，新的那条不能被删。"""
+    inv = store.add_invite(path=db)
+    _, old = store.start_signup(inv, "bob", PW, "b@example.com", now=1000, path=db)
+    _, new = store.start_signup(inv, "bob", PW, "b@example.com", now=1100, path=db)
+    store.drop_signup("b@example.com", old, path=db)
+    user, _ = store.confirm_signup("b@example.com", new, now=1110, path=db)
+    assert user["name"] == "bob"
+
+
 def test_permanent_invite_signup(db):
     inv = store.add_invite(permanent=True, path=db)
     _, code = store.start_signup(inv, "mom", PW, "m@example.com", now=10 ** 10, path=db)
