@@ -242,7 +242,8 @@ def test_owner_resets_a_forgotten_password(env):  # noqa: F811
     assert r.status_code == 400 and "重置码" in r.json()["detail"]
     r = client.post("/api/m/auth/reset", json={"username": "mom", "code": code, "password": PW2})
     assert r.status_code == 200
-    assert r.json()["user"] == {"name": "mom", "is_owner": False, "has_password": True}
+    assert r.json()["user"] == {"name": "mom", "is_owner": False, "has_password": True,
+                                 "email": None, "google": None}
     assert client.get("/api/m/me", headers=mom_old).status_code == 401           # 旧设备退出了
     new = {"Authorization": f"Bearer {r.json()['token']}"}
     assert client.get("/api/m/me", headers=new).status_code == 200

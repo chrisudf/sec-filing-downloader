@@ -166,7 +166,8 @@ def test_register_login_logout_flow(env):  # noqa: F811
     code = store.add_invite()
     r = client.post("/api/m/auth/register", json={"invite": code, "username": "Alice", "password": PW})
     assert r.status_code == 200
-    assert r.json()["user"] == {"name": "alice", "is_owner": False, "has_password": True}
+    assert r.json()["user"] == {"name": "alice", "is_owner": False, "has_password": True,
+                                 "email": None, "google": None}
     h = {"Authorization": f"Bearer {r.json()['token']}"}
     assert client.get("/api/m/me", headers=h).json()["user"]["name"] == "alice"
     assert len(client.get("/api/m/me/watchlist", headers=h).json()["rows"]) == 3    # 新用户看默认名单

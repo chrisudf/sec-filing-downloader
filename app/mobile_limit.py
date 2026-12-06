@@ -20,9 +20,12 @@ from collections import deque
 AUTH = ("auth", 20, 60.0)       # 每个 IP 每分钟 20 次注册 / 登录
 USER = ("user", 240, 60.0)      # 每个用户每分钟 240 次请求
 SEC = ("sec", 30, 60.0)         # 每个用户每分钟 30 次要去 SEC 取数的请求
+MAIL = ("mail", 5, 3600.0)      # 每个用户 / IP 每小时 5 封验证或找回邮件（省额度，也防拿来轰炸别人邮箱）
 LOGO = ("logo", 600, 60.0)      # 每个 IP 每分钟 600 次图标（不用登录；一屏名单几十个）
 
 _MAX_KEYS = 20_000
+_WINDOWS = {b[0]: b[2] for b in (AUTH, USER, SEC, MAIL, LOGO)}
+_LONGEST = max(_WINDOWS.values())
 
 
 class Limiter:
@@ -49,8 +52,10 @@ class Limiter:
 
     def _prune(self, now: float) -> None:
         """key 太多时清掉已经没有近期记录的（一堆不同 IP 各来一次的情况）。"""
-        longest = max(AUTH[2], USER[2], SEC[2], LOGO[2])
-        for key in [k for k, q in self._hits.items() if not q or now - q[-1] >= longest]:
+        # 每个 key 按它自己那一档的窗口判断：用统一的窗口的话，漏掉一小时的 MAIL 会被提前清掉
+        # （额度提前重置），取最长的又会让一分钟的档白占一小时内存
+        for key in [k for k, q in self._hits.items()
+                    if not q or now - q[-1] >= _WINDOWS.get(k[0], _LONGEST)]:
             del self._hits[key]
 
 
