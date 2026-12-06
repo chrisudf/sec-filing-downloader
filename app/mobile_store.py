@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS devices (
     token    TEXT PRIMARY KEY,
     user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     platform TEXT NOT NULL,
-    updated  REAL NOT NULL
+    updated  REAL NOT NULL,
+    fcm      TEXT            -- 安卓的 Firebase 设备号（新版 app 才报）；有就直接经 Firebase 发
 );
 CREATE TABLE IF NOT EXISTS notify_prefs (
     user_id  INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -181,8 +182,15 @@ def connect(path: Path | None = None):
 
 def _migrate(con) -> None:
     """老库补列。只加列、不改已有数据的含义。"""
-    cols = {r["name"] for r in con.execute("PRAGMA table_info(tokens)")}
-    if "last_used" in cols:
+    # 老库没记过最近一次用的时间：按「刚用过」算，从现在起给满闲置期。
+    # 用 created 的话，三个月前登录、天天在用的 token 部署后第一个请求就会被判过期
+    _add_column(con, "tokens", "last_used", "REAL",
+                fill=lambda: con.execute("UPDATE tokens SET last_used = ?", (time.time(),)))
+    _add_column(con, "devices", "fcm", "TEXT")
+
+
+def _add_column(con, table: str, col: str, ddl: str, fill=None) -> None:
+    if col in {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}:
         return
     # 加列和补值放在一个事务里，并且马上提交：
     # - 分开的话，ALTER 自动提交了、UPDATE 还挂着时进程被杀，列在而值全是 NULL，所有人被判过期；
@@ -190,12 +198,11 @@ def _migrate(con) -> None:
     #   同一个连接上的 backup() 也会一直拿到 SQLITE_LOCKED（Python 会无限重试，卡死）。
     con.execute("BEGIN IMMEDIATE")
     try:
-        cols = {r["name"] for r in con.execute("PRAGMA table_info(tokens)")}
-        if "last_used" not in cols:          # 拿到写锁后再看一次：别的进程可能刚加过
-            con.execute("ALTER TABLE tokens ADD COLUMN last_used REAL")
-            # 老库没记过最近一次用的时间：按「刚用过」算，从现在起给满闲置期。
-            # 用 created 的话，三个月前登录、天天在用的 token 部署后第一个请求就会被判过期
-            con.execute("UPDATE tokens SET last_used = ?", (time.time(),))
+        # 拿到写锁后再看一次：别的进程可能刚加过
+        if col not in {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+            if fill:
+                fill()
         con.commit()
     except BaseException:
         con.rollback()
@@ -653,14 +660,16 @@ def delete_zone(uid: int, ticker: str, *, path: Path | None = None) -> None:
 # 推送：设备和通知偏好
 # --------------------------------------------------------------------------
 
-def add_device(uid: int, token: str, platform: str, *, path: Path | None = None) -> int:
-    """登记一台设备（已存在就更新，换了用户就换人），返回这个用户现在有几台。"""
+def add_device(uid: int, token: str, platform: str, fcm: str | None = None, *,
+               path: Path | None = None) -> int:
+    """登记一台设备（已存在就更新，换了用户就换人），返回这个用户现在有几台。
+    fcm 每次登记都整个换掉：旧版 app 不报，就清掉，回到只走 Expo。"""
     with connect(path) as con:
         con.execute(
-            "INSERT INTO devices (token, user_id, platform, updated) VALUES (?, ?, ?, ?) "
+            "INSERT INTO devices (token, user_id, platform, updated, fcm) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT (token) DO UPDATE SET user_id = excluded.user_id, "
-            "platform = excluded.platform, updated = excluded.updated",
-            (token, uid, platform, time.time()))
+            "platform = excluded.platform, updated = excluded.updated, fcm = excluded.fcm",
+            (token, uid, platform, time.time(), fcm))
         # 超了就丢最久没更新的（换过很多台手机、旧 token 又没被推送服务判失效）
         con.execute(
             "DELETE FROM devices WHERE user_id = ? AND token NOT IN "
@@ -681,7 +690,13 @@ def remove_device(token: str, *, uid: int | None = None, path: Path | None = Non
 def get_devices(uid: int, *, path: Path | None = None) -> list[dict]:
     with connect(path) as con:
         return [dict(r) for r in con.execute(
-            "SELECT token, platform FROM devices WHERE user_id = ? ORDER BY updated", (uid,))]
+            "SELECT token, platform, fcm FROM devices WHERE user_id = ? ORDER BY updated", (uid,))]
+
+
+def clear_fcm(fcm: str, *, path: Path | None = None) -> int:
+    """Firebase 说这个设备号失效了：清掉它，这台设备回到只走 Expo（Expo 那边失效会另外删）。"""
+    with connect(path) as con:
+        return con.execute("UPDATE devices SET fcm = NULL WHERE fcm = ?", (fcm,)).rowcount
 
 
 def users_with_devices(*, path: Path | None = None) -> list[dict]:

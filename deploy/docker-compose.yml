@@ -22,6 +22,9 @@ services:
       # 手机接口的注册 / 登录限流按来源 IP 数。这个服务只 expose 给 proxy 网络、外面只能经
       # Caddy 进来，所以可以信 Caddy 写的 X-Forwarded-For；不开的话所有人都算成 Caddy 一个 IP
       MOBILE_TRUST_PROXY: "1"
+      # 安卓推送直发 Firebase 用的服务账号密钥（docs/mobile-api.md「安卓直发」）。
+      # 文件不存在就不直发、全走 Expo
+      FCM_SERVICE_ACCOUNT: /secrets/fcm.json
     volumes:
       - jobs:/app/jobs             # insider / segments 磁盘缓存
       - reports:/app/reports       # pe_rank 结果（watchlist 页读最近一份）
@@ -30,6 +33,8 @@ services:
       # ibkr-portfolio 的持仓快照（U*.json）。站点在 Caddy basic_auth 后面，与 IBKR 面板同一层；
       # 只读。目录不存在时 docker 会建个空目录，概况卡只是不出持仓块
       - ${IBKR_DATA_DIR:-/var/lib/docker/volumes/deploy_app_data/_data}:/ibkr:ro
+      # 密钥目录（gitignore）：fcm.json 等。挂目录不挂文件，理由同上
+      - ./secrets:/secrets:ro
     expose:
       - "8756"
     # 超了只杀这个容器，不让内核 OOM 去挑 IBKR 面板

@@ -20,6 +20,7 @@
     PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..}
                                         和静音时段 {"quiet": {"start": "22:00", "end": "07:30", "tz": ".."} | null}
     PUT    /api/m/me/devices            登记这台设备 {"token": "ExponentPushToken[..]", "platform": "ios"}
+                                        安卓可多带 "fcm": Firebase 设备号（有就直发，见 mobile_fcm）
     DELETE /api/m/me/devices/{token}    注销这台设备（退出登录时调）
     GET    /api/m/financials/{ticker}   财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务
     GET    /api/m/segments/{ticker}     分部营收和客户集中度（首次要逐份解析申报，约 10-60 秒）
@@ -482,6 +483,7 @@ class NotifyBody(BaseModel):
 class DeviceBody(BaseModel):
     token: str
     platform: str
+    fcm: str | None = None      # 安卓的 Firebase 设备号；新版 app 才报，有它就能直发
 
 
 def _public_user(user: dict) -> dict:
@@ -760,7 +762,10 @@ def put_device(body: DeviceBody, user: dict = Depends(current_user)):
         raise edgar.EdgarError(400, "推送 token 格式不对")
     if body.platform not in ("ios", "android"):
         raise edgar.EdgarError(400, "platform 只能是 ios 或 android")
-    store.add_device(user["id"], token, body.platform)
+    fcm = (body.fcm or "").strip() or None
+    if fcm is not None and (body.platform != "android" or not mobile_push.valid_fcm(fcm)):
+        raise edgar.EdgarError(400, "Firebase 设备号格式不对")
+    store.add_device(user["id"], token, body.platform, fcm)
     return _notify(user)
 
 

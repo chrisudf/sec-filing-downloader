@@ -27,7 +27,7 @@
 | WS | `/api/m/stream` | 推送报价：有成交就推，每秒最多一次（见下面「推送报价」） |
 | GET | `/api/m/me/notify` | 推送：服务器开没开、我登记了几台设备、各类别开关 |
 | PUT | `/api/m/me/notify` | 改类别开关和静音时段，只改给了的项 `{"calendar": true}`、`{"quiet": {"start": "22:00", "end": "07:30", "tz": "Australia/Brisbane"}}`；`{"quiet": null}` 取消 |
-| PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}` |
+| PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}`；安卓可多带 `"fcm"`（Firebase 设备号，见「推送」） |
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
 | GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒） |
@@ -254,6 +254,27 @@ Yahoo 这个接口不是正式开放的，条款只允许个人使用。自己�
 发送走 Expo 推送服务，不需要密钥（除非在 Expo 后台开了 enhanced push security，那时配
 `EXPO_ACCESS_TOKEN`）。**通知内容（代码和事件标题）会经过 Expo 的服务器。**
 
+### 安卓直发（Firebase）
+
+Expo 发到安卓的是数据消息：要先把 app 叫醒，由 app 自己弹通知。小米 / 红米（HyperOS）这类
+系统会冻住后台的 app，消息到了也弹不出来，要等用户打开 app 才一起冒出来（2026-12 红米
+Note 15 实测；开了自启动、省电不限制、在最近任务里锁住都不管用）。
+
+所以安卓设备登记时报了 Firebase 设备号（新版 app 带 `fcm` 字段），服务器又配了服务账号密钥
+（`FCM_SERVICE_ACCOUNT`）时，改成直接调 Firebase 发**通知消息**：由手机上的谷歌服务显示，
+不用叫醒 app。代码在 `app/mobile_fcm.py`。
+
+- 一律高优先级，发到 app 建的 `alerts` 渠道（高重要性，会弹横幅）。
+- Firebase 说设备号失效（`UNREGISTERED`）就清掉这一列，这台设备回到只走 Expo；
+  这一次也照样交给 Expo 再发。
+- 别的失败（拿不到授权、限流、5xx、请求格式不对）整条退回 Expo，不清设备号。
+- 没配密钥、密钥文件不存在、设备没报设备号：照旧全走 Expo。
+- app 被用户从最近任务里划掉（小米当作强行停止）时两种都收不到，这是系统的规矩。
+- 直发不经 Expo，没有回执这一步：Firebase 当场就告诉成功还是失败。
+
+密钥是 Firebase 控制台「项目设置 → 服务账号」生成的 JSON，**不进仓库、不进镜像**：
+放在 droplet 的 `deploy/secrets/fcm.json`（`chmod 600`），compose 只读挂到容器的 `/secrets`。
+
 ## 不往外给的东西
 
 scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `optflow`、市场状态里的
@@ -291,6 +312,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_PUSH` | 空（不推） | 设成 `1` 才起推送轮询 |
 | `MOBILE_PUSH_INTERVAL` | `60` | 轮询间隔（秒），最小 10 |
 | `EXPO_ACCESS_TOKEN` | 空 | 只有在 Expo 后台开了 enhanced push security 才需要 |
+| `FCM_SERVICE_ACCOUNT` | compose 里是 `/secrets/fcm.json` | Firebase 服务账号密钥的路径。文件不存在 = 不直发，全走 Expo |
 
 ## 部署要改的一处
 

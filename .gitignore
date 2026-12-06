@@ -13,3 +13,4 @@ vintages/
 ref_snapshots/
 ref_table_overrides.json
 .env
+deploy/secrets/
