@@ -162,6 +162,8 @@ PREF_KEYS = ("state", "filing", "insider", "calendar")
 PREF_DEFAULTS = {"state": True, "filing": True, "insider": True, "calendar": False}
 MAX_DEVICES = 10
 INVITE_DAYS = 30
+# 永久码给的 expires：老版本 app 直接拿 expires 比大小，给 None 会显示成「已过期」，所以给个很远的时间
+PERMANENT_EXPIRES = 4102444800.0      # 2100-01-01
 MAX_FAILURES = 5            # 密码连错这么多次
 LOCK_SECONDS = 15 * 60      # 就锁这么久
 PASSWORD_MIN, PASSWORD_MAX = 8, 200
@@ -207,6 +209,8 @@ def _migrate(con) -> None:
     _add_column(con, "devices", "fcm", "TEXT")
     # 验证过的邮箱（找回密码发到这里）；小写存，一个邮箱只能绑一个人
     _add_column(con, "users", "email", "TEXT")
+    # 永久邀请码：不过期，但仍然只能注册一个账号
+    _add_column(con, "invites", "permanent", "INTEGER NOT NULL DEFAULT 0")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) "
                 "WHERE email IS NOT NULL")
 
@@ -375,13 +379,29 @@ def _password_ok(con, uid: int, password: str) -> bool:
     return hmac.compare_digest(_scrypt(password, row["salt"]), row["hash"])
 
 
-def add_invite(note: str = "", *, path: Path | None = None) -> str:
-    """发一个邀请码，返回明文（只这一次）。"""
+def add_invite(note: str = "", *, permanent: bool = False, path: Path | None = None) -> str:
+    """发一个邀请码，返回明文（只这一次）。permanent = 不过期（仍然只能注册一个账号）。"""
     code = secrets.token_urlsafe(9)
     with connect(path) as con:
-        con.execute("INSERT INTO invites (code_hash, note, created) VALUES (?, ?, ?)",
-                    (_hash(code), note.strip(), time.time()))
+        con.execute("INSERT INTO invites (code_hash, note, created, permanent) VALUES (?, ?, ?, ?)",
+                    (_hash(code), note.strip(), time.time(), int(permanent)))
     return code
+
+
+def set_invite_permanent(iid: str, permanent: bool = True, *, path: Path | None = None) -> bool:
+    """把一个还没用的邀请码改成永久 / 改回按天过期。用过的、找不到的返回 False。
+    改回按天过期时仍从生成那天算，已经超过的会立刻失效。"""
+    if len(iid) != 12:
+        return False
+    with connect(path) as con:
+        return con.execute("UPDATE invites SET permanent = ? WHERE substr(code_hash, 1, 12) = ? "
+                           "AND used_by IS NULL", (int(permanent), iid)).rowcount > 0
+
+
+def _invite_open(row, now: float) -> bool:
+    """这个码现在还能注册：存在、没用过、永久或者还没过期。"""
+    return (row is not None and row["used_by"] is None
+            and (bool(row["permanent"]) or now - row["created"] <= INVITE_DAYS * 86400))
 
 
 def invite_id(code_hash: str) -> str:
@@ -397,7 +417,9 @@ def list_invites(*, path: Path | None = None) -> list[dict]:
     """全部邀请码，新的在后。expires 是到期时间；used_by 不为空就是用过了。"""
     with connect(path) as con:
         return [{"id": invite_id(r["code_hash"]), "note": r["note"], "created": r["created"],
-                 "expires": r["created"] + INVITE_DAYS * 86400,
+                 "permanent": bool(r["permanent"]),
+                 "expires": (PERMANENT_EXPIRES if r["permanent"]
+                             else r["created"] + INVITE_DAYS * 86400),
                  "used_by": r["used_by"], "used_at": r["used_at"]}
                 for r in con.execute("SELECT * FROM invites ORDER BY created")]
 
@@ -418,10 +440,10 @@ def register(invite: str, name: str, password: str, *, now: float | None = None,
     name = normalize_name(name)
     check_new_account(name, password)
     with connect(path) as con:
-        row = con.execute("SELECT created, used_by FROM invites WHERE code_hash = ?",
+        row = con.execute("SELECT created, used_by, permanent FROM invites WHERE code_hash = ?",
                           (_hash(invite.strip()),)).fetchone()
         # 不存在、用过了、过期了给同一句话：不让人靠报错去试哪些码是真的
-        if row is None or row["used_by"] is not None or now - row["created"] > INVITE_DAYS * 86400:
+        if not _invite_open(row, now):
             raise AccountError("邀请码不对，或者已经用过、过期了")
         try:
             uid = con.execute("INSERT INTO users (name, is_owner, created) VALUES (?, 0, ?)",
@@ -650,9 +672,9 @@ def google_register(invite: str, name: str, sub: str, email: str | None, *,
         if con.execute("SELECT 1 FROM identities WHERE provider = 'google' AND subject = ?",
                        (sub,)).fetchone():
             raise AccountError("这个 Google 账号已经注册过了，直接登录就行")
-        row = con.execute("SELECT created, used_by FROM invites WHERE code_hash = ?",
+        row = con.execute("SELECT created, used_by, permanent FROM invites WHERE code_hash = ?",
                           (_hash(invite.strip()),)).fetchone()
-        if row is None or row["used_by"] is not None or now - row["created"] > INVITE_DAYS * 86400:
+        if not _invite_open(row, now):
             raise AccountError("邀请码不对，或者已经用过、过期了")
         try:
             uid = con.execute("INSERT INTO users (name, is_owner, created) VALUES (?, 0, ?)",
@@ -1068,7 +1090,8 @@ def set_snapshot_row(uid: int, ticker: str, row: dict | None, *,
 def main(argv: list[str]) -> int:
     usage = ("用法: python -m app.mobile_store "
              "add-user NAME [--owner] | new-token NAME | revoke-tokens NAME | list-users | "
-             "set-password NAME | add-invite [备注] | list-invites | backup DEST")
+             "set-password NAME | add-invite [--permanent] [备注] | list-invites | "
+             "make-permanent ID | make-expiring ID | backup DEST")
     try:
         if len(argv) >= 2 and argv[0] == "add-user":
             _, token = add_user(argv[1], owner="--owner" in argv[2:])
@@ -1085,13 +1108,22 @@ def main(argv: list[str]) -> int:
             set_password(argv[1], password)
             print(f"用户 {argv[1]} 的密码已设")
         elif argv and argv[0] == "add-invite":
-            code = add_invite(" ".join(argv[1:]))
-            print(f"邀请码（只显示这一次，{INVITE_DAYS} 天内有效，只能用一次）:\n{code}")
+            permanent = "--permanent" in argv[1:]
+            code = add_invite(" ".join(a for a in argv[1:] if a != "--permanent"),
+                              permanent=permanent)
+            span = "永久有效" if permanent else f"{INVITE_DAYS} 天内有效"
+            print(f"邀请码（只显示这一次，{span}，只能用一次）:\n{code}")
+        elif len(argv) == 2 and argv[0] in ("make-permanent", "make-expiring"):
+            on = argv[0] == "make-permanent"
+            if not set_invite_permanent(argv[1], on):
+                raise ValueError("没有这个邀请码，或者已经用过了")
+            print(f"邀请码 {argv[1]} 已改成" + ("永久有效" if on else f"生成后 {INVITE_DAYS} 天内有效"))
         elif argv == ["list-invites"]:
             for i in list_invites():
                 made = time.strftime("%Y-%m-%d", time.localtime(i["created"]))
                 state = f"已用（{i['used_by']}）" if i["used_by"] else "未用"
-                print(f"{made}  {state:<16} {i['note']}")
+                span = "永久" if i["permanent"] else "30 天"
+                print(f"{made}  {i['id']}  {span:<5} {state:<16} {i['note']}")
         elif len(argv) == 2 and argv[0] == "backup":
             info = backup(Path(argv[1]))
             print(f"已备份到 {argv[1]}：{info['users']} 个用户，{info['bytes']} 字节")

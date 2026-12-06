@@ -572,6 +572,11 @@ class ResetBody(BaseModel):
 
 class InviteBody(BaseModel):
     note: str = ""
+    permanent: bool = False
+
+
+class InvitePatch(BaseModel):
+    permanent: bool
 
 
 def _account_error(e: store.AccountError) -> edgar.EdgarError:
@@ -775,9 +780,17 @@ def admin_new_invite(body: InviteBody, user: dict = Depends(owner_user)):
     note = body.note.strip()
     if len(note) > NOTE_MAX:
         raise edgar.EdgarError(400, f"备注最多 {NOTE_MAX} 个字")
-    code = store.add_invite(note)
+    code = store.add_invite(note, permanent=body.permanent)
     inv = next(i for i in store.list_invites() if i["id"] == store.code_invite_id(code))
     return {**inv, "code": code}
+
+
+@router.patch("/admin/invites/{iid}")
+def admin_patch_invite(iid: str, body: InvitePatch, user: dict = Depends(owner_user)):
+    """没用过的码改成永久 / 改回按天过期（改回时仍从生成那天算，超过了就立刻失效）。"""
+    if not store.set_invite_permanent(iid, body.permanent):
+        raise edgar.EdgarError(404, "没有这个邀请码，或者已经用过了")
+    return next(i for i in store.list_invites() if i["id"] == iid)
 
 
 @router.delete("/admin/invites/{iid}")

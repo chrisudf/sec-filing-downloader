@@ -169,6 +169,42 @@ def test_invites_list_and_revoke(db):
         store.register(b, "bob", PW, path=db)
 
 
+def test_permanent_invite_never_expires_but_is_still_single_use(db):
+    p = store.add_invite("家人", permanent=True, path=db)
+    t = store.add_invite("临时", path=db)
+    inv = {i["note"]: i for i in store.list_invites(path=db)}
+    assert inv["家人"]["permanent"] is True and inv["家人"]["expires"] == store.PERMANENT_EXPIRES
+    assert inv["临时"]["permanent"] is False
+    later = time.time() + (store.INVITE_DAYS + 400) * 86400
+    with pytest.raises(store.AccountError, match="邀请码"):
+        store.register(t, "temp", PW, now=later, path=db)              # 30 天的过期了
+    store.register(p, "mom", PW, now=later, path=db)                   # 永久的一年多后还能用
+    with pytest.raises(store.AccountError, match="邀请码"):
+        store.register(p, "dad", PW, now=later, path=db)               # 但只能用一次
+
+
+def test_invite_can_be_switched_between_permanent_and_expiring(db):
+    code = store.add_invite("x", path=db)
+    iid = store.code_invite_id(code)
+    later = time.time() + (store.INVITE_DAYS + 1) * 86400
+    assert store.set_invite_permanent(iid, True, path=db) is True
+    assert store.list_invites(path=db)[0]["permanent"] is True
+    assert store.set_invite_permanent(iid, False, path=db) is True     # 改回：仍从生成那天算
+    with pytest.raises(store.AccountError, match="邀请码"):
+        store.register(code, "mom", PW, now=later, path=db)
+    assert store.set_invite_permanent("short", True, path=db) is False
+    store.set_invite_permanent(iid, True, path=db)
+    store.register(code, "mom", PW, now=later, path=db)
+    assert store.set_invite_permanent(iid, False, path=db) is False    # 用过的不能改
+
+
+def test_google_register_honours_permanent_invites(db):
+    p = store.add_invite(permanent=True, path=db)
+    later = time.time() + (store.INVITE_DAYS + 5) * 86400
+    uid, _ = store.google_register(p, "mom", "sub-1", None, now=later, path=db)
+    assert uid
+
+
 def test_sign_out_user_drops_tokens_and_devices(db):
     uid, t1 = store.add_user("alice", path=db)
     t2 = store.new_token("alice", path=db)
@@ -186,10 +222,12 @@ def test_admin_endpoints_are_owner_only(env):  # noqa: F811
     client, login, _ = env
     h = login("alice")
     for method, url in (("get", "/api/m/admin/invites"), ("post", "/api/m/admin/invites"),
-                        ("delete", "/api/m/admin/invites/abcdefabcdef"), ("get", "/api/m/admin/users"),
+                        ("delete", "/api/m/admin/invites/abcdefabcdef"),
+                        ("patch", "/api/m/admin/invites/abcdefabcdef"), ("get", "/api/m/admin/users"),
                         ("post", "/api/m/admin/users/1/reset-code"),
                         ("post", "/api/m/admin/users/1/sign-out")):
-        kw = {"json": {}} if method == "post" else {}
+        kw = ({"json": {}} if method == "post"
+              else {"json": {"permanent": True}} if method == "patch" else {})
         r = getattr(client, method)(url, headers=h, **kw)
         assert r.status_code == 403 and r.json()["detail"] == "只有管理员能用", url
     assert client.get("/api/m/admin/users").status_code == 401
@@ -212,6 +250,25 @@ def test_owner_invites_someone_who_then_registers(env):  # noqa: F811
     assert client.delete(f"/api/m/admin/invites/{inv['id']}", headers=h).status_code == 404
     r = client.post("/api/m/admin/invites", headers=h, json={"note": "x" * 61})
     assert r.status_code == 400
+
+
+def test_owner_makes_permanent_invites_and_switches_them(env):  # noqa: F811
+    client, login, _ = env
+    h = login("owner", owner=True)
+    inv = client.post("/api/m/admin/invites", headers=h, json={"note": "家人", "permanent": True}).json()
+    assert inv["permanent"] is True and inv["expires"] == store.PERMANENT_EXPIRES
+    tmp = client.post("/api/m/admin/invites", headers=h, json={"note": "临时"}).json()
+    assert tmp["permanent"] is False
+    r = client.patch(f"/api/m/admin/invites/{tmp['id']}", headers=h, json={"permanent": True})
+    assert r.status_code == 200 and r.json()["permanent"] is True and r.json()["note"] == "临时"
+    r = client.patch(f"/api/m/admin/invites/{tmp['id']}", headers=h, json={"permanent": False})
+    assert r.json()["permanent"] is False
+    assert client.patch("/api/m/admin/invites/abcdefabcdef", headers=h,
+                        json={"permanent": True}).status_code == 404
+    assert client.patch(f"/api/m/admin/invites/{tmp['id']}", headers=h, json={}).status_code == 422
+    client.post("/api/m/auth/register", json={"invite": inv["code"], "username": "mom", "password": PW})
+    assert client.patch(f"/api/m/admin/invites/{inv['id']}", headers=h,
+                        json={"permanent": False}).status_code == 404       # 用过的不能改
 
 
 def test_owner_revokes_unused_invite(env):  # noqa: F811
