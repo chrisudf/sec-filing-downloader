@@ -40,13 +40,15 @@
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| POST | `/api/m/auth/register` | 用邀请码注册 `{"invite", "username", "password"}` → `{"token", "user"}` |
+| POST | `/api/m/auth/register/start` | 邮箱注册第一步 `{"invite", "username", "password", "email"}`：查邀请码、用户名、邮箱都能用就发 6 位验证码到邮箱（30 分钟有效），**还不开号、不用掉邀请码** → `{"sent", "minutes"}` |
+| POST | `/api/m/auth/register/verify` | 第二步 `{"email", "code"}`：码对了才开号（邮箱记成已验证）、用掉邀请码 → `{"token", "user"}`；错 5 次这次注册作废 |
+| POST | `/api/m/auth/register` | 老的直接注册 `{"invite", "username", "password"}` → `{"token", "user"}`。服务器开了邮件时一律回 400 `code=need_email`（老版本 app 提示升级），没开邮件时照旧能用 |
 | POST | `/api/m/auth/login` | 密码登录 `{"username", "password"}` → `{"token", "user"}` |
 | POST | `/api/m/auth/logout` | 作废当前这个 token |
 | POST | `/api/m/me/password` | 改密码 `{"old", "new"}`；别的设备的 token 一并作废 |
 | POST | `/api/m/me/delete` | 删除账号 `{"password"}`（没设过密码的 Google 用户改带 `{"id_token"}`）；这个人的所有数据一并删掉 |
 | POST | `/api/m/auth/reset` | 凭重置码（管理员给的或邮件收到的）设新密码 `{"username", "code", "password"}`（`username` 的值可以是用户名，也可以是绑定的邮箱） → `{"token", "user"}`；别的设备全部退出 |
-| GET | `/api/m/auth/config` | 登录页开哪些按钮 → `{"google_client_id", "mail"}`，不用登录 |
+| GET | `/api/m/auth/config` | 登录页开哪些按钮 → `{"google_client_id", "mail", "signup_email"}`，不用登录。`signup_email` 为真时注册走上面两步（老服务器没有这个字段） |
 | POST | `/api/m/auth/google` | Google 登录 `{"id_token"}` → `{"token", "user"}`；没对应的账号回 409 `code=need_invite`，再带 `{"invite", "username"}` 开号 |
 | POST | `/api/m/auth/forgot` | 忘记密码 `{"login": 用户名或邮箱}`：给绑定的邮箱发重置码；有没有这个人回应都一样 |
 | POST / DELETE | `/api/m/me/google` | 绑定 Google `{"id_token"}` / 解绑（没密码的不能解绑） |
@@ -312,8 +314,8 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 
 | 档 | 按什么数 | 上限 | 管哪些请求 |
 |---|---|---|---|
-| 注册 / 登录 | 来源 IP | 每分钟 20 次 | `/auth/register`、`/auth/login`、`/auth/google`、`/auth/reset`、`/auth/forgot` |
-| 邮件 | 用户（找回按来源 IP） | 每小时 5 封 | `/me/email`、`/auth/forgot` |
+| 注册 / 登录 | 来源 IP | 每分钟 20 次 | `/auth/register`（含 `/start`、`/verify`）、`/auth/login`、`/auth/google`、`/auth/reset`、`/auth/forgot` |
+| 邮件 | 用户（找回、注册按来源 IP） | 每小时 5 封 | `/me/email`、`/auth/forgot`、`/auth/register/start` |
 | 普通 | 用户 | 每分钟 240 次 | 登录后的所有请求 |
 | 取数 | 用户 | 每分钟 30 次 | 财务、分部、内部人、增发（要去 SEC 的那几个） |
 | 图标 | 来源 IP | 每分钟 600 次 | `/logo/{ticker}` |
