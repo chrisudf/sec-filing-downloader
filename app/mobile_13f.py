@@ -19,6 +19,7 @@
   * 只有美股多头：没有空头、期权义务、债券。期权行（putCall）这里直接丢掉。
   * 「当前季」= 申报截止日已经过了的最近一季。截止日前少数提早申报的不算，免得一季里
     只有几家的数据就换季。截止日后才补报的，下次批量跑到时自动加进来。
+  * 小变动（照样列出，不进家数和结论）：加减不到 5%，或者这个仓位两季都不到组合的 0.1%。
   * 当前季没交 13F-HR 的（交的是 13F-NT，或还没报）这季不算；上一季没有的也不算（没法比）。
 """
 from __future__ import annotations
@@ -58,6 +59,7 @@ FIGI_BATCH_KEYED, FIGI_GAP_KEYED = 100, 0.25
 FIGI_MISS_RETRY_DAYS = 30       # 没查到的过一个月再试（新上市的票 OpenFIGI 会补）
 
 MINOR_PCT = 5.0                 # 加减不到 5% 算小变动：照样列出，但不进家数、不进结论
+TINY_WEIGHT = 0.1               # 两季都不到组合 0.1% 的仓位，怎么动都算小变动（几百股的试探仓）
 TOP_N = 3
 
 
@@ -509,11 +511,13 @@ def view(data: dict, ticker: str, factor: float | None) -> dict:
         else:
             pct = _pct(psh_adj, csh)
             action = "add" if pct > 0 else "reduce" if pct < 0 else "hold"
-        minor = action in ("add", "reduce") and abs(pct) < MINOR_PCT
-        counts["minor" if minor else action] += 1
         prev_tot, cur_tot = m["total"]
-        weight = (cval / cur_tot * 100 if cur_tot else None) if csh > 0 else (
-            pval / prev_tot * 100 if prev_tot else None)
+        w_prev = pval / prev_tot * 100 if prev_tot else 0.0
+        w_cur = cval / cur_tot * 100 if cur_tot else 0.0
+        minor = action != "hold" and (
+            (action in ("add", "reduce") and abs(pct) < MINOR_PCT) or max(w_prev, w_cur) < TINY_WEIGHT)
+        counts["minor" if minor else action] += 1
+        weight = (w_cur if cur_tot else None) if csh > 0 else (w_prev if prev_tot else None)
         # 这笔动作占组合多少：股数变化 × 本季价 ÷ 本季组合市值，排序用（谁动得最大）
         impact = abs(csh - psh_adj) * px / cur_tot * 100 if cur_tot else 0.0
         actions.append({"manager": m["name"], "firm": m["firm"], "action": action, "pct": pct,

@@ -345,3 +345,20 @@ def test_manager_holdings_merges_amendments_and_caches(tmp_path):
     sec.calls.clear()
     asyncio.run(f13.manager_holdings(sec, 7, date(2026, 9, 30), date(2026, 6, 30), cache))
     assert sec.calls == ["https://data.sec.gov/submissions/CIK0000000007.json"]
+
+
+def test_tiny_positions_are_minor_even_when_opened_or_closed():
+    # 大组合里几百美元的试探仓：建了、清了都算小变动，不进家数
+    holdings = [
+        {"prev": {"BIG000001": [1_000, 1_000_000]},
+         "cur": {"BIG000001": [1_000, 1_000_000], "XYZ000001": [10, 500]}},
+        {"prev": {"BIG000001": [1_000, 1_000_000], "XYZ000001": [10, 400]},
+         "cur": {"BIG000001": [1_000, 1_000_000]}},
+        {"prev": {"XYZ000001": [10, 100]}, "cur": {"XYZ000001": [20, 220]}},
+    ]
+    tickers = {"BIG000001": "BIG", "XYZ000001": "XYZ"}
+    d = f13.build(MGRS[:3], holdings, tickers, date(2026, 9, 30), date(2026, 6, 30), date(2026, 12, 6))
+    v = f13.view(d, "XYZ", 1.0)
+    assert v["counts"] == {"new": 0, "add": 1, "reduce": 0, "sold": 0, "hold": 0, "minor": 2}
+    assert [a["manager"] for a in v["top"]] == ["Carol"]
+    assert v["summary"] == "1 家增持，没有减持的"
