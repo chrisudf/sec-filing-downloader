@@ -32,8 +32,15 @@
     POST   /api/m/auth/logout           作废当前这个 token
     POST   /api/m/me/password           改密码 {"old", "new"}，别的设备要重新登录
     POST   /api/m/me/delete             删除账号 {"password"}：这个人的所有数据一并删掉
-    POST   /api/m/auth/reset            凭管理员给的重置码设新密码 {"username", "code", "password"}
+    POST   /api/m/auth/reset            凭重置码（管理员给的或邮件收到的）设新密码 {"username"（或邮箱）, "code", "password"}
                                         -> {"token", "user"}；别的设备全部退出
+    GET    /api/m/auth/config           登录页开哪些按钮 -> {"google_client_id", "mail"}
+    POST   /api/m/auth/google           Google 登录 {"id_token"} -> {"token", "user"}；还没账号时
+                                        回 409 code=need_invite，再带 {"invite", "username"} 开号
+    POST   /api/m/auth/forgot           忘记密码 {"login": 用户名或邮箱}：发重置码到绑定的邮箱
+    POST   /api/m/me/google             绑定 Google {"id_token"}；DELETE 解绑（要先有密码）
+    POST   /api/m/me/email              绑定邮箱 {"email"}：发验证码；DELETE 解绑
+    POST   /api/m/me/email/verify       填验证码 {"code"}
   管理员（is_owner）才能用的：
     GET    /api/m/admin/invites         邀请码列表（编号、备注、到期、谁用了）
     POST   /api/m/admin/invites         发一个邀请码 {"note"} -> {"code", ...}（明文只给这一次）
@@ -59,6 +66,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
 import tomllib
 from datetime import date, timedelta
@@ -66,10 +74,11 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, Header, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import edgar, financials_service, insider_service, mobile_store as store
-from . import mobile_chart, mobile_limit, mobile_logo, mobile_quotes, mobile_stream, offering_service
+from . import mobile_chart, mobile_google, mobile_limit, mobile_logo, mobile_mail, mobile_quotes
+from . import mobile_stream, offering_service
 from . import pe_ondemand, pe_rank_service
 from . import segments_service, symbol_dir
 from . import ticker_card_service as tc
@@ -78,6 +87,7 @@ from .mobile_view import (NEAR_PCT_DEFAULT, RIGHT_SIDE, ZONE_STATES, base_state,
                           effective_zone, user_state, valid_zone, zone_pos)
 
 router = APIRouter(prefix="/api/m")
+log = logging.getLogger(__name__)
 
 STAGE_LABEL = {"NORMAL": "正常结构", "STAGE1": "倒挂", "STAGE1_DEEP": "倒挂 >1.1",
                "STAGE2_WINDOW": "倒挂解除窗口"}
@@ -487,8 +497,9 @@ class DeviceBody(BaseModel):
 
 
 def _public_user(user: dict) -> dict:
-    return {"name": user["name"], "is_owner": user["is_owner"],
-            "has_password": store.has_password(user["id"])}
+    # has_password / email / google（绑定的 Google 账号邮箱）：设置页据此显示改密码还是设密码、
+    # 邮箱绑没绑、Google 绑没绑
+    return {"name": user["name"], "is_owner": user["is_owner"], **store.account_info(user["id"])}
 
 
 @router.get("/me")
@@ -514,12 +525,14 @@ class LoginBody(BaseModel):
 
 
 class PasswordBody(BaseModel):
-    old: str
+    old: str | None = None
     new: str
+    id_token: str | None = None     # 没设过密码的 Google 用户：重新用 Google 确认一次代替原密码
 
 
 class DeleteBody(BaseModel):
-    password: str
+    password: str | None = None
+    id_token: str | None = None     # 同上
 
 
 class ResetBody(BaseModel):
@@ -570,10 +583,15 @@ def logout(user: dict = Depends(current_user)):
     return {"ok": True}
 
 
+def _google_sub(id_token: str | None) -> str | None:
+    return mobile_google.verify(id_token)["sub"] if id_token else None
+
+
 @router.post("/me/password")
 def change_password(body: PasswordBody, user: dict = Depends(current_user)):
     try:
-        store.change_password(user["id"], body.old, body.new, keep_token=user["token"])
+        store.change_password(user["id"], body.old, body.new, keep_token=user["token"],
+                              google_sub=_google_sub(body.id_token))
     except store.AccountError as e:
         raise _account_error(e) from None
     return {"ok": True}
@@ -583,10 +601,132 @@ def change_password(body: PasswordBody, user: dict = Depends(current_user)):
 def delete_account(body: DeleteBody, user: dict = Depends(current_user)):
     """POST 而不是 DELETE：要带密码，DELETE 带请求体有的代理会丢。"""
     try:
-        store.delete_account(user["id"], body.password)
+        store.delete_account(user["id"], body.password, google_sub=_google_sub(body.id_token))
     except store.AccountError as e:
         raise _account_error(e) from None
     return {"ok": True}
+
+
+# --------------------------------------------------------------------------
+# Google 登录、绑定邮箱、邮件找回密码
+# --------------------------------------------------------------------------
+
+class GoogleBody(BaseModel):
+    id_token: str = Field(..., max_length=8192)
+    # 第一次用 Google 登录、还没有账号时才带：凭邀请码开号
+    invite: str | None = None
+    username: str | None = None
+
+
+class EmailBody(BaseModel):
+    email: str = Field(..., max_length=254)
+
+
+class CodeBody(BaseModel):
+    code: str = Field(..., max_length=32)
+
+
+class ForgotBody(BaseModel):
+    login: str = Field(..., max_length=254)     # 用户名或绑定的邮箱
+
+
+@router.get("/auth/config")
+def auth_config():
+    """登录页开哪些按钮：Google 登录（给 app 用的 Web 客户端 ID）、邮件找回。不用登录。"""
+    return {"google_client_id": mobile_google.web_client_id(), "mail": mobile_mail.enabled()}
+
+
+@router.post("/auth/google", dependencies=[Depends(auth_gate)])
+def google_auth(body: GoogleBody):
+    """用 Google 登录。这个 Google 账号还没对应到人时：没带邀请码回 409 code=need_invite
+    （app 接着问邀请码和用户名再调一次），带了就开号。"""
+    try:
+        g = mobile_google.verify(body.id_token)
+        found = store.google_login(g["sub"], g["email"])
+        if found is None:
+            if not body.invite:
+                raise edgar.EdgarError(409, "第一次用 Google 登录，需要邀请码", code="need_invite")
+            uid, token = store.google_register(body.invite, body.username or "", g["sub"], g["email"])
+            found = ({"id": uid, "name": store.normalize_name(body.username or ""),
+                      "is_owner": False}, token)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    user, token = found
+    return {"token": token, "user": _public_user(user)}
+
+
+@router.post("/me/google")
+def link_google(body: GoogleBody, user: dict = Depends(current_user)):
+    try:
+        g = mobile_google.verify(body.id_token)
+        store.link_google(user["id"], g["sub"], g["email"])
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    return {"user": _public_user(user)}
+
+
+@router.delete("/me/google")
+def unlink_google(user: dict = Depends(current_user)):
+    try:
+        store.unlink_google(user["id"])
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    return {"user": _public_user(user)}
+
+
+def _send(to: str, subject_text: tuple[str, str]) -> None:
+    try:
+        mobile_mail.send(to, *subject_text)
+    except mobile_mail.MailError as e:
+        log.warning("mobile mail: %s", e)
+        raise edgar.EdgarError(503, "邮件暂时发不出去，稍后再试") from None
+
+
+@router.post("/me/email")
+def start_email(body: EmailBody, user: dict = Depends(current_user)):
+    """要绑这个邮箱：发 6 位验证码过去，填对了才生效。"""
+    if not mobile_mail.enabled():
+        raise edgar.EdgarError(503, "服务器还没开通邮件")
+    _throttle(mobile_limit.MAIL, str(user["id"]))
+    try:
+        email, code = store.start_email_verify(user["id"], body.email)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    _send(email, mobile_mail.verify_text(code, store.EMAIL_CODE_MINUTES))
+    return {"sent": email, "minutes": store.EMAIL_CODE_MINUTES}
+
+
+@router.post("/me/email/verify")
+def verify_email(body: CodeBody, user: dict = Depends(current_user)):
+    try:
+        store.confirm_email(user["id"], body.code)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    return {"user": _public_user(user)}
+
+
+@router.delete("/me/email")
+def remove_email(user: dict = Depends(current_user)):
+    store.remove_email(user["id"])
+    return {"user": _public_user(user)}
+
+
+@router.post("/auth/forgot", dependencies=[Depends(auth_gate)])
+def forgot(body: ForgotBody, request: Request):
+    """忘记密码：给这个用户名 / 邮箱绑定的邮箱发重置码，之后走 /auth/reset。
+    有没有这个人、绑没绑邮箱，回应都一样（不让人试出谁有账号）。"""
+    if not mobile_mail.enabled():
+        raise edgar.EdgarError(503, "服务器还没开通邮件，找管理员要重置码")
+    _throttle(mobile_limit.MAIL, mobile_limit.client_ip(request))
+    found = store.start_email_reset(body.login)
+    if found:
+        email, name, code = found
+        try:
+            mobile_mail.send(email, *mobile_mail.reset_text(name, code, store.RESET_MINUTES))
+        except mobile_mail.MailError as e:
+            # 不把「发失败」告诉对方：那等于告诉他这个人存在并且绑了邮箱
+            log.warning("mobile mail (reset): %s", e)
+    return {"ok": True, "minutes": store.RESET_MINUTES}
 
 
 # --------------------------------------------------------------------------

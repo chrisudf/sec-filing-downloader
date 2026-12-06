@@ -44,8 +44,14 @@
 | POST | `/api/m/auth/login` | 密码登录 `{"username", "password"}` → `{"token", "user"}` |
 | POST | `/api/m/auth/logout` | 作废当前这个 token |
 | POST | `/api/m/me/password` | 改密码 `{"old", "new"}`；别的设备的 token 一并作废 |
-| POST | `/api/m/me/delete` | 删除账号 `{"password"}`；这个人的所有数据一并删掉 |
-| POST | `/api/m/auth/reset` | 凭管理员给的重置码设新密码 `{"username", "code", "password"}` → `{"token", "user"}`；别的设备全部退出 |
+| POST | `/api/m/me/delete` | 删除账号 `{"password"}`（没设过密码的 Google 用户改带 `{"id_token"}`）；这个人的所有数据一并删掉 |
+| POST | `/api/m/auth/reset` | 凭重置码（管理员给的或邮件收到的）设新密码 `{"username"（也可填绑定的邮箱）, "code", "password"}` → `{"token", "user"}`；别的设备全部退出 |
+| GET | `/api/m/auth/config` | 登录页开哪些按钮 → `{"google_client_id", "mail"}`，不用登录 |
+| POST | `/api/m/auth/google` | Google 登录 `{"id_token"}` → `{"token", "user"}`；没对应的账号回 409 `code=need_invite`，再带 `{"invite", "username"}` 开号 |
+| POST | `/api/m/auth/forgot` | 忘记密码 `{"login": 用户名或邮箱}`：给绑定的邮箱发重置码；有没有这个人回应都一样 |
+| POST / DELETE | `/api/m/me/google` | 绑定 Google `{"id_token"}` / 解绑（没密码的不能解绑） |
+| POST / DELETE | `/api/m/me/email` | 绑定邮箱 `{"email"}`（发 6 位验证码）/ 解绑 |
+| POST | `/api/m/me/email/verify` | 填验证码 `{"code"}`，对了邮箱才生效 |
 
 管理员（`is_owner`）才能用的，别人调回 403：
 
@@ -95,9 +101,25 @@ python -m app.mobile_store backup /app/jobs/backup-tmp/x.db   # 在线备份 + �
 - 删号要再输一次密码，删掉这个人的名单、价值区、设备、通知设置和推送记账。命令行建的、
   没设过密码的账号不能在 app 里删。
 
-为什么是邀请码而不是开放注册：没有邮箱验证，找回密码靠管理员发重置码，开放注册等于谁都能来占
-服务器的 SEC 配额和 Yahoo 的个人使用额度。给家人朋友用，邀请码 + 管理员重置就够了。真要上架面向
-公众，再补邮箱验证和自助找回（要接发信服务），那时再把注册放开。
+为什么还是邀请码而不是开放注册：开放注册等于谁都能来占服务器的 SEC 配额和 Yahoo 的个人使用额度。
+Google 登录只是换一种进门方式，第一次用 Google 登录的新人照样要邀请码。
+
+### Google 登录
+
+app 用原生 Google 登录拿到 ID token 交给服务器，`app/mobile_google.py` 用 Google 的公钥验签名、
+过期、签发方，`aud` 必须在 `MOBILE_GOOGLE_CLIENT_IDS` 里。通过后认 `sub`（Google 账号编号）；
+`email` 只在 Google 说验证过时才用。对应到人的顺序：绑过这个 `sub` 的人 → 没绑过但邮箱和某人
+**验证过**的邮箱相同（两边都验证过，当成本人，顺手绑上）→ 都没有就要邀请码开号（不设密码，
+Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号时重新用 Google 确认一次代替密码；没设密码不能
+解绑 Google（不然再也登不进来）。
+
+### 绑定邮箱和邮件找回
+
+邮箱要先发 6 位验证码（30 分钟有效，错 5 次作废，一分钟内不重发）填对了才生效，一个邮箱只能绑
+一个人。忘记密码时填用户名或邮箱，服务器给绑定的邮箱发重置码（和管理员生成的是同一种码、同样
+15 分钟有效），之后照旧走 `/auth/reset`。找不到人、没绑邮箱、发信失败，回应都一样，不让人试出谁有
+账号。发信走 Resend（`app/mobile_mail.py`），没配 key 时这几个接口回 503，app 里显示未开通，
+管理员重置码照常能用。
 
 备份：`python -m app.mobile_store backup 路径` 在线备份一份（服务照跑）并做完整性检查；droplet 上
 每天怎么跑见 README「部署到 droplet」。
@@ -287,7 +309,8 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 
 | 档 | 按什么数 | 上限 | 管哪些请求 |
 |---|---|---|---|
-| 注册 / 登录 | 来源 IP | 每分钟 20 次 | `/auth/register`、`/auth/login` |
+| 注册 / 登录 | 来源 IP | 每分钟 20 次 | `/auth/register`、`/auth/login`、`/auth/google`、`/auth/reset`、`/auth/forgot` |
+| 邮件 | 用户（找回按来源 IP） | 每小时 5 封 | `/me/email`、`/auth/forgot` |
 | 普通 | 用户 | 每分钟 240 次 | 登录后的所有请求 |
 | 取数 | 用户 | 每分钟 30 次 | 财务、分部、内部人、增发（要去 SEC 的那几个） |
 | 图标 | 来源 IP | 每分钟 600 次 | `/logo/{ticker}` |
@@ -313,6 +336,9 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_PUSH_INTERVAL` | `60` | 轮询间隔（秒），最小 10 |
 | `EXPO_ACCESS_TOKEN` | 空 | 只有在 Expo 后台开了 enhanced push security 才需要 |
 | `FCM_SERVICE_ACCOUNT` | compose 里是 `/secrets/fcm.json` | Firebase 服务账号密钥的路径。文件不存在 = 不直发，全走 Expo |
+| `MOBILE_GOOGLE_CLIENT_IDS` | 空（不开 Google 登录） | 逗号分隔的 OAuth 客户端 ID，第一个是 Web 客户端（app 用它当 webClientId，ID token 的 aud 就是它） |
+| `RESEND_API_KEY` | 空（不发邮件） | Resend 的 API key；和下一个都设了才开绑定邮箱和邮件找回 |
+| `MOBILE_MAIL_FROM` | 空 | 发件人，如 `TickerWing <no-reply@mail.example.com>`，域名要先在 Resend 验证 |
 
 ## 部署要改的一处
 

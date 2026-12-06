@@ -137,6 +137,24 @@ CREATE TABLE IF NOT EXISTS push_seen (
     created  REAL NOT NULL,
     PRIMARY KEY (user_id, event_id)
 );
+-- 第三方登录：一个外部账号（provider + subject）绑一个用户。现在只有 google；
+-- email 是绑定时对方给的邮箱，只用来在设置页显示「已绑定 xx@gmail.com」
+CREATE TABLE IF NOT EXISTS identities (
+    provider TEXT NOT NULL,
+    subject  TEXT NOT NULL,
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email    TEXT,
+    created  REAL NOT NULL,
+    PRIMARY KEY (provider, subject)
+);
+-- 绑定邮箱的验证码：发到新邮箱，填对了才写进 users.email。一个人同时只有一个
+CREATE TABLE IF NOT EXISTS email_codes (
+    user_id   INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    email     TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    created   REAL NOT NULL,
+    failures  INTEGER NOT NULL DEFAULT 0
+);
 """
 
 PREF_KEYS = ("state", "filing", "insider", "calendar")
@@ -187,6 +205,10 @@ def _migrate(con) -> None:
     _add_column(con, "tokens", "last_used", "REAL",
                 fill=lambda: con.execute("UPDATE tokens SET last_used = ?", (time.time(),)))
     _add_column(con, "devices", "fcm", "TEXT")
+    # 验证过的邮箱（找回密码发到这里）；小写存，一个邮箱只能绑一个人
+    _add_column(con, "users", "email", "TEXT")
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) "
+                "WHERE email IS NOT NULL")
 
 
 def _add_column(con, table: str, col: str, ddl: str, fill=None) -> None:
@@ -447,12 +469,15 @@ def has_password(uid: int, *, path: Path | None = None) -> bool:
         return con.execute("SELECT 1 FROM credentials WHERE user_id = ?", (uid,)).fetchone() is not None
 
 
-def change_password(uid: int, old: str, new: str, *, keep_token: str | None = None,
-                    path: Path | None = None) -> None:
-    """改密码，并作废这个用户别的 token（别的设备要重新登录）；keep_token 是当前这台的。"""
+def change_password(uid: int, old: str | None, new: str, *, keep_token: str | None = None,
+                    google_sub: str | None = None, path: Path | None = None) -> None:
+    """改密码，并作废这个用户别的 token（别的设备要重新登录）；keep_token 是当前这台的。
+
+    用 Google 注册、从没设过密码的人没有原密码：改成刚刚重新验证过的 Google 账号
+    （google_sub，接口层验过 ID token）当凭据，设第一个密码。"""
     check_password(new)
     with connect(path) as con:
-        if not _password_ok(con, uid, old):
+        if not _reauth_ok(con, uid, old, google_sub):
             raise AccountError("原密码不对")
         _set_password(con, uid, new)
         con.execute("DELETE FROM tokens WHERE user_id = ? AND token_hash != ?",
@@ -485,6 +510,14 @@ def new_reset_code(uid: int, *, now: float | None = None, path: Path | None = No
     return code
 
 
+def _find_user(con, login: str):
+    """按用户名或邮箱（带 @ 的就当邮箱）找人，找不到返回 None。"""
+    login = login.strip().lower()
+    col = "email" if "@" in login else "name"
+    return con.execute(f"SELECT id, name, is_owner FROM users WHERE {col} = ?",
+                       (login,)).fetchone()
+
+
 def _norm_code(code: str) -> str:
     """照着打的码：不分大小写，空格和横线忽略。"""
     return re.sub(r"[\s-]", "", code).upper()
@@ -496,10 +529,9 @@ def reset_password(name: str, code: str, password: str, *, now: float | None = N
     连错锁定清零，返回 (用户, 新 token)。用户名不存在、没有码、码不对、过期了都给同一句话。"""
     now = time.time() if now is None else now
     check_password(password)
-    bad = AccountError("用户名或重置码不对，或者重置码已过期（找管理员重新生成）")
+    bad = AccountError("用户名或重置码不对，或者重置码已过期（重新获取一个）")
     with connect(path) as con:
-        user = con.execute("SELECT id, name, is_owner FROM users WHERE name = ?",
-                           (normalize_name(name),)).fetchone()
+        user = _find_user(con, name)
         row = con.execute("SELECT code_hash, created, failures FROM reset_codes WHERE user_id = ?",
                           (user["id"] if user else -1,)).fetchone()
         if row is None or now - row["created"] > RESET_MINUTES * 60:
@@ -521,17 +553,213 @@ def reset_password(name: str, code: str, password: str, *, now: float | None = N
                 _issue(con, uid))
 
 
-def delete_account(uid: int, password: str, *, path: Path | None = None) -> None:
+def _reauth_ok(con, uid: int, password: str | None, google_sub: str | None) -> bool:
+    """敏感操作前再确认一次是本人：有密码的验密码；没设过密码、绑了 Google 的，
+    验刚刚重新登录拿到的 Google 账号是不是绑在这个人身上。"""
+    if con.execute("SELECT 1 FROM credentials WHERE user_id = ?", (uid,)).fetchone():
+        return password is not None and _password_ok(con, uid, password)
+    if google_sub:
+        return con.execute("SELECT 1 FROM identities WHERE provider = 'google' AND subject = ? "
+                           "AND user_id = ?", (google_sub, uid)).fetchone() is not None
+    return False
+
+
+def delete_account(uid: int, password: str | None, *, google_sub: str | None = None,
+                   path: Path | None = None) -> None:
     """删号：用户、token、名单、价值区、设备、通知设置、推送记账全部删掉（外键级联）。
-    要再输一次密码。没设过密码的账号（命令行建的）不能在 app 里删，用命令行。"""
+    要再输一次密码（Google 注册、没密码的人改为重新用 Google 确认一次）。
+    既没密码又没绑 Google 的账号（命令行建的）不能在 app 里删，用命令行。"""
     with connect(path) as con:
-        if not _password_ok(con, uid, password):
+        if not _reauth_ok(con, uid, password, google_sub):
             raise AccountError("密码不对")
         name = con.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()["name"]
         con.execute("DELETE FROM push_tickets WHERE token IN "
                     "(SELECT token FROM devices WHERE user_id = ?)", (uid,))
         con.execute("DELETE FROM login_failures WHERE name = ?", (name,))
         con.execute("DELETE FROM users WHERE id = ?", (uid,))
+
+
+# --------------------------------------------------------------------------
+# Google 登录、绑定邮箱、邮件找回密码
+# --------------------------------------------------------------------------
+
+EMAIL_CODE_MINUTES = 30     # 绑定邮箱验证码的有效期
+EMAIL_CODE_MAX_FAILURES = 5
+RESEND_SECONDS = 60         # 同一个人两封验证 / 找回邮件至少隔这么久
+_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
+
+
+def normalize_email(email: str) -> str:
+    email = email.strip().lower()
+    if len(email) > 254 or not _EMAIL_RE.match(email):
+        raise AccountError("邮箱格式不对")
+    return email
+
+
+def _user_row(con, uid: int) -> dict:
+    r = con.execute("SELECT id, name, is_owner FROM users WHERE id = ?", (uid,)).fetchone()
+    return {"id": r["id"], "name": r["name"], "is_owner": bool(r["is_owner"])}
+
+
+def _claim_email(con, uid: int, email: str | None) -> None:
+    """Google 验证过的邮箱顺手记成这个人的邮箱：他还没有、也没被别人占着时才记。"""
+    if not email:
+        return
+    if con.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+        return
+    con.execute("UPDATE users SET email = ? WHERE id = ? AND email IS NULL", (email, uid))
+
+
+def google_login(sub: str, email: str | None, *, path: Path | None = None
+                 ) -> tuple[dict, str] | None:
+    """用 Google 账号登录。sub 是 Google 的账号编号（接口层已验过 ID token），email 只在
+    Google 说验证过时才传。返回 (用户, 新 token)；这个 Google 账号还没对应到任何人返回 None。
+
+    对应规则：先找绑定过的；没绑过但邮箱和某人验证过的邮箱一样，就当是他本人，顺手绑上
+    （两边都验证过这个邮箱归他）。"""
+    with connect(path) as con:
+        row = con.execute("SELECT user_id FROM identities WHERE provider = 'google' AND subject = ?",
+                          (sub,)).fetchone()
+        if row is None and email:
+            u = con.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+            if u is not None:
+                con.execute("INSERT INTO identities (provider, subject, user_id, email, created) "
+                            "VALUES ('google', ?, ?, ?, ?)", (sub, u["id"], email, time.time()))
+                row = {"user_id": u["id"]}
+        if row is None:
+            return None
+        return _user_row(con, row["user_id"]), _issue(con, row["user_id"])
+
+
+def google_register(invite: str, name: str, sub: str, email: str | None, *,
+                    now: float | None = None, path: Path | None = None) -> tuple[int, str]:
+    """第一次用 Google 登录的新人：凭邀请码开号，不设密码，绑上这个 Google 账号。"""
+    now = time.time() if now is None else now
+    name = normalize_name(name)
+    if not _NAME_RE.match(name):
+        raise AccountError("用户名要 3–32 位，只能用字母、数字和 . _ -，以字母或数字开头")
+    with connect(path) as con:
+        if con.execute("SELECT 1 FROM identities WHERE provider = 'google' AND subject = ?",
+                       (sub,)).fetchone():
+            raise AccountError("这个 Google 账号已经注册过了，直接登录就行")
+        row = con.execute("SELECT created, used_by FROM invites WHERE code_hash = ?",
+                          (_hash(invite.strip()),)).fetchone()
+        if row is None or row["used_by"] is not None or now - row["created"] > INVITE_DAYS * 86400:
+            raise AccountError("邀请码不对，或者已经用过、过期了")
+        try:
+            uid = con.execute("INSERT INTO users (name, is_owner, created) VALUES (?, 0, ?)",
+                              (name, now)).lastrowid
+        except sqlite3.IntegrityError:
+            raise AccountError("这个用户名已经有人用了") from None
+        con.execute("INSERT INTO identities (provider, subject, user_id, email, created) "
+                    "VALUES ('google', ?, ?, ?, ?)", (sub, uid, email, now))
+        _claim_email(con, uid, email)
+        con.execute("UPDATE invites SET used_by = ?, used_at = ? WHERE code_hash = ?",
+                    (name, now, _hash(invite.strip())))
+        return uid, _issue(con, uid)
+
+
+def link_google(uid: int, sub: str, email: str | None, *, path: Path | None = None) -> None:
+    """已登录的人把 Google 账号绑上来（之后可以一点就登录）。一个人只绑一个 Google 账号。"""
+    with connect(path) as con:
+        row = con.execute("SELECT user_id FROM identities WHERE provider = 'google' AND subject = ?",
+                          (sub,)).fetchone()
+        if row is not None and row["user_id"] != uid:
+            raise AccountError("这个 Google 账号已经绑在别的用户上了")
+        con.execute("DELETE FROM identities WHERE provider = 'google' AND user_id = ?", (uid,))
+        con.execute("INSERT INTO identities (provider, subject, user_id, email, created) "
+                    "VALUES ('google', ?, ?, ?, ?)", (sub, uid, email, time.time()))
+        _claim_email(con, uid, email)
+
+
+def unlink_google(uid: int, *, path: Path | None = None) -> None:
+    """解绑 Google。没设过密码的人解绑了就再也登不进来，所以要先设密码。"""
+    with connect(path) as con:
+        if not con.execute("SELECT 1 FROM credentials WHERE user_id = ?", (uid,)).fetchone():
+            raise AccountError("你还没设密码，解绑后就登录不了：先在「改密码」里设一个")
+        con.execute("DELETE FROM identities WHERE provider = 'google' AND user_id = ?", (uid,))
+
+
+def account_info(uid: int, *, path: Path | None = None) -> dict:
+    """设置页要的：有没有密码、绑定的邮箱、绑定的 Google 账号的邮箱。"""
+    with connect(path) as con:
+        u = con.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
+        g = con.execute("SELECT email FROM identities WHERE provider = 'google' AND user_id = ?",
+                        (uid,)).fetchone()
+        has_pw = con.execute("SELECT 1 FROM credentials WHERE user_id = ?", (uid,)).fetchone()
+        return {"has_password": has_pw is not None, "email": u["email"] if u else None,
+                "google": (g["email"] or "已绑定") if g else None}
+
+
+def start_email_verify(uid: int, email: str, *, now: float | None = None,
+                       path: Path | None = None) -> tuple[str, str]:
+    """要绑这个邮箱：生成 6 位验证码，返回 (规范化的邮箱, 明文码)，由接口层发邮件。"""
+    now = time.time() if now is None else now
+    email = normalize_email(email)
+    code = "".join(secrets.choice("0123456789") for _ in range(6))
+    with connect(path) as con:
+        if con.execute("SELECT 1 FROM users WHERE email = ? AND id != ?", (email, uid)).fetchone():
+            raise AccountError("这个邮箱已经绑在别的账号上了")
+        prev = con.execute("SELECT created FROM email_codes WHERE user_id = ?", (uid,)).fetchone()
+        if prev and now - prev["created"] < RESEND_SECONDS:
+            raise AccountError(f"刚发过，{int(RESEND_SECONDS - (now - prev['created'])) + 1} 秒后再试")
+        con.execute(
+            "INSERT INTO email_codes (user_id, email, code_hash, created, failures) "
+            "VALUES (?, ?, ?, ?, 0) ON CONFLICT (user_id) DO UPDATE SET email = excluded.email, "
+            "code_hash = excluded.code_hash, created = excluded.created, failures = 0",
+            (uid, email, _hash(code), now))
+    return email, code
+
+
+def confirm_email(uid: int, code: str, *, now: float | None = None,
+                  path: Path | None = None) -> str:
+    """填验证码：对了就把邮箱记到这个人名下，返回邮箱。错 EMAIL_CODE_MAX_FAILURES 次码作废。"""
+    now = time.time() if now is None else now
+    bad = AccountError("验证码不对或已过期")
+    with connect(path) as con:
+        row = con.execute("SELECT * FROM email_codes WHERE user_id = ?", (uid,)).fetchone()
+        if row is None or now - row["created"] > EMAIL_CODE_MINUTES * 60:
+            raise bad
+        if not hmac.compare_digest(_hash(re.sub(r"\s", "", code)), row["code_hash"]):
+            if row["failures"] + 1 >= EMAIL_CODE_MAX_FAILURES:
+                con.execute("DELETE FROM email_codes WHERE user_id = ?", (uid,))
+            else:
+                con.execute("UPDATE email_codes SET failures = failures + 1 WHERE user_id = ?",
+                            (uid,))
+            con.commit()
+            raise bad
+        try:
+            con.execute("UPDATE users SET email = ? WHERE id = ?", (row["email"], uid))
+        except sqlite3.IntegrityError:          # 发码之后被别人抢先绑了
+            raise AccountError("这个邮箱已经绑在别的账号上了") from None
+        con.execute("DELETE FROM email_codes WHERE user_id = ?", (uid,))
+        return row["email"]
+
+
+def remove_email(uid: int, *, path: Path | None = None) -> None:
+    with connect(path) as con:
+        con.execute("UPDATE users SET email = NULL WHERE id = ?", (uid,))
+        con.execute("DELETE FROM email_codes WHERE user_id = ?", (uid,))
+
+
+def start_email_reset(login: str, *, now: float | None = None,
+                      path: Path | None = None) -> tuple[str, str, str] | None:
+    """忘记密码：按用户名或邮箱找人，他绑过邮箱就生成重置码，返回 (邮箱, 用户名, 明文码)，
+    由接口层发邮件；之后照旧走 reset_password。找不到人、没绑邮箱、离上一封不到
+    RESEND_SECONDS 都返回 None —— 接口层对外一律说「如果有，已发出」，不让人试出谁有账号。"""
+    now = time.time() if now is None else now
+    with connect(path) as con:
+        user = _find_user(con, login)
+        if user is None:
+            return None
+        email = con.execute("SELECT email FROM users WHERE id = ?", (user["id"],)).fetchone()["email"]
+        if not email:
+            return None
+        prev = con.execute("SELECT created FROM reset_codes WHERE user_id = ?",
+                           (user["id"],)).fetchone()
+        if prev and now - prev["created"] < RESEND_SECONDS:
+            return None
+    return email, user["name"], new_reset_code(user["id"], now=now, path=path)
 
 
 def _issue(con, uid: int) -> str:
