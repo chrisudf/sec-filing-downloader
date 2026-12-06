@@ -52,9 +52,12 @@
 | GET | `/api/m/auth/config` | 登录页开哪些按钮 → `{"google_client_id", "mail", "signup_email"}`，不用登录。`signup_email` 为真时注册走上面两步（老服务器没有这个字段） |
 | POST | `/api/m/auth/google` | Google 登录 `{"id_token"}` → `{"token", "user"}`；没对应的账号回 409 `code=need_invite`，再带 `{"invite", "username"}` 开号 |
 | POST | `/api/m/auth/forgot` | 忘记密码 `{"login": 用户名或邮箱}`：给绑定的邮箱发重置码；有没有这个人回应都一样 |
-| POST / DELETE | `/api/m/me/google` | 绑定 Google `{"id_token"}` / 解绑（没密码的不能解绑） |
-| POST / DELETE | `/api/m/me/email` | 绑定邮箱 `{"email"}`（发 6 位验证码）/ 解绑 |
+| POST | `/api/m/me/google` | 绑定 / 换绑 Google `{"id_token", "password"}`；没密码的人换绑时带 `"reauth_id_token"`（现在绑着的那个 Google 账号刚拿到的 ID token）代替密码 |
+| POST | `/api/m/me/google/unlink` | 解绑 Google `{"password"}`（没密码的不能解绑） |
+| POST | `/api/m/me/email` | 绑定 / 换绑邮箱 `{"email", "password"}`（没密码、绑了 Google 的带 `"id_token"` 代替）：发 6 位验证码 |
 | POST | `/api/m/me/email/verify` | 填验证码 `{"code"}`，对了邮箱才生效 |
+| POST | `/api/m/me/email/remove` | 解绑邮箱 `{"password"}`（或 `{"id_token"}`） |
+| DELETE | `/api/m/me/google`、`/api/m/me/email` | 老版本 app 的解绑，带不了密码：只对既没密码也没绑 Google 的账号放行，其余回 400 `code=reauth_required` |
 
 管理员（`is_owner`）才能用的，别人调回 403：
 
@@ -116,7 +119,7 @@ app 用原生 Google 登录拿到 ID token 交给服务器，`app/mobile_google.
 过期、签发方，`aud` 必须在 `MOBILE_GOOGLE_CLIENT_IDS` 里。通过后认 `sub`（Google 账号编号）；
 `email` 只在 Google 说验证过时才用。对应到人的顺序：绑过这个 `sub` 的人 → 没绑过但邮箱和某人
 **验证过**的邮箱相同（两边都验证过，当成本人，顺手绑上）→ 都没有就要邀请码开号（不设密码，
-Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号时重新用 Google 确认一次代替密码；没设密码不能
+Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号 / 换绑时重新用 Google 确认一次代替密码；没设密码不能
 解绑 Google（不然再也登不进来）。
 
 ### 绑定邮箱和邮件找回
@@ -126,6 +129,25 @@ Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号时重新�
 15 分钟有效），之后照旧走 `/auth/reset`。找不到人、没绑邮箱、发信失败，回应都一样，不让人试出谁有
 账号。发信走 Resend（`app/mobile_mail.py`），没配 key 时这几个接口回 503，app 里显示未开通，
 管理员重置码照常能用。
+
+### 敏感操作要再确认一次
+
+改密码、删号一直要原密码。绑定 / 换绑 / 解绑邮箱和 Google 也一样：只拿着登录 token 不够。
+原因是这几样改了以后就能走「忘记密码」（把重置码发到自己绑上去的邮箱）或「用 Google 登录」
+把号整个拿走，等于绕过了改密码要原密码那道关 —— 手机没锁屏被人拿到、或者 token 泄露时就是这样。
+
+- 有密码的人带 `password`；没设过密码、绑了 Google 的人带刚重新登录拿到的 Google ID token
+  （`/me/email`、`/me/email/remove` 里叫 `id_token`；`/me/google` 里 `id_token` 已经是要绑上来的
+  那个账号，所以叫 `reauth_id_token`）。重绑同一个 Google 账号什么都没变，不用再确认。
+- 没带：400 + `code: "reauth_required"`；带了不对：400 + `code: "reauth_failed"`。app 按 `code`
+  决定是弹出输密码的框还是提示密码不对。
+- 既没密码也没绑 Google 的账号（命令行建的、只用 token 登录）没有东西可以验，不设这道关。
+  **管理员的号建议设个密码**（`set-password`），这道关才对它生效。
+- 带凭据来确认身份的请求（上面几个加上改密码、删号）按用户另数一份额度：10 分钟 10 次。
+  拿着偷来的 token 的人不能靠它们试密码。
+- 改动之后发通知邮件（开通了邮件、而且这个人绑着邮箱时）：邮箱被换掉 / 解绑 → 发到**原来的**
+  邮箱；绑定 / 换绑 / 解绑 Google、密码被重置码改掉 → 发到绑定的邮箱。回应发出去以后才发信，
+  发不出去只记日志，不影响这次操作。通知里提到别的邮箱时只写 `a***@example.com`。
 
 备份：`python -m app.mobile_store backup 路径` 在线备份一份（服务照跑）并做完整性检查；droplet 上
 每天怎么跑见 README「部署到 droplet」。
@@ -374,6 +396,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 |---|---|---|---|
 | 注册 / 登录 | 来源 IP | 每分钟 20 次 | `/auth/register`（含 `/start`、`/verify`）、`/auth/login`、`/auth/google`、`/auth/reset`、`/auth/forgot` |
 | 邮件 | 用户（找回、注册按来源 IP） | 每小时 5 封 | `/me/email`、`/auth/forgot`、`/auth/register/start` |
+| 再确认身份 | 用户 | 10 分钟 10 次 | 带了密码 / Google 凭据的 `/me/password`、`/me/delete`、`/me/email`、`/me/email/remove`、`/me/google`、`/me/google/unlink` |
 | 普通 | 用户 | 每分钟 240 次 | 登录后的所有请求 |
 | 取数 | 用户 | 每分钟 30 次 | 财务、分部、内部人、增发（要去 SEC 的那几个） |
 | 图标 | 来源 IP | 每分钟 600 次 | `/logo/{ticker}` |

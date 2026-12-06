@@ -347,11 +347,13 @@ def revoke_token(token: str, *, path: Path | None = None) -> None:
 # --------------------------------------------------------------------------
 
 class AccountError(ValueError):
-    """给用户看的原因；locked=True 表示是连错太多被锁住了。"""
+    """给用户看的原因；locked=True 表示是连错太多被锁住了；code 是给 app 看的机器可读原因
+    （reauth_required：要先确认是本人；reauth_failed：给的密码 / Google 账号不对）。"""
 
-    def __init__(self, msg: str, locked: bool = False):
+    def __init__(self, msg: str, locked: bool = False, code: str | None = None):
         super().__init__(msg)
         self.locked = locked
+        self.code = code
 
 
 def _scrypt(password: str, salt: bytes) -> bytes:
@@ -600,6 +602,54 @@ def _reauth_ok(con, uid: int, password: str | None, google_sub: str | None) -> b
         return con.execute("SELECT 1 FROM identities WHERE provider = 'google' AND subject = ? "
                            "AND user_id = ?", (google_sub, uid)).fetchone() is not None
     return False
+
+
+def reauth_exempt(uid: int, *, path: Path | None = None) -> bool:
+    """既没设过密码、也没绑 Google 的账号（命令行建的、只用 token 登录）：没有东西可以拿来
+    再确认一次，敏感操作对它不设这道关。给它设个密码（set-password）这道关就生效了。"""
+    with connect(path) as con:
+        return _reauth_exempt(con, uid)
+
+
+def _reauth_exempt(con, uid: int) -> bool:
+    return (con.execute("SELECT 1 FROM credentials WHERE user_id = ?", (uid,)).fetchone() is None
+            and con.execute("SELECT 1 FROM identities WHERE provider = 'google' AND user_id = ?",
+                            (uid,)).fetchone() is None)
+
+
+def require_reauth(uid: int, password: str | None, google_sub: str | None = None, *,
+                   path: Path | None = None) -> None:
+    """换绑 / 解绑邮箱和 Google 之前再确认一次是本人。只拿着登录 token 不够：这几样改了以后
+    能走「忘记密码」把号拿走，等于绕过了改密码要原密码那道关。
+
+    有密码的验密码；没密码、绑了 Google 的验刚重新登录拿到的 Google 账号（google_sub）。
+    没给凭据抛 code=reauth_required，给了不对抛 code=reauth_failed。"""
+    with connect(path) as con:
+        if _reauth_exempt(con, uid):
+            return
+        has_pw = con.execute("SELECT 1 FROM credentials WHERE user_id = ?", (uid,)).fetchone()
+        if has_pw and password is None:
+            raise AccountError("要先输入密码，确认是你本人", code="reauth_required")
+        if not has_pw and not google_sub:
+            raise AccountError("要先用 Google 重新登录一次，确认是你本人", code="reauth_required")
+        if not _reauth_ok(con, uid, password, google_sub):
+            raise AccountError("密码不对" if has_pw else "这不是绑在这个账号上的 Google 账号",
+                               code="reauth_failed")
+
+
+def google_subject(uid: int, *, path: Path | None = None) -> str | None:
+    """这个人现在绑着的 Google 账号编号；没绑是 None。"""
+    with connect(path) as con:
+        r = con.execute("SELECT subject FROM identities WHERE provider = 'google' AND user_id = ?",
+                        (uid,)).fetchone()
+        return r["subject"] if r else None
+
+
+def get_email(uid: int, *, path: Path | None = None) -> str | None:
+    """这个人绑定的（验证过的）邮箱；没绑是 None。"""
+    with connect(path) as con:
+        r = con.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
+        return r["email"] if r else None
 
 
 def delete_account(uid: int, password: str | None, *, google_sub: str | None = None,

@@ -43,9 +43,14 @@
     POST   /api/m/auth/google           Google 登录 {"id_token"} -> {"token", "user"}；还没账号时
                                         回 409 code=need_invite，再带 {"invite", "username"} 开号
     POST   /api/m/auth/forgot           忘记密码 {"login": 用户名或邮箱}：发重置码到绑定的邮箱
-    POST   /api/m/me/google             绑定 Google {"id_token"}；DELETE 解绑（要先有密码）
-    POST   /api/m/me/email              绑定邮箱 {"email"}：发验证码；DELETE 解绑
+    POST   /api/m/me/google             绑定 / 换绑 Google {"id_token", "password" | "reauth_id_token"}
+    POST   /api/m/me/google/unlink      解绑 Google {"password"}（要先有密码）
+    POST   /api/m/me/email              绑定邮箱 {"email", "password" | "id_token"}：发验证码
     POST   /api/m/me/email/verify       填验证码 {"code"}
+    POST   /api/m/me/email/remove       解绑邮箱 {"password" | "id_token"}
+                                        （这几个都要再确认一次是本人，见 docs「敏感操作要再确认一次」；
+                                        老 app 用的 DELETE /me/google、DELETE /me/email 只对没有
+                                        密码也没绑 Google 的账号放行）
   管理员（is_owner）才能用的：
     GET    /api/m/admin/invites         邀请码列表（编号、备注、到期、谁用了）
     POST   /api/m/admin/invites         发一个邀请码 {"note"} -> {"code", ...}（明文只给这一次）
@@ -80,7 +85,8 @@ import tomllib
 from datetime import date, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import (APIRouter, BackgroundTasks, Depends, Header, Query, Request, WebSocket,
+                     WebSocketDisconnect)
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -616,7 +622,7 @@ class InvitePatch(BaseModel):
 
 
 def _account_error(e: store.AccountError) -> edgar.EdgarError:
-    return edgar.EdgarError(429 if e.locked else 400, str(e))
+    return edgar.EdgarError(429 if e.locked else 400, str(e), code=e.code)
 
 
 @router.post("/auth/register", dependencies=[Depends(auth_gate)])
@@ -644,11 +650,14 @@ def login(body: LoginBody):
 
 
 @router.post("/auth/reset", dependencies=[Depends(auth_gate)])
-def reset_password(body: ResetBody):
+def reset_password(body: ResetBody, background: BackgroundTasks):
     try:
         user, token = store.reset_password(body.username, body.code, body.password)
     except store.AccountError as e:
         raise _account_error(e) from None
+    # 重置码可能是管理员给的、也可能是别人拿到了他的邮箱：告诉本人一声
+    _notify_mail(background, store.get_email(user["id"]),
+                 mobile_mail.password_reset_text(user["name"]))
     return {"token": token, "user": _public_user(user)}
 
 
@@ -662,8 +671,36 @@ def _google_sub(id_token: str | None) -> str | None:
     return mobile_google.verify(id_token)["sub"] if id_token else None
 
 
+def _reauth_throttle(user: dict, *given) -> None:
+    """带了密码 / Google 凭据来再确认身份的请求，按用户另数一份很紧的额度：
+    拿着偷来的 token 的人不能靠这些接口一分钟试两百多次密码。"""
+    if any(g is not None for g in given):
+        _throttle(mobile_limit.REAUTH, str(user["id"]))
+
+
+def _require_reauth(user: dict, password: str | None, id_token: str | None) -> None:
+    """换绑 / 解绑邮箱和 Google 之前：再确认一次是本人（store.require_reauth）。"""
+    _reauth_throttle(user, password, id_token)
+    store.require_reauth(user["id"], password, _google_sub(id_token))
+
+
+def _notify_mail(background: BackgroundTasks, to: str | None, subject_text: tuple[str, str]) -> None:
+    """「你的账号刚被改了」的通知：回应发出去以后再发信，发不出去只记日志，不影响这次操作。
+    没开通邮件、这个人没绑邮箱就不发。"""
+    if not to or not mobile_mail.enabled():
+        return
+
+    def send():
+        try:
+            mobile_mail.send(to, *subject_text)
+        except mobile_mail.MailError as e:
+            log.warning("mobile mail (notice): %s", e)
+    background.add_task(send)
+
+
 @router.post("/me/password")
 def change_password(body: PasswordBody, user: dict = Depends(current_user)):
+    _reauth_throttle(user, body.old, body.id_token)
     try:
         store.change_password(user["id"], body.old, body.new, keep_token=user["token"],
                               google_sub=_google_sub(body.id_token))
@@ -675,6 +712,7 @@ def change_password(body: PasswordBody, user: dict = Depends(current_user)):
 @router.post("/me/delete")
 def delete_account(body: DeleteBody, user: dict = Depends(current_user)):
     """POST 而不是 DELETE：要带密码，DELETE 带请求体有的代理会丢。"""
+    _reauth_throttle(user, body.password, body.id_token)
     try:
         store.delete_account(user["id"], body.password, google_sub=_google_sub(body.id_token))
     except store.AccountError as e:
@@ -691,9 +729,19 @@ class GoogleBody(BaseModel):
     # 第一次用 Google 登录、还没有账号时才带：凭邀请码开号
     invite: str | None = None
     username: str | None = None
+    # 只有 POST /me/google（绑定 / 换绑）用：再确认一次是本人。有密码的带 password；
+    # 没密码的带 reauth_id_token —— 现在绑着的那个 Google 账号刚重新登录拿到的 ID token
+    password: str | None = Field(default=None, max_length=200)
+    reauth_id_token: str | None = Field(default=None, max_length=8192)
 
 
-class EmailBody(BaseModel):
+class ReauthBody(BaseModel):
+    """再确认一次是本人：有密码的带 password，没密码、绑了 Google 的带 id_token。"""
+    password: str | None = Field(default=None, max_length=200)
+    id_token: str | None = Field(default=None, max_length=8192)
+
+
+class EmailBody(ReauthBody):
     email: str = Field(..., max_length=254)
 
 
@@ -734,22 +782,56 @@ def google_auth(body: GoogleBody):
 
 
 @router.post("/me/google")
-def link_google(body: GoogleBody, user: dict = Depends(current_user)):
+def link_google(body: GoogleBody, background: BackgroundTasks,
+                user: dict = Depends(current_user)):
+    """绑定 Google；已经绑着一个时是换绑。绑上以后用那个 Google 账号点一下就能登录，
+    所以要再确认一次是本人：只拿着登录 token 的人不能给账号加一条自己的进门路。"""
     try:
         g = mobile_google.verify(body.id_token)
+        if g["sub"] != store.google_subject(user["id"]):     # 重绑同一个账号什么都没变，不用再确认
+            _require_reauth(user, body.password, body.reauth_id_token)
+        before = store.get_email(user["id"])
         store.link_google(user["id"], g["sub"], g["email"])
     except store.AccountError as e:
         raise _account_error(e) from None
+    _notify_mail(background, before, mobile_mail.google_linked_text(user["name"], g["email"]))
     return {"user": _public_user(user)}
 
 
-@router.delete("/me/google")
-def unlink_google(user: dict = Depends(current_user)):
+def _unlink_google(user: dict, body: ReauthBody | None, background: BackgroundTasks) -> dict:
     try:
+        # 先说「还没设密码」：这种人解绑了就再也登不进来，让他再确认一次身份没有意义
+        if not store.has_password(user["id"]) and store.google_subject(user["id"]):
+            raise store.AccountError("你还没设密码，解绑后就登录不了：先在「改密码」里设一个")
+        if body is None:
+            if not store.reauth_exempt(user["id"]):
+                raise store.AccountError(OLD_APP_REAUTH, code="reauth_required")
+        else:
+            _require_reauth(user, body.password, body.id_token)
         store.unlink_google(user["id"])
     except store.AccountError as e:
         raise _account_error(e) from None
+    _notify_mail(background, store.get_email(user["id"]),
+                 mobile_mail.google_unlinked_text(user["name"]))
     return {"user": _public_user(user)}
+
+
+# 老版本 app 用 DELETE 解绑，带不了密码：对有密码 / 绑了 Google 的账号一律拒绝
+OLD_APP_REAUTH = "解绑前要再确认一次是你本人，这个版本的 app 做不了：更新 app 后再试"
+
+
+@router.post("/me/google/unlink")
+def unlink_google_confirmed(body: ReauthBody, background: BackgroundTasks,
+                            user: dict = Depends(current_user)):
+    """解绑 Google（要先有密码），带密码再确认一次。"""
+    return _unlink_google(user, body, background)
+
+
+@router.delete("/me/google")
+def unlink_google(background: BackgroundTasks, user: dict = Depends(current_user)):
+    """老版本 app 的解绑。只对既没密码也没绑 Google 的账号（没有可解绑的）放行，其余要走
+    POST /me/google/unlink。"""
+    return _unlink_google(user, None, background)
 
 
 def _send(to: str, subject_text: tuple[str, str]) -> None:
@@ -792,6 +874,11 @@ def start_email(body: EmailBody, user: dict = Depends(current_user)):
     """要绑这个邮箱：发 6 位验证码过去，填对了才生效。"""
     if not mobile_mail.enabled():
         raise edgar.EdgarError(503, "服务器还没开通邮件")
+    try:
+        # 绑上新邮箱就能走「忘记密码」把号拿走：发验证码之前先确认是本人
+        _require_reauth(user, body.password, body.id_token)
+    except store.AccountError as e:
+        raise _account_error(e) from None
     _throttle(mobile_limit.MAIL, str(user["id"]))
     try:
         email, code = store.start_email_verify(user["id"], body.email)
@@ -802,18 +889,44 @@ def start_email(body: EmailBody, user: dict = Depends(current_user)):
 
 
 @router.post("/me/email/verify")
-def verify_email(body: CodeBody, user: dict = Depends(current_user)):
+def verify_email(body: CodeBody, background: BackgroundTasks,
+                 user: dict = Depends(current_user)):
+    before = store.get_email(user["id"])
     try:
-        store.confirm_email(user["id"], body.code)
+        email = store.confirm_email(user["id"], body.code)
     except store.AccountError as e:
         raise _account_error(e) from None
+    if before and before != email:
+        _notify_mail(background, before, mobile_mail.email_changed_text(user["name"], email))
     return {"user": _public_user(user)}
+
+
+def _remove_email(user: dict, body: ReauthBody | None, background: BackgroundTasks) -> dict:
+    try:
+        if body is None:
+            if not store.reauth_exempt(user["id"]):
+                raise store.AccountError(OLD_APP_REAUTH, code="reauth_required")
+        else:
+            _require_reauth(user, body.password, body.id_token)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    before = store.get_email(user["id"])
+    store.remove_email(user["id"])
+    _notify_mail(background, before, mobile_mail.email_removed_text(user["name"]))
+    return {"user": _public_user(user)}
+
+
+@router.post("/me/email/remove")
+def remove_email_confirmed(body: ReauthBody, background: BackgroundTasks,
+                           user: dict = Depends(current_user)):
+    """解绑邮箱，带密码（没密码的带 Google 的 id_token）再确认一次。"""
+    return _remove_email(user, body, background)
 
 
 @router.delete("/me/email")
-def remove_email(user: dict = Depends(current_user)):
-    store.remove_email(user["id"])
-    return {"user": _public_user(user)}
+def remove_email(background: BackgroundTasks, user: dict = Depends(current_user)):
+    """老版本 app 的解绑。只对既没密码也没绑 Google 的账号放行，其余要走 POST /me/email/remove。"""
+    return _remove_email(user, None, background)
 
 
 @router.post("/auth/forgot", dependencies=[Depends(auth_gate)])

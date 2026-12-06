@@ -223,7 +223,8 @@ def test_email_bind_and_forgot_flow(env, outbox):
     client, _, _ = env
     _, token = store.register(store.add_invite(), "alice", PW)   # 开了邮件，接口只认先验邮箱的注册
     h = {"Authorization": f"Bearer {token}"}
-    r = client.post("/api/m/me/email", json={"email": "Alice@Example.com"}, headers=h)
+    r = client.post("/api/m/me/email", json={"email": "Alice@Example.com", "password": PW},
+                    headers=h)
     assert r.json()["sent"] == "alice@example.com"
     (to, subject, text), = outbox
     assert to == "alice@example.com" and "验证码" in subject
@@ -241,7 +242,8 @@ def test_email_bind_and_forgot_flow(env, outbox):
                                                "code": _code(text), "password": PW2})
     assert r.status_code == 200
     assert client.post("/api/m/auth/login", json={"username": "alice", "password": PW2}).status_code == 200
-    r = client.delete("/api/m/me/email", headers={"Authorization": f"Bearer {r.json()['token']}"})
+    r = client.post("/api/m/me/email/remove", json={"password": PW2},
+                    headers={"Authorization": f"Bearer {r.json()['token']}"})
     assert r.json()["user"]["email"] is None
 
 
