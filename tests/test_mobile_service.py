@@ -508,6 +508,45 @@ def test_scan_tickers_needs_its_own_key(env, monkeypatch):
     assert "a" not in r.json() and len(r.json()) == 1
 
 
+def test_mobile_default_list_replaces_toml_for_default_followers(env, monkeypatch):
+    client, login, _ = env
+    a, b = login("a"), login("b")
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAA", "PLTR"]}, headers=a)
+    monkeypatch.setenv("MOBILE_DEFAULT_TICKERS", " bbb, NET ,bad ticker!,BBB,,idx ")
+    d = client.get("/api/m/me/watchlist", headers=b).json()
+    # 按设的顺序、去重、跳过格式不对的；默认价值区照旧按 watchlist.toml 给
+    assert d["custom"] is False and [r["ticker"] for r in d["rows"]] == ["BBB", "NET", "IDX"]
+    assert _row(d, "NET")["zone"] is None
+    # 改过名单的人不受影响
+    assert [r["ticker"] for r in client.get("/api/m/me/watchlist", headers=a).json()["rows"]] ==         ["AAA", "PLTR"]
+    # 清掉自己的名单 = 回到（手机的）默认
+    client.delete("/api/m/me/watchlist", headers=a)
+    assert [r["ticker"] for r in client.get("/api/m/me/watchlist", headers=a).json()["rows"]] ==         ["BBB", "NET", "IDX"]
+    monkeypatch.setenv("MOBILE_DEFAULT_TICKERS", "bad ticker!")      # 全是坏的 = 当没设
+    assert [r["ticker"] for r in client.get("/api/m/me/watchlist", headers=b).json()["rows"]] ==         ["AAA", "BBB", "IDX"]
+
+
+def test_mobile_default_list_is_capped(env, monkeypatch, caplog):
+    from app import mobile_service as ms
+    monkeypatch.setenv("MOBILE_DEFAULT_TICKERS", ",".join(f"Q{chr(65 + i // 26)}{chr(65 + i % 26)}"
+                                                   for i in range(ms.MOBILE_DEFAULT_MAX + 5)))
+    out = ms._mobile_default_tickers()
+    assert len(out) == ms.MOBILE_DEFAULT_MAX and out[0] == "QAA"
+    assert "只用前" in caplog.text
+    assert ms.MOBILE_DEFAULT_MAX <= ms.SCAN_TICKERS_MAX - 100      # 给个人自选留够名额
+
+
+def test_scan_tickers_include_mobile_defaults_scanner_lacks(env, monkeypatch):
+    client, login, _ = env
+    a = login("a")
+    client.put("/api/m/me/watchlist", json={"tickers": ["SHOP", "NET"]}, headers=a)
+    monkeypatch.setenv("MOBILE_SCANNER_KEY", "scanner-secret")
+    monkeypatch.setenv("MOBILE_DEFAULT_TICKERS", "AAA,NET,PLTR")
+    r = client.get("/api/m/scan-tickers", headers={"Authorization": "Bearer scanner-secret"})
+    # 跟随默认的人库里没名单行：默认里 scanner 没有的（NET、PLTR）排前面，AAA 已在 toml 里不重复
+    assert r.json() == {"tickers": ["NET", "PLTR", "SHOP"]}
+
+
 def test_extra_results_show_up_for_users_who_added_them(env):
     client, login, sdir = env
     scan = json.loads((sdir / "reports" / "latest-close.json").read_text(encoding="utf-8"))
