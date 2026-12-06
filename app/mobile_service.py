@@ -26,6 +26,7 @@
     GET    /api/m/segments/{ticker}     分部营收和客户集中度（首次要逐份解析申报，约 10-60 秒）
     GET    /api/m/insider/{ticker}      内部人交易明细（Form 4，近一年；首次约 10-60 秒）
     GET    /api/m/offering/{ticker}     最近一次定价增发和 ATM 额度（一句话 + 明细）
+    GET    /api/m/13f/{ticker}          13F 大佬动向：跟踪的管理人上一季建 / 加 / 减 / 清（见 mobile_13f）
 
     POST   /api/m/auth/register         用邀请码注册 {"invite", "username", "password"} -> {"token", "user"}
     POST   /api/m/auth/login            密码登录 {"username", "password"} -> {"token", "user"}
@@ -81,7 +82,8 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from . import edgar, financials_service, insider_service, mobile_store as store
-from . import mobile_chart, mobile_google, mobile_limit, mobile_logo, mobile_mail, mobile_quotes
+from . import mobile_13f, mobile_chart, mobile_google, mobile_limit, mobile_logo, mobile_mail
+from . import mobile_quotes
 from . import mobile_stream, offering_service
 from . import pe_ondemand, pe_rank_service
 from . import segments_service, symbol_dir
@@ -1212,6 +1214,16 @@ async def m_insider(ticker: str, user: dict = Depends(sec_user)):
 @router.get("/offering/{ticker}")
 async def m_offering(ticker: str, user: dict = Depends(sec_user)):
     return offering_summary(await offering_service.offering(validate_ticker(ticker)))
+
+
+@router.get("/13f/{ticker}")
+async def m_13f(ticker: str, user: dict = Depends(current_user)):
+    """读批量跑好的 reports/f13/latest.json，不去 SEC；只有查拆股会问一次 Yahoo（按季缓存）。
+    数据文件还没生成回 503，app 不显示这张卡。"""
+    data = await mobile_13f.ticker_view(validate_ticker(ticker))
+    if data is None:
+        raise edgar.EdgarError(503, "13F 数据还没准备好")
+    return data
 
 
 # --------------------------------------------------------------------------

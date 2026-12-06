@@ -31,6 +31,7 @@
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
 | GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒） |
+| GET | `/api/m/13f/{ticker}` | 13F 大佬动向：跟踪的管理人上一季建 / 加 / 减 / 清（见下面「13F 大佬动向」）；数据还没生成回 503 |
 
 | GET | `/api/m/logo/{ticker}` | 标的图标，128×128 PNG。**不用登录**；没有回 404 |
 
@@ -245,6 +246,58 @@ Yahoo 这个接口不是正式开放的，条款只允许个人使用。自己�
 例如 logo.dev 的 `https://img.logo.dev/ticker/{ticker}?token=...&format=png&size=128`。
 设成空就整个关掉。
 
+## 13F 大佬动向
+
+代码在 `app/mobile_13f.py`，管理人名单在 `app/f13_managers.json`（照 Dataroma 跟踪的那批人整理，
+CIK 逐个在 EDGAR 核对过；Scion 2025 年起不再申报，没放进来）。分两半：
+
+- **批量**：`python -m app.mobile_13f`，每天跑一次。逐家取 SEC 的 13F-HR（当前季和上一季），
+  CUSIP 经 OpenFIGI 换成代码，写 `reports/f13/latest.json`。申报按 accession 缓存在
+  `jobs/f13/filings/`，CUSIP 映射缓存在 `jobs/f13/cusip_map.json`，所以平常一天只是每家一个
+  submissions 请求。**头一次**要映射两千多个 CUSIP：不带 key 约 10–20 分钟（OpenFIGI 每分钟
+  25 次、每次 10 个），设 `OPENFIGI_API_KEY`（免费注册）后几十秒。
+- **接口**：只读那份文件，按代码算动作。拆股在这里修：问一次 Yahoo 两个季末之间的拆股，
+  上一季股数乘上拆股比例再比（按季缓存在内存）；没查到当没拆算，回 `split.checked=false`，
+  app 会提示比例可能不准。
+
+口径：
+
+- **当前季** = 截止日（季末后 45 天，碰周末 / 联邦假日顺延）已经**过去**的最近一季；截止日
+  当天不换，大家都在那天晚上才交。之后才补报的，第二天批量跑到时自动加进来。
+- 当前季没交 13F-HR 的（交 13F-NT、还没报）和上一季没有的（没法比）这季不算，
+  `reported` 是算进来的家数。
+- 只要普通股数（`SH`）：期权行（`putCall`）和债券（`PRN`）丢掉。同一代码的几个 CUSIP 合并。
+  GOOG 和 GOOGL 是两只票，各算各的。
+- 修订：原件打底，`RESTATEMENT` 整份替换，`NEW HOLDINGS` 往上加，只改封面的不动。
+- 加减不到 5% 算小变动（`minor`）：照样列出，但不进家数、不进结论，app 默认折叠。
+- 排序按「这笔动作占组合多少」：股数变化 × 本季价 ÷ 本季组合市值。
+
+返回：
+
+```json
+{"ticker": "GOOG", "period": "2026-09-30", "prev_period": "2026-06-30",
+ "next_deadline": "2027-02-16", "tracked": 82, "reported": 76, "holders": 41,
+ "counts": {"new": 2, "add": 13, "reduce": 40, "sold": 0, "hold": 1, "minor": 9},
+ "summary": "减持的家数是增持的 2.7 倍",
+ "split": {"factor": 1.0, "checked": true},
+ "top": [{"manager": "Daniel Loeb", "firm": "Third Point", "action": "reduce",
+          "pct": -82.93, "minor": false, "weight": 0.8, "impact": 3.9, "shares": 175000}],
+ "actions": [...]}
+```
+
+`action` 是 `new` / `add` / `reduce` / `sold` / `hold`；`pct` 是股数变化（建仓为 null，清仓 -100）；
+`weight` 是占这家组合的百分比（清仓的给上一季的）。上面的数字是示意。
+
+**数据源只用 SEC（公有领域）和 OpenFIGI（免费的代码映射）。** ibkr-portfolio 的 13F 面板是爬
+Dataroma 的，那边只给自己看；这里是多用户 app，不转发别人网站的数据。
+
+定时（droplet root crontab，布里斯班时间每天 12:00 = 美东前一天晚上 21:00 / 22:00，截止日
+当晚交的第二天就进来）：
+
+```
+0 12 * * * cd /opt/sec-filing-downloader/deploy && docker compose exec -T sec-downloader python -m app.mobile_13f >> /root/logs/sec-13f.log 2>&1
+```
+
 ## 推送
 
 代码在 `app/mobile_push.py`。**默认不启动**，`MOBILE_PUSH=1` 才在服务启动时起一个轮询
@@ -343,6 +396,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_GOOGLE_CLIENT_IDS` | 空（不开 Google 登录） | 逗号分隔的 OAuth 客户端 ID，第一个是 Web 客户端（app 用它当 webClientId，ID token 的 aud 就是它） |
 | `RESEND_API_KEY` | 空（不发邮件） | Resend 的 API key；和下一个都设了才开绑定邮箱和邮件找回 |
 | `MOBILE_MAIL_FROM` | 空 | 发件人，如 `TickerWing <no-reply@mail.example.com>`，域名要先在 Resend 验证 |
+| `OPENFIGI_API_KEY` | 空 | 13F 批量把 CUSIP 换成代码时用。不设也能跑，只是头一次慢（见「13F 大佬动向」） |
 
 ## 部署要改的一处
 
