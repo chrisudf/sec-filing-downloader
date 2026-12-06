@@ -57,8 +57,9 @@
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/m/admin/invites` | 邀请码列表，新的在前：`id`（摘要前 12 位）、`note`、`created`、`expires`、`used_by`、`used_at` |
-| POST | `/api/m/admin/invites` | 发一个邀请码 `{"note": "给妈妈"}`（备注最多 60 字）→ 同上一行的字段加 `code`。**明文只给这一次** |
+| GET | `/api/m/admin/invites` | 邀请码列表，新的在前：`id`（摘要前 12 位）、`note`、`created`、`permanent`、`expires`（永久码给 2100-01-01，老 app 照常比大小）、`used_by`、`used_at` |
+| POST | `/api/m/admin/invites` | 发一个邀请码 `{"note": "给妈妈", "permanent": false}`（备注最多 60 字；`permanent` = 不过期，仍然只能注册一个账号）→ 同上一行的字段加 `code`。**明文只给这一次** |
+| PATCH | `/api/m/admin/invites/{id}` | 没用过的码改成永久 / 改回按天过期 `{"permanent": true}` → 改后的这一条；改回时仍从生成那天算，超过了立刻失效；用过的或找不到回 404 |
 | DELETE | `/api/m/admin/invites/{id}` | 作废一个还没用的邀请码；用过的或找不到回 404 |
 | GET | `/api/m/admin/users` | 用户列表：`id`、`name`、`is_owner`、`created`、`last_seen`（最近用 token 的时间）、`sessions`（登录着的设备数）、`devices`（登记推送的设备数）、`has_password`、`me` |
 | POST | `/api/m/admin/users/{id}/reset-code` | 给这个人生成重置码 → `{"code", "name", "minutes"}`；之前没用的作废 |
@@ -78,6 +79,8 @@ python -m app.mobile_store new-token alice          # 再发一个
 python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
 python -m app.mobile_store set-password alice       # 给命令行建的用户设密码（从终端读，不回显）
 python -m app.mobile_store add-invite 给朋友      # 发一个邀请码：一次性，30 天内有效
+python -m app.mobile_store add-invite --permanent 给家人   # 永久有效（仍然只能注册一个账号）
+python -m app.mobile_store make-permanent ID      # 没用过的码改成永久；make-expiring 改回 30 天（ID 见 list-invites）
 python -m app.mobile_store list-invites
 python -m app.mobile_store list-users
 python -m app.mobile_store backup /app/jobs/backup-tmp/x.db   # 在线备份 + 完整性检查
