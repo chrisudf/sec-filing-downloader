@@ -24,7 +24,9 @@
 比的始终是「上一次记账」和「最新一份扫描」，攒下来的事合在一条里。没事可推的扫描照常记账。
 
 发送走 Expo 推送服务（https://docs.expo.dev/push-notifications/sending-notifications/）。
-推送内容（代码和事件标题）会经过 Expo 的服务器。
+推送内容（代码和事件标题）会经过 Expo 的服务器。安卓设备报了 Firebase 设备号、服务器
+又配了 FCM 密钥时改走 Firebase 直发（见 mobile_fcm：小米这类会冻住后台 app 的系统上
+Expo 的消息弹不出来），直发失败退回 Expo。
 
 送达分两步确认。发送当下 Expo 回一张「收下了」的回执单（ticket），这只代表 Expo 收到；
 真正交给苹果 / 谷歌的结果要过一阵才有，得拿回执单的 id 去查（receipt）。所以每轮结束后
@@ -43,6 +45,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from . import mobile_fcm as fcm
 from . import mobile_store as store
 from . import ticker_card_service as tc
 from .mobile_service import Shared, _Ctx, feed_items, snapshot_row
@@ -64,6 +67,14 @@ TOKEN_RE = re.compile(r"^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{1,200}\]$")
 
 def valid_token(token: str) -> bool:
     return bool(TOKEN_RE.match(token or ""))
+
+
+# Firebase 设备号：一般一百多到两百字符，字母数字和 _ - :
+FCM_RE = re.compile(r"^[A-Za-z0-9_\-:]{20,500}$")
+
+
+def valid_fcm(token: str) -> bool:
+    return bool(FCM_RE.match(token or ""))
 
 
 # --------------------------------------------------------------------------
@@ -268,23 +279,59 @@ async def send(messages: list[dict], post=_post) -> dict:
 # 轮询
 # --------------------------------------------------------------------------
 
-def _prepare(user: dict, shared: Shared, now: datetime) -> tuple[dict | None, list[dict]]:
+def _prepare(user: dict, shared: Shared, now: datetime) -> tuple[dict | None, dict | None, list[dict]]:
+    """返回 (记账计划, 要发的通知, 这个用户的设备)。没事可发时后两样是 None / []。"""
     ctx = _Ctx(user, shared)
     p = plan(ctx, store.get_prefs(user["id"]), store.get_push_state(user["id"]))
     if p is None or not p["events"]:
-        return p, []
+        return p, None, []
     if in_quiet(store.get_quiet(user["id"]), now):
-        return None, []                 # 静音中：这份先不处理，下一轮再看
-    msg = digest(p["events"], shared.scan)
-    return p, [{"to": d["token"], **msg} for d in store.get_devices(user["id"])]
+        return None, None, []           # 静音中：这份先不处理，下一轮再看
+    return p, digest(p["events"], shared.scan), store.get_devices(user["id"])
+
+
+async def deliver(msg: dict, devices: list[dict], post=_post, fcm_post=None) -> dict:
+    """一条通知发给一个用户的所有设备。能直发的安卓先走 Firebase，其余（包括直发失败的）
+    走 Expo。返回 Expo 的 send() 结果，外加 "direct"（已经直发成功的设备行的 Expo token）。
+
+    同一个 Firebase 设备号可能挂在几行上（Expo token 换过、重复登记），只发一次，
+    这几行都算直发成功，免得同一台手机收两条。"""
+    groups: dict[str, list[dict]] = {}
+    if fcm.configured():
+        for d in devices:
+            if d["platform"] == "android" and d.get("fcm"):
+                groups.setdefault(d["fcm"], []).append(d)
+    r = await fcm.send([(f, msg) for f in groups], post=fcm_post)
+    for f in r["dead"]:
+        await asyncio.to_thread(store.clear_fcm, f)
+    for err in r["errors"]:
+        log.warning("Firebase 直发: %s", err)
+    done = {d["token"] for f in r["ok"] for d in groups[f]}
+    # 直发没成的退回 Expo（设备号失效的也退：可能只是换了号，Expo 那边还认）。同一台手机挂了
+    # 几行的，只经最新登记的那行退（get_devices 按 updated 升序），不然一台手机收几条
+    stale = {d["token"] for f, rows in groups.items() if f not in r["ok"] for d in rows[:-1]}
+    rest = [d for d in devices if d["token"] not in done and d["token"] not in stale]
+    out = await send([{"to": d["token"], **msg} for d in rest], post) if rest else         {"retry": False, "dead": [], "errors": [], "tickets": []}
+    out["direct"] = sorted(done)
+    return out
+
+
+# 用户 id -> (这份计划的 cursor, 已经直发成功的 (Expo token, Firebase 设备号))。Expo 那边临时失败、
+# 整份下一轮重来时，已经直发收到的安卓不再发一次。连设备号一起记：中间重新登记换了号的，算新的照发。
+# 只在内存里：进程重启最多重复一条，不值得落库。
+_direct_sent: dict[int, tuple[str, set[tuple[str, str | None]]]] = {}
+
+
+def _reg(d: dict) -> tuple[str, str | None]:
+    return d["token"], d.get("fcm")
 
 
 def _commit(user: dict, p: dict) -> None:
     store.save_push_state(user["id"], cursor=p["cursor"], snapshot=p["snapshot"], seen=p["seen"])
 
 
-async def tick(post=_post, now: datetime | None = None) -> int:
-    """处理一轮，返回这一轮推出去的通知条数（一台设备算一条）。now 只给测试用。"""
+async def tick(post=_post, now: datetime | None = None, fcm_post=None) -> int:
+    """处理一轮，返回这一轮推出去的通知条数（一台设备算一条）。now、fcm_post 只给测试用。"""
     now = now or datetime.now(timezone.utc)
     shared = await asyncio.to_thread(Shared)
     if scan_key(shared.scan) is None:
@@ -292,11 +339,14 @@ async def tick(post=_post, now: datetime | None = None) -> int:
     sent = 0
     for user in await asyncio.to_thread(store.users_with_devices):
         try:
-            p, messages = await asyncio.to_thread(_prepare, user, shared, now)
+            p, msg, devices = await asyncio.to_thread(_prepare, user, shared, now)
             if p is None:
                 continue
-            if messages:
-                result = await send(messages, post)
+            if msg and devices:
+                prev = _direct_sent.get(user["id"])
+                already = prev[1] if prev and prev[0] == p["cursor"] else set()
+                todo = [d for d in devices if _reg(d) not in already]
+                result = await deliver(msg, todo, post, fcm_post)
                 for token in result["dead"]:
                     await asyncio.to_thread(store.remove_device, token)
                 for err in result["errors"]:
@@ -304,9 +354,14 @@ async def tick(post=_post, now: datetime | None = None) -> int:
                 if result["tickets"]:
                     await asyncio.to_thread(store.add_tickets, result["tickets"], now.timestamp())
                 if result["retry"]:
-                    continue            # 不记账，下一轮整份重来
-                sent += len(messages) - len(result["dead"])
+                    # 不记账，下一轮整份重来；已经直发到的记下，下一轮跳过
+                    done = set(result["direct"])
+                    _direct_sent[user["id"]] = (p["cursor"],
+                                                already | {_reg(d) for d in todo if d["token"] in done})
+                    continue
+                sent += len(devices) - len(result["dead"])
             await asyncio.to_thread(_commit, user, p)
+            _direct_sent.pop(user["id"], None)
         except Exception:  # noqa: BLE001 —— 一个用户出错不能拖住别的用户
             log.exception("推送轮询处理用户 %s 失败", user["name"])
     return sent
