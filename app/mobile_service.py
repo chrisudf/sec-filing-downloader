@@ -275,6 +275,24 @@ def valuation(pe: dict | None, ticker: str) -> dict | None:
     return v
 
 
+RISK_LEVELS = ("normal", "watch", "reduce")
+
+
+def risk_lights(res: dict | None) -> dict | None:
+    """scanner 算好的风险灯（watchlist-scanner README「风险灯」）原样转给 app，只留认识的键。
+
+    回撤（距 52 周高 ≤-15%）/ 趋势（收盘 < 200 日线）/ 大盘（VIX>25 或倒挂）三盏，
+    true 亮 false 灭 null 数据不够；level normal / watch / reduce = 亮 0 / 1 / ≥2 盏。
+    旧扫描没有这个字段、或形状不对 → None，app 就不显示。档位按三盏灯重新数，不信 scanner 的 level。"""
+    r = (res or {}).get("risk")
+    if not isinstance(r, dict):
+        return None
+    lights = {k: r.get(k) if isinstance(r.get(k), bool) else None
+              for k in ("dd52", "below200", "market")}
+    n = sum(1 for v in lights.values() if v)
+    return {**lights, "count": n, "level": RISK_LEVELS[min(n, 2)]}
+
+
 class Shared:
     """和用户无关的输入：scanner 配置、最近一份扫描、PE 批量表。各读一次，
     推送轮询时多个用户共用一份。"""
@@ -359,6 +377,7 @@ class _Ctx:
                     "asof": v.get("asof")} if has_pe else None),
             # 后台正在现算这只票的 PE：app 看到就隔几秒重取，算完即显示
             "pe_pending": bool(v and v.get("pending")),
+            "risk": risk_lights(res),
         }
 
     def watchlist(self) -> dict:
