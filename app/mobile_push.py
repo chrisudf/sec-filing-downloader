@@ -292,20 +292,31 @@ def _prepare(user: dict, shared: Shared, now: datetime) -> tuple[dict | None, di
 
 async def deliver(msg: dict, devices: list[dict], post=_post, fcm_post=None) -> dict:
     """一条通知发给一个用户的所有设备。能直发的安卓先走 Firebase，其余（包括直发失败的）
-    走 Expo。返回 Expo 的 send() 结果，外加 "fcm_ok"（直发成功几台）。"""
-    direct = [d for d in devices if d["platform"] == "android" and d.get("fcm")]         if fcm.configured() else []
-    by_fcm = {d["fcm"]: d for d in direct}
-    r = await fcm.send([(d["fcm"], msg) for d in direct], post=fcm_post)
+    走 Expo。返回 Expo 的 send() 结果，外加 "direct"（已经直发成功的设备行的 Expo token）。
+
+    同一个 Firebase 设备号可能挂在几行上（Expo token 换过、重复登记），只发一次，
+    这几行都算直发成功，免得同一台手机收两条。"""
+    groups: dict[str, list[dict]] = {}
+    if fcm.configured():
+        for d in devices:
+            if d["platform"] == "android" and d.get("fcm"):
+                groups.setdefault(d["fcm"], []).append(d)
+    r = await fcm.send([(f, msg) for f in groups], post=fcm_post)
     for f in r["dead"]:
         await asyncio.to_thread(store.clear_fcm, f)
     for err in r["errors"]:
         log.warning("Firebase 直发: %s", err)
-    done = {by_fcm[f]["token"] for f in r["ok"]}
+    done = {d["token"] for f in r["ok"] for d in groups[f]}
     # 设备号失效的也退回 Expo：可能只是换了号，Expo 那边还认
     rest = [d for d in devices if d["token"] not in done]
     out = await send([{"to": d["token"], **msg} for d in rest], post) if rest else         {"retry": False, "dead": [], "errors": [], "tickets": []}
-    out["fcm_ok"] = len(done)
+    out["direct"] = sorted(done)
     return out
+
+
+# 用户 id -> (这份计划的 cursor, 已经直发成功的设备行)。Expo 那边临时失败、整份下一轮重来时，
+# 已经直发收到的安卓不再发一次。只在内存里：进程重启最多重复一条，不值得落库。
+_direct_sent: dict[int, tuple[str, set[str]]] = {}
 
 
 def _commit(user: dict, p: dict) -> None:
@@ -325,7 +336,10 @@ async def tick(post=_post, now: datetime | None = None, fcm_post=None) -> int:
             if p is None:
                 continue
             if msg and devices:
-                result = await deliver(msg, devices, post, fcm_post)
+                prev = _direct_sent.get(user["id"])
+                already = prev[1] if prev and prev[0] == p["cursor"] else set()
+                todo = [d for d in devices if d["token"] not in already]
+                result = await deliver(msg, todo, post, fcm_post)
                 for token in result["dead"]:
                     await asyncio.to_thread(store.remove_device, token)
                 for err in result["errors"]:
@@ -333,9 +347,12 @@ async def tick(post=_post, now: datetime | None = None, fcm_post=None) -> int:
                 if result["tickets"]:
                     await asyncio.to_thread(store.add_tickets, result["tickets"], now.timestamp())
                 if result["retry"]:
-                    continue            # 不记账，下一轮整份重来
+                    # 不记账，下一轮整份重来；已经直发到的记下，下一轮跳过
+                    _direct_sent[user["id"]] = (p["cursor"], already | set(result["direct"]))
+                    continue
                 sent += len(devices) - len(result["dead"])
             await asyncio.to_thread(_commit, user, p)
+            _direct_sent.pop(user["id"], None)
         except Exception:  # noqa: BLE001 —— 一个用户出错不能拖住别的用户
             log.exception("推送轮询处理用户 %s 失败", user["name"])
     return sent

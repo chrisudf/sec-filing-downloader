@@ -200,3 +200,33 @@ def test_unregistered_clears_fcm_and_still_tries_expo(droid, configured):
 
 def _uid(name: str) -> int:
     return next(u["id"] for u in store.users_with_devices() if u["name"] == name)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_direct_sent(monkeypatch):
+    monkeypatch.setattr(push, "_direct_sent", {})
+
+
+def test_same_fcm_on_two_rows_is_sent_once(droid, configured):
+    """Expo token 换过、旧行还在：两行同一个 Firebase 设备号，只直发一次，两行都不再走 Expo。"""
+    store.add_device(_uid("alice"), TOKEN_A.replace("a", "c"), "android", FCM_A)
+    _event(droid)
+    expo, fake = FakeExpo(), FakeFcm()
+    _tick2(expo, fake)
+    assert [m["message"]["token"] for m in fake.sent] == [FCM_A]
+    assert [m["to"] for m in expo.sent] == [TOKEN_B]
+
+
+def test_expo_retry_does_not_resend_direct(droid, configured):
+    """iOS 那边 Expo 临时失败、整份下一轮重来：已经直发到的安卓不再收一次。"""
+    _event(droid)
+    expo, fake = FakeExpo(), FakeFcm()
+    expo.status = 503
+    assert _tick2(expo, fake) == 0
+    assert len(fake.sent) == 1
+    expo.status = 200
+    _tick2(expo, fake)
+    assert len(fake.sent) == 1                                   # 没重发
+    assert [m["to"] for m in expo.sent] == [TOKEN_B, TOKEN_B]    # iOS 第二轮补上
+    assert _tick2(expo, fake) == 0 and len(fake.sent) == 1      # 记过账，不再发
+    assert push._direct_sent == {}
