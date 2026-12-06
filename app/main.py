@@ -16,12 +16,15 @@ from . import edgar
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # 手机推送的轮询：MOBILE_PUSH=1 才起，默认什么都不做（见 app/mobile_push.py）
-    from . import mobile_push
+    from . import mobile_history, mobile_push
     task = mobile_push.start()
+    # 动态页的历史：scanner 每次覆盖 latest-*.json，这里每两分钟看一眼、留一份精简的（见 mobile_history）
+    history = mobile_history.start()
     try:
         yield
     finally:
         await mobile_push.stop(task)
+        await mobile_history.stop(history)
         from . import mobile_stream
         await mobile_stream.hub.stop()
 

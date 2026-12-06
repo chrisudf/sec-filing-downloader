@@ -10,6 +10,7 @@
     DELETE /api/m/me/zones/{ticker}     清掉自己填的，回到默认区间
     GET    /api/m/ticker/{ticker}       个股卡片
     GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
+    GET    /api/m/feed?days=14          同上，但看最近 N 天各份扫描（服务器自己留的精简快照，见 mobile_history）
     GET    /api/m/quotes?tickers=A,B    实时报价（经服务器向 Yahoo 取，缓存 15 秒；见 mobile_quotes）
     GET    /api/m/chart/{ticker}?range=1Y  价格走势：日线收盘 + 20/200 日线（3M/6M/1Y/5Y；见 mobile_chart）
     WS     /api/m/stream                推送报价：有成交就推，每秒最多一次（协议见 mobile_stream）
@@ -87,10 +88,12 @@ watchlist.toml 的名单。是实时跟随的，不在注册时复制；用户�
 from __future__ import annotations
 
 import asyncio
+import copy
 import hmac
 import logging
 import os
 import re
+import time
 import tomllib
 from datetime import date, timedelta
 from pathlib import Path
@@ -101,7 +104,8 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from . import edgar, financials_service, insider_service, mobile_store as store
-from . import mobile_13f, mobile_chart, mobile_google, mobile_limit, mobile_logo, mobile_mail
+from . import mobile_13f, mobile_chart, mobile_google, mobile_history, mobile_limit, mobile_logo
+from . import mobile_mail
 from . import mobile_quotes
 from . import mobile_stream, offering_service
 from . import pe_ondemand, pe_rank_service
@@ -463,6 +467,15 @@ class _Ctx:
             "risk": risk_lights(res),
         }
 
+    def at(self, scan: dict) -> "_Ctx":
+        """同一个人、同样的名单和价值区，对着另一份（留下来的）扫描看。算动态的历史用；
+        PE 表不带（动态用不到，逐票查表又慢）。"""
+        c = copy.copy(self)
+        c.scan = scan
+        c.results = {r.get("symbol"): r for r in scan.get("results") or []}
+        c.pe = None
+        return c
+
     def watchlist(self) -> dict:
         return {"scan": _scan_meta(self.scan), "custom": self.custom,
                 "rows": [self.row(t) for t in self.tickers]}
@@ -567,6 +580,39 @@ def feed_items(ctx: _Ctx) -> list[dict]:
     items.sort(key=lambda i: TIER_ORDER.get(i["tier"], 3))
     items.sort(key=lambda i: i["date"] or "", reverse=True)
     return items
+
+
+FEED_HISTORY_MAX_ITEMS = 500    # 带历史的动态最多回这么多条（最新的），再多手机也翻不完
+
+
+def feed_history(ctx: _Ctx, days: int, *, now: float | None = None) -> tuple[list[dict], int | None]:
+    """最近 days 天各份扫描里和这个用户名单有关的事，返回 (条目, 最早那份扫描的 Unix 秒)。
+    条目不截断，截到 FEED_HISTORY_MAX_ITEMS 由接口做。
+
+    每一份都拿这个人**现在**的名单和**现在**的价值区重算（留下来的扫描里没有用户的东西）：
+    刚加进名单的票马上能看到它前几天的事，删掉的票不再出现；改过价值区的话，「低于下沿」和
+    状态变化按新区间重判，和当时推送里说的可能不一样。
+    同一件事（id 一样）在好几份扫描里都有时只留最早那次：ts / scan 就是它第一次出现的那份。
+    最近一份扫描不管多旧都算进来（长假里窗口内可能一份都没有），所以结果不会比不带 days 时少。"""
+    now = time.time() if now is None else now
+    mobile_history.record(ctx.sdir, now=now)
+    scans = mobile_history.load(now - days * 86400)
+    latest_ts = mobile_history.scan_ts(ctx.scan)
+    if ctx.scan and latest_ts is not None and not any(
+            s["ts"] == int(latest_ts) and s.get("mode") == ctx.scan.get("mode") for s in scans):
+        # 最近一份没留下来（比窗口旧、关了留历史、目录写不了）：直接用内存里这份
+        scans.append({**mobile_history.slim(ctx.scan), "ts": int(latest_ts)})
+        scans.sort(key=lambda s: s["ts"])
+    seen: dict[str, dict] = {}
+    for snap in scans:
+        for item in feed_items(ctx.at(snap)):
+            seen.setdefault(item["id"], {**item, "ts": snap["ts"], "scan": snap.get("generated_et")})
+    items = list(seen.values())
+    # 和 feed_items 一个排法：日期新到旧，同一天里要紧的在前；再相同的，后出现的在前
+    items.sort(key=lambda i: i["ts"], reverse=True)
+    items.sort(key=lambda i: TIER_ORDER.get(i["tier"], 3))
+    items.sort(key=lambda i: i["date"] or "", reverse=True)
+    return items, (scans[0]["ts"] if scans else None)
 
 
 # --------------------------------------------------------------------------
@@ -1262,9 +1308,17 @@ def ticker_card(ticker: str, user: dict = Depends(current_user)):
 
 
 @router.get("/feed")
-def feed(user: dict = Depends(current_user)):
+def feed(days: int | None = Query(None, ge=1), user: dict = Depends(current_user)):
+    """不带 days：只看最近一份扫描（一直以来的行为，回应里也没有新字段）。
+    带 days（1–14，再大按 14 算）：最近这么多天各份扫描里的事，见 feed_history。"""
     ctx = _Ctx(user)
-    return {"scan": _scan_meta(ctx.scan), "items": feed_items(ctx)}
+    if days is None:
+        return {"scan": _scan_meta(ctx.scan), "items": feed_items(ctx)}
+    days = min(days, mobile_history.MAX_DAYS)
+    items, since = feed_history(ctx, days)
+    return {"scan": _scan_meta(ctx.scan), "items": items[:FEED_HISTORY_MAX_ITEMS],
+            "history_days": days, "history_from": since,
+            "history_truncated": len(items) > FEED_HISTORY_MAX_ITEMS}
 
 
 # --------------------------------------------------------------------------
