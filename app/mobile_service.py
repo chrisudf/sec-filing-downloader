@@ -60,6 +60,9 @@
 notes / csp / leap / spread / ladder / rr25 / optflow 都不往外给 —— 手机端不出期权票，
 也不显示持仓。
 
+默认名单（用户没改过自己的名单时看到的）：MOBILE_DEFAULT_TICKERS（逗号分隔，按这个顺序）>
+watchlist.toml 的名单。是实时跟随的，不在注册时复制；用户在 app 里改一次就存成自己的一份。
+
 价值区：用户自己填的 > 默认（watchlist.toml 里的区间）> 没有。MOBILE_PUBLIC_DEFAULT_ZONES=0
 时非 owner 用户看不到默认区间，只剩自己填的。状态标签按生效的价值区重贴，见 mobile_view。
 """
@@ -131,6 +134,23 @@ def sec_user(user: dict = Depends(current_user)) -> dict:
 def auth_gate(request: Request) -> None:
     """注册和密码登录：还没有用户，按来源 IP 数。"""
     _throttle(mobile_limit.AUTH, mobile_limit.client_ip(request))
+
+
+def _mobile_default_tickers() -> list[str]:
+    """MOBILE_DEFAULT_TICKERS：手机端单独的默认名单。不设 = 跟 watchlist.toml 走。
+    格式不对的代码跳过（记一条日志），重复的只留第一个。"""
+    out: list[str] = []
+    for raw in os.environ.get("MOBILE_DEFAULT_TICKERS", "").split(","):
+        if not raw.strip():
+            continue
+        try:
+            t = validate_ticker(raw)
+        except edgar.EdgarError:
+            log.warning("MOBILE_DEFAULT_TICKERS 里有格式不对的代码，跳过：%r", raw.strip())
+            continue
+        if t not in out:
+            out.append(t)
+    return out
 
 
 def _defaults_allowed(user: dict) -> bool:
@@ -278,7 +298,8 @@ class _Ctx:
         self.allow_default = _defaults_allowed(user)
         own = store.get_watchlist(user["id"])
         self.custom = own is not None
-        self.tickers = own or list(self.cfg["tickers"]) or list(self.results)
+        self.tickers = (own or _mobile_default_tickers() or list(self.cfg["tickers"])
+                        or list(self.results))
 
     def compute_missing_pe(self, tickers: list[str] | None = None) -> None:
         """名单里表中还没有 PE 的票，立刻排进后台现算（pe_ondemand）。不等结果。"""
@@ -1302,6 +1323,10 @@ def scan_tickers(authorization: str | None = Header(default=None)):
     if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip(), key):
         raise edgar.EdgarError(401, "密钥不对")
     known = set(_config(tc.SCANNER_DIR)["tickers"])
-    # 多取一些再去掉默认名单里已有的，免得被它们占满名额
-    tickers = [t for t in store.watched_tickers(SCAN_TICKERS_MAX + len(known)) if t not in known]
+    # 手机默认名单里 scanner 没有的排最前：跟随默认的人在库里没有名单行，watched_tickers 数不到
+    tickers = [t for t in _mobile_default_tickers() if t not in known]
+    # 多取一些再去掉 scanner 名单里已有的，免得被它们占满名额
+    for t in store.watched_tickers(SCAN_TICKERS_MAX + len(known) + len(tickers)):
+        if t not in known and t not in tickers:
+            tickers.append(t)
     return {"tickers": tickers[:SCAN_TICKERS_MAX]}
