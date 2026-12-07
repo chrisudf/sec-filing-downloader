@@ -395,7 +395,7 @@ def test_refresh_keeps_previous_file_when_many_fetches_fail(tmp_path, monkeypatc
     (out / f13.OUT_FILE).write_text('{"old": true}', encoding="utf-8")
     monkeypatch.setattr(f13.edgar, "contact_email", lambda: "a@example.com")
 
-    async def boom(sec, cik, cur, prev, cache):
+    async def boom(sec, cik, cur, prev, cache, **kw):
         raise f13.httpx.ConnectError("down")
 
     monkeypatch.setattr(f13, "manager_holdings", boom)
@@ -419,3 +419,116 @@ def test_split_factor_concurrent_requests_fetch_once():
 
     assert asyncio.run(both()) == [1.0] * 5
     assert calls == [1]
+
+
+# --------------------------------------------------------------------------
+# 抢先看：截止日前已交下一季的
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("today,early", [
+    ("2026-12-07", None),             # Q3 是当前季，Q4 还没结束
+    ("2027-01-01", "2026-12-31"),     # Q4 结束了，截止日 2/16 之前
+    ("2027-02-16", "2026-12-31"),     # 截止日当天还不换季，照样是抢先看
+    ("2027-02-17", None),             # 换季了：Q4 是当前季，Q1 还没结束
+])
+def test_early_period(today, early):
+    t = date.fromisoformat(today)
+    cur, _ = f13.periods(t)
+    e = f13.early_period(cur, t)
+    assert (e.isoformat() if e else None) == early
+
+
+def test_manager_holdings_reads_early_quarter_and_respects_today(tmp_path):
+    base = "https://www.sec.gov/Archives/edgar/data/7/"
+    routes = {
+        "https://data.sec.gov/submissions/CIK0000000007.json": {"filings": {"recent": {
+            "form": ["13F-HR", "13F-HR", "13F-HR"],
+            "accessionNumber": ["e-1", "c-1", "p-1"],
+            "filingDate": ["2027-01-20", "2026-11-14", "2026-08-14"],
+            "reportDate": ["2026-12-31", "2026-09-30", "2026-06-30"]}}},
+        base + "e1/index.json": {"directory": {"item": [{"name": "t.xml"}]}},
+        base + "e1/t.xml": _table(_row("AAA000001", 30, 300)),
+        base + "c1/index.json": {"directory": {"item": [{"name": "t.xml"}]}},
+        base + "c1/t.xml": _table(_row("AAA000001", 20, 200)),
+        base + "p1/index.json": {"directory": {"item": [{"name": "t.xml"}]}},
+        base + "p1/t.xml": _table(_row("AAA000001", 10, 100)),
+    }
+    cur, prev, early = date(2026, 9, 30), date(2026, 6, 30), date(2026, 12, 31)
+    h = asyncio.run(f13.manager_holdings(_FakeSec(routes), 7, cur, prev, tmp_path / "f",
+                                         early=early, today=date(2027, 2, 1)))
+    assert h["early"] == {"AAA000001": [30, 300]} and h["early_filed"] == "2027-01-20"
+    assert h["cur"] == {"AAA000001": [20, 200]} and h["filed"] == "2026-11-14"
+    # 回放到 1/10：那时还没交下一季
+    h = asyncio.run(f13.manager_holdings(_FakeSec(routes), 7, cur, prev, tmp_path / "f",
+                                         early=early, today=date(2027, 1, 10)))
+    assert h["early"] is None and h["early_filed"] is None and h["cur"] is not None
+
+
+def _early_data():
+    cur, prev, early = date(2026, 9, 30), date(2026, 6, 30), date(2026, 12, 31)
+    holdings = [
+        # Alice：早交了，XYZ 从 300 减到 150
+        {"prev": {"XYZ000001": [100, 1_000]}, "cur": {"XYZ000001": [300, 3_600]},
+         "early": {"XYZ000001": [150, 1_800], "OTH000001": [1, 1_800]}, "early_filed": "2027-01-15"},
+        # Bob：早交了，XYZ 新建（本季没有）
+        {"prev": {"OTH000001": [1, 1_000]}, "cur": {"OTH000001": [1, 1_000]},
+         "early": {"XYZ000001": [40, 480], "OTH000001": [1, 1_000]}, "early_filed": "2027-02-02"},
+        # Carol：还没交下一季
+        {"prev": {"XYZ000001": [40, 400]}, "cur": {"XYZ000001": [40, 400]}},
+        # Dan：当前季没交、下一季交了 —— 没法比，不算
+        {"prev": {"XYZ000001": [1, 10]}, "cur": None, "early": {"XYZ000001": [5, 60]}},
+        # Eve：取数出错
+        {"cur": None, "prev": None, "filed": None, "error": "boom"},
+    ]
+    tickers = {"XYZ000001": "XYZ", "OTH000001": "OTH"}
+    return f13.build(MGRS, holdings, tickers, cur, prev, date(2027, 2, 3), early)
+
+
+def test_build_early_section():
+    d = _early_data()
+    e = d["early"]
+    assert e["period"] == "2026-12-31" and e["deadline"] == "2027-02-16"
+    assert [m[0] for m in e["managers"]] == [0, 1]
+    assert e["managers"][0] == [0, "2027-01-15", 3_600, 3_600]
+    assert sorted(e["tickers"]["XYZ"]) == [[0, 300, 150, 3_600, 1_800], [1, 0, 40, 0, 480]]
+    # 主数据照旧：Alice 和 Carol 可比
+    assert [m["status"] for m in d["managers"]] == ["ok", "ok", "ok", "not_filed", "error"]
+    # 不在申报期就是 None
+    assert _data()["early"] is None and f13.view(_data(), "XYZ", 1.0)["early"] is None
+
+
+def test_view_early_is_separate_from_main_counts():
+    v = f13.view(_early_data(), "XYZ", 1.0, 1.0)
+    # 主卡片：Alice 加、Carol 持平，没有被抢先看的数据影响
+    assert v["counts"]["add"] == 1 and v["counts"]["reduce"] == 0 and v["counts"]["new"] == 0
+    e = v["early"]
+    assert e["filed"] == 2 and e["holders"] == 2
+    assert e["counts"] == {"new": 1, "add": 0, "reduce": 1, "sold": 0, "hold": 0, "minor": 0}
+    by = {a["manager"]: a for a in e["actions"]}
+    assert by["Alice"]["action"] == "reduce" and by["Alice"]["pct"] == -50.0
+    assert by["Bob"]["action"] == "new"
+    assert e["summary"] == "增持和减持的家数差不多（1 比 1）"
+    # 当前季末之后 3:1 拆股：Alice 300（拆后 900）到 150 是 -83.33%
+    e2 = f13.view(_early_data(), "XYZ", 1.0, 3.0)["early"]
+    assert next(a for a in e2["actions"] if a["manager"] == "Alice")["pct"] == -83.33
+    # 已交的人都没碰过这只
+    assert f13.view(_early_data(), "NOPE", 1.0)["early"]["summary"] == "已交的 2 家这季和上季都没有持有"
+
+
+def test_endpoint_early_checks_splits_for_the_early_quarter(env, tmp_path, monkeypatch):  # noqa: F811
+    client, login, _ = env
+    out = tmp_path / "f13"
+    out.mkdir()
+    monkeypatch.setattr(f13, "OUT_DIR", out)
+    (out / f13.OUT_FILE).write_text(json.dumps(_early_data()), encoding="utf-8")
+    seen = []
+
+    async def splits(ticker, prev, cur, fetch=None):
+        seen.append((ticker, prev.isoformat(), cur.isoformat()))
+        return 2.0 if cur.isoformat() == "2026-12-31" else 1.0
+
+    monkeypatch.setattr(f13, "split_factor", splits)
+    r = client.get("/api/m/13f/XYZ", headers=login("u")).json()
+    assert seen == [("XYZ", "2026-06-30", "2026-09-30"), ("XYZ", "2026-09-30", "2026-12-31")]
+    assert r["early"]["split"] == {"factor": 2.0, "checked": True}
+    assert r["split"] == {"factor": 1.0, "checked": True}

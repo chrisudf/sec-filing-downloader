@@ -21,6 +21,9 @@
     只有几家的数据就换季。截止日后才补报的，下次批量跑到时自动加进来。
   * 小变动（照样列出，不进家数和结论）：加减不到 5%，或者这个仓位两季都不到组合的 0.1%。
   * 当前季没交 13F-HR 的（交的是 13F-NT，或还没报）这季不算；上一季没有的也不算（没法比）。
+  * 抢先看（early）：下一季已经结束、截止日还没到的那一个半月里，已经交了下一季的管理人
+    单独列出来，拿他们的下一季和当前季比。不进上面的家数和结论（只有一部分人交了），
+    截止日一过就换季，这批人自然并进主数据。
 """
 from __future__ import annotations
 
@@ -129,6 +132,12 @@ def quarter_end_before(d: date) -> date:
 def next_quarter_end(q: date) -> date:
     y, m = (q.year + 1, 3) if q.month == 12 else (q.year, q.month + 3)
     return date(y, m, 30 if m in (6, 9) else 31)
+
+
+def early_period(cur: date, today: date) -> date | None:
+    """当前季之后那一季，如果已经结束（截止日还没到，否则它就是当前季了）；否则 None。"""
+    q = next_quarter_end(cur)
+    return q if q < today else None
 
 
 def periods(today: date) -> tuple[date, date]:
@@ -268,25 +277,29 @@ async def _filing(sec: _Sec, cik: int, acc: str, form: str, cache: Path) -> dict
     return out
 
 
-async def manager_holdings(sec: _Sec, cik: int, cur: date, prev: date, cache: Path) -> dict:
-    """一家管理人两季的持仓：{"cur": {...} | None, "prev": {...} | None, "filed": 当前季申报日}。"""
+async def manager_holdings(sec: _Sec, cik: int, cur: date, prev: date, cache: Path, *,
+                           early: date | None = None, today: date | None = None) -> dict:
+    """一家管理人几季的持仓：{"cur", "prev", "early": {...} | None, "filed", "early_filed": 申报日}。
+    today 给了就只认那天及以前交的（按某天回放时用；平常不会有将来的申报）。"""
     subs = (await sec.get(SUBMISSIONS.format(cik=cik))).json()
     rec = subs["filings"]["recent"]
+    want = {("cur", cur), ("prev", prev)} | ({("early", early)} if early else set())
+    reports = {q.isoformat() for _, q in want}
     by_period: dict[str, list[tuple[str, str, str]]] = {}
     for form, acc, filed, report in zip(rec["form"], rec["accessionNumber"],
                                         rec["filingDate"], rec["reportDate"]):
-        if form in HR_FORMS and report in (cur.isoformat(), prev.isoformat()):
+        if form in HR_FORMS and report in reports and (today is None or filed <= today.isoformat()):
             by_period.setdefault(report, []).append((filed, acc, form))
-    out: dict = {"cur": None, "prev": None, "filed": None}
-    for key, q in (("cur", cur), ("prev", prev)):
+    out: dict = {"cur": None, "prev": None, "early": None, "filed": None, "early_filed": None}
+    for key, q in sorted(want, key=lambda x: x[1]):
         # 按申报日排，同一天的原件排在修订前面
         lst = sorted(by_period.get(q.isoformat(), []), key=lambda x: (x[0], x[2] != "13F-HR", x[1]))
         if not lst:
             continue
         filings = [await _filing(sec, cik, acc, form, cache) for _, acc, form in lst]
         out[key] = combine(filings)
-        if key == "cur":
-            out["filed"] = lst[0][0]
+        if key in ("cur", "early"):
+            out["filed" if key == "cur" else "early_filed"] = lst[0][0]
     return out
 
 
@@ -355,37 +368,56 @@ def load_managers(path: Path | None = None) -> list[dict]:
     return json.loads((path or MANAGERS_FILE).read_text(encoding="utf-8"))
 
 
+def _merge(old: dict, new: dict, tickers: dict[str, str]) -> dict[str, list[float]]:
+    """两季持仓按代码合成 {代码: [旧股数, 新股数, 旧市值, 新市值]}（同一代码的几个 CUSIP 相加）。"""
+    merged: dict[str, list[float]] = {}
+    for slot, held in ((0, old), (1, new)):
+        for cusip, (sh, val) in held.items():
+            t = tickers.get(cusip)
+            if not t:
+                continue
+            row = merged.setdefault(t, [0.0, 0.0, 0.0, 0.0])
+            row[slot] += sh
+            row[slot + 2] += val
+    return {t: r for t, r in merged.items() if r[0] > 0 or r[1] > 0}
+
+
+def _total(held: dict | None) -> float:
+    return sum(v[1] for v in (held or {}).values())
+
+
 def build(managers: list[dict], holdings: list[dict], tickers: dict[str, str],
-          cur: date, prev: date, today: date) -> dict:
-    """各家两季持仓 + CUSIP 映射 -> 按代码的数据文件。
-    行 = [管理人序号, 上季股数, 本季股数, 上季市值, 本季市值]；同一代码的几个 CUSIP 合并。"""
+          cur: date, prev: date, today: date, early: date | None = None) -> dict:
+    """各家持仓 + CUSIP 映射 -> 按代码的数据文件。
+    行 = [管理人序号, 上季股数, 本季股数, 上季市值, 本季市值]；同一代码的几个 CUSIP 合并。
+    early（下一季已结束、截止日未到）：已交的人另放在 "early" 里，行 = [序号, 本季股数, 下季股数, …]。"""
     mgrs, by_ticker = [], {}
     for i, (m, h) in enumerate(zip(managers, holdings)):
         status = ("error" if h.get("error")
                   else "ok" if h.get("cur") is not None and h.get("prev") is not None
                   else "no_prev" if h.get("cur") is not None else "not_filed")
-        tot = [sum(v[1] for v in (h.get(k) or {}).values()) for k in ("prev", "cur")]
         mgrs.append({"id": m["id"], "name": m["name"], "firm": m["firm"], "status": status,
-                     "filed": h.get("filed"), "total": tot})
+                     "filed": h.get("filed"), "total": [_total(h.get("prev")), _total(h.get("cur"))]})
         if status != "ok":
             continue
-        merged: dict[str, list[float]] = {}
-        for slot, key in ((0, "prev"), (1, "cur")):
-            for cusip, (sh, val) in h[key].items():
-                t = tickers.get(cusip)
-                if not t:
-                    continue
-                row = merged.setdefault(t, [0.0, 0.0, 0.0, 0.0])
-                row[slot] += sh
-                row[slot + 2] += val
-        for t, (psh, csh, pval, cval) in merged.items():
-            if psh <= 0 and csh <= 0:
-                continue
+        for t, (psh, csh, pval, cval) in _merge(h["prev"], h["cur"], tickers).items():
             by_ticker.setdefault(t, []).append([i, psh, csh, pval, cval])
-    return {"source": "SEC Form 13F-HR", "period": cur.isoformat(), "prev_period": prev.isoformat(),
-            "next_deadline": deadline(next_quarter_end(cur)).isoformat(),
-            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "built_for": today.isoformat(), "managers": mgrs, "tickers": by_ticker}
+    out = {"source": "SEC Form 13F-HR", "period": cur.isoformat(), "prev_period": prev.isoformat(),
+           "next_deadline": deadline(next_quarter_end(cur)).isoformat(),
+           "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+           "built_for": today.isoformat(), "managers": mgrs, "tickers": by_ticker, "early": None}
+    if early:
+        # 只算当前季也交了的（拿下一季和它比）；取数出错的不算
+        e_mgrs, e_ticker = [], {}
+        for i, h in enumerate(holdings):
+            if h.get("error") or h.get("early") is None or h.get("cur") is None:
+                continue
+            e_mgrs.append([i, h.get("early_filed"), _total(h["cur"]), _total(h["early"])])
+            for t, (csh, esh, cval, eval_) in _merge(h["cur"], h["early"], tickers).items():
+                e_ticker.setdefault(t, []).append([i, csh, esh, cval, eval_])
+        out["early"] = {"period": early.isoformat(), "deadline": deadline(early).isoformat(),
+                        "managers": e_mgrs, "tickers": e_ticker}
+    return out
 
 
 async def refresh(today: date | None = None, *, out_dir: Path | None = None,
@@ -394,14 +426,15 @@ async def refresh(today: date | None = None, *, out_dir: Path | None = None,
     out_dir, cache_dir = out_dir or OUT_DIR, cache_dir or CACHE_DIR
     managers = managers or load_managers()
     cur, prev = periods(today)
-    log.info("13F：当前季 %s，上一季 %s，%d 家", cur, prev, len(managers))
+    early = early_period(cur, today)
+    log.info("13F：当前季 %s，上一季 %s，抢先看 %s，%d 家", cur, prev, early, len(managers))
     holdings = []
     async with edgar._client(edgar.contact_email()) as client:
         sec = _Sec(client)
         for m in managers:
             try:
                 holdings.append(await manager_holdings(sec, int(m["cik"]), cur, prev,
-                                                       cache_dir / "filings"))
+                                                       cache_dir / "filings", early=early, today=today))
             except (httpx.HTTPError, etree.XMLSyntaxError, KeyError, ValueError) as e:
                 # 记成 error，不是 not_filed：取数失败不等于这家没交
                 log.warning("13F %s (%s) 取数失败：%s", m["id"], m["cik"], e)
@@ -411,12 +444,13 @@ async def refresh(today: date | None = None, *, out_dir: Path | None = None,
         # 多半是 SEC 或网络在出问题：发出去的会是一份缺一大块的数据，宁可留着上一份
         raise RuntimeError(f"13F：{len(errors)}/{len(managers)} 家取数失败，不发布，保留上一份："
                            + ", ".join(errors))
-    cusips = {c for h in holdings for k in ("cur", "prev") for c in (h.get(k) or {})}
+    cusips = {c for h in holdings for k in ("cur", "prev", "early") for c in (h.get(k) or {})}
     tickers = await map_cusips(cusips, cache_dir / "cusip_map.json")
-    data = build(managers, holdings, tickers, cur, prev, today)
+    data = build(managers, holdings, tickers, cur, prev, today, early)
     _write(out_dir / OUT_FILE, data)
     ok = sum(1 for m in data["managers"] if m["status"] == "ok")
-    log.info("13F：%d/%d 家可比，%d 只代码", ok, len(managers), len(data["tickers"]))
+    log.info("13F：%d/%d 家可比，%d 只代码；抢先看已交 %d 家", ok, len(managers), len(data["tickers"]),
+             len(data["early"]["managers"]) if data["early"] else 0)
     return data
 
 
@@ -511,11 +545,10 @@ def summary_text(buy: int, sell: int) -> str:
     return f"{word[0]}的家数是{word[1]}的 {hi / lo:.1f} 倍"
 
 
-def view(data: dict, ticker: str, factor: float | None) -> dict:
-    """一只票的 13F 卡片。factor = 两季之间的拆股比例（None = 没查到，当 1 算并标出来）。"""
-    mgrs = data["managers"]
-    reported = sum(1 for m in mgrs if m["status"] == "ok")
-    rows = data["tickers"].get(ticker) or data["tickers"].get(ticker.replace(".", "-")) or []
+def _actions(rows: list, mgrs: list[dict], totals: dict[int, tuple[float, float]],
+             factor: float | None) -> tuple[list[dict], dict[str, int]]:
+    """行 [序号, 旧股数, 新股数, 旧市值, 新市值] -> (排好序的动作, 各动作家数)。
+    totals[序号] = (旧组合市值, 新组合市值)；factor = 两季之间的拆股比例（None 当 1 算）。"""
     k = factor or 1.0
     px_now = [r[4] / r[2] for r in rows if r[2] > 0 and r[4] > 0]
     px_prev = [r[3] / (r[1] * k) for r in rows if r[1] > 0 and r[3] > 0]
@@ -532,7 +565,7 @@ def view(data: dict, ticker: str, factor: float | None) -> dict:
         else:
             pct = _pct(psh_adj, csh)
             action = "add" if pct > 0 else "reduce" if pct < 0 else "hold"
-        prev_tot, cur_tot = m["total"]
+        prev_tot, cur_tot = totals[i]
         w_prev = pval / prev_tot * 100 if prev_tot else 0.0
         w_cur = cval / cur_tot * 100 if cur_tot else 0.0
         minor = action != "hold" and (
@@ -547,7 +580,48 @@ def view(data: dict, ticker: str, factor: float | None) -> dict:
     rank = {"new": 0, "sold": 0, "add": 1, "reduce": 1, "hold": 3}
     actions.sort(key=lambda a: (a["minor"] or a["action"] == "hold", -a["impact"],
                                 rank[a["action"]], a["manager"]))
-    buy, sell = counts["new"] + counts["add"], counts["reduce"] + counts["sold"]
+    return actions, counts
+
+
+def _buy_sell(counts: dict[str, int]) -> tuple[int, int]:
+    return counts["new"] + counts["add"], counts["reduce"] + counts["sold"]
+
+
+def _rows(table: dict, ticker: str) -> list:
+    return table.get(ticker) or table.get(ticker.replace(".", "-")) or []
+
+
+def early_view(data: dict, ticker: str, factor: float | None) -> dict | None:
+    """抢先看：已交下一季的人对这只票做了什么（和他们自己的当前季比）。不在申报期里回 None。"""
+    early = data.get("early")
+    if not early:
+        return None
+    mgrs = data["managers"]
+    totals = {i: (cur_tot, e_tot) for i, _, cur_tot, e_tot in early["managers"]}
+    rows = _rows(early["tickers"], ticker)
+    actions, counts = _actions(rows, mgrs, totals, factor)
+    buy, sell = _buy_sell(counts)
+    return {
+        "period": early["period"], "deadline": early["deadline"],
+        "filed": len(early["managers"]),
+        "holders": sum(1 for r in rows if r[2] > 0),
+        "counts": counts,
+        "summary": (summary_text(buy, sell) if rows
+                    else f"已交的 {len(early['managers'])} 家这季和上季都没有持有"),
+        "split": {"factor": factor, "checked": factor is not None},
+        "top": [a for a in actions if not a["minor"] and a["action"] != "hold"][:TOP_N],
+        "actions": actions,
+    }
+
+
+def view(data: dict, ticker: str, factor: float | None, early_factor: float | None = 1.0) -> dict:
+    """一只票的 13F 卡片。factor = 两季之间的拆股比例（None = 没查到，当 1 算并标出来）；
+    early_factor = 当前季末到下一季末的拆股比例（抢先看用）。"""
+    mgrs = data["managers"]
+    reported = sum(1 for m in mgrs if m["status"] == "ok")
+    rows = _rows(data["tickers"], ticker)
+    actions, counts = _actions(rows, mgrs, {i: tuple(m["total"]) for i, m in enumerate(mgrs)}, factor)
+    buy, sell = _buy_sell(counts)
     return {
         "ticker": ticker,
         "period": data["period"], "prev_period": data["prev_period"],
@@ -559,6 +633,7 @@ def view(data: dict, ticker: str, factor: float | None) -> dict:
         "split": {"factor": factor, "checked": factor is not None},
         "top": [a for a in actions if not a["minor"] and a["action"] != "hold"][:TOP_N],
         "actions": actions,
+        "early": early_view(data, ticker, early_factor),
     }
 
 
@@ -567,11 +642,14 @@ async def ticker_view(ticker: str, out_dir: Path | None = None, fetch_splits=Non
     if data is None:
         return None
     t = ticker.replace(".", "-")
-    factor = 1.0
+    cur = date.fromisoformat(data["period"])
+    factor = early_factor = 1.0
     if data["tickers"].get(t):
-        factor = await split_factor(t, date.fromisoformat(data["prev_period"]),
-                                    date.fromisoformat(data["period"]), fetch=fetch_splits)
-    return view(data, t, factor)
+        factor = await split_factor(t, date.fromisoformat(data["prev_period"]), cur, fetch=fetch_splits)
+    early = data.get("early")
+    if early and early["tickers"].get(t):
+        early_factor = await split_factor(t, cur, date.fromisoformat(early["period"]), fetch=fetch_splits)
+    return view(data, t, factor, early_factor)
 
 
 def main(argv: list[str] | None = None) -> int:
