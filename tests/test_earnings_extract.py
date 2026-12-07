@@ -130,7 +130,8 @@ def test_verify_keeps_good_drops_bad():
     assert clean["eps_non_gaap"] is None
     assert [g["label"] for g in clean["guidance"]] == ["营收"]
     assert clean["guidance"][0]["point"]["value"] == 65_000_000_000
-    assert clean["highlights"] == [{"label": "毛利率", "raw": "74.8", "unit": "%",
+    # 老格式（没有 scale）按 units；unit 里的 % 不是量级，照常显示
+    assert clean["highlights"] == [{"label": "毛利率", "raw": "74.8", "scale": "units", "unit": "%",
                                     "quote": "Gross margin | 74.8% | 73.4%"}]
     assert [d["field"] for d in dropped] == ["本期 non-GAAP（调整后）摊薄 EPS", "指引·EPS", "数字·编的"]
     assert clean["report_type"] == "quarterly_results" and clean["summary"] == "摘要"
@@ -547,13 +548,56 @@ def test_stated_scale_must_match():
     assert why is None and ok["value"] == 57_006e6
 
 
-def test_highlight_unit_must_be_in_quote():
-    text = "We shipped 1.2 million units this quarter."
-    clean, _ = fx.verify({"highlights": [
-        {"label": "出货", "raw": "1.2", "unit": "billion", "quote": "shipped 1.2 million units"},
-        {"label": "出货2", "raw": "1.2", "unit": "million", "quote": "shipped 1.2 million units"}]},
-        text)
-    assert [h["unit"] for h in clean["highlights"]] == ["", "million"]
+def test_highlight_scale_is_checked_and_unit_built_from_it():
+    text = ("We shipped 1.2 million vehicles this quarter. Data Center revenue was $107.6 billion.\n"
+            "Free cash flow | $43,777 | $21,341")
+    h = lambda label, raw, scale, unit, quote: {"label": label, "raw": raw, "scale": scale,
+                                                "unit": unit, "quote": quote}
+    clean, dropped = fx.verify({"highlights": [
+        h("交付", "1.2", "millions", "辆", "shipped 1.2 million vehicles"),
+        h("交付错量级", "1.2", "billions", "辆", "shipped 1.2 million vehicles"),     # 原文写的 million
+        h("数据中心", "107.6", "billions", "B", "Data Center revenue was $107.6 billion"),  # unit 里的量级不要
+        h("自由现金流", "43,777", "millions", "", "Free cash flow | $43,777 | $21,341"),   # 表格：信表头
+    ]}, text)
+    assert [(x["label"], x["unit"]) for x in clean["highlights"]] == [
+        ("交付", "M辆"), ("数据中心", "B"), ("自由现金流", "M")]
+    assert [d["field"] for d in dropped] == ["数字·交付错量级"]
+
+
+NV_SRC = ("Revenue was $115.8 billion, up 103% from a year ago. Data Center revenue was $107.6 billion, "
+          "up 110%.\nRevenue | $115,844 | $57,006\nDiluted | $2.70 | $1.30\n"
+          "Non-GAAP* | $2.68 | $2.22 | $1.27\n"
+          "Revenue is expected to be $130.0 billion, plus or minus 3%.\n"
+          "GAAP gross margin | 71.0% - 72.0%\n"
+          "NVIDIA will pay its next quarterly cash dividend of $0.25 per share on December 23, 2026.")
+NV_CLEAN = {"revenue": {"value": 115844e6}, "revenue_year_ago": {"value": 57006e6},
+            "eps_gaap": {"value": 2.70}, "eps_gaap_year_ago": {"value": 1.30},
+            "eps_non_gaap": {"value": 2.68}, "eps_non_gaap_year_ago": {"value": 1.27}}
+
+
+def test_summary_numbers_must_come_from_the_document():
+    good = ("英伟达公布2027财年第三季度业绩，营收同比增长103%，其中数据中心营收同比增长110%。"
+            "GAAP和调整后摊薄每股收益分别为2.70美元和2.68美元，同比分别增长108%和111%。"   # 108/111 是算出来的同比
+            "公司预计第四季度营收为1300亿美元（上下浮动3%），GAAP毛利率为71.0%至72.0%。"
+            "12月23日派息0.25美元。Q4 FY2027 营收 $130.0B。")
+    assert fx.check_summary(good, NV_SRC, NV_CLEAN) == []
+    assert fx.check_summary("营收1200亿美元，同比增长95%。", NV_SRC, NV_CLEAN) == ["1200亿", "95%"]
+    assert fx.check_summary("营收1158亿美元，增长103%", NV_SRC, NV_CLEAN) == []    # 1158 亿 ≈ 115.8 billion
+
+
+def test_summary_with_a_bad_number_is_dropped():
+    clean, dropped = fx.verify({"summary": "营收同比增长95%。"}, NV_SRC)
+    assert clean["summary"] == "" and dropped[-1]["field"] == "摘要" and "95%" in dropped[-1]["reason"]
+    clean, dropped = fx.verify({"summary": "营收同比增长103%，数据中心营收1076亿美元。"}, NV_SRC)
+    assert clean["summary"] == "营收同比增长103%，数据中心营收1076亿美元。" and dropped == []
+
+
+def test_prompt_asks_for_priorities_and_special_periods():
+    desc = fx.SCHEMA["properties"]["points"]["description"]
+    assert desc.index("不可比") < desc.index("靠什么") < desc.index("回购")
+    assert "例行的季度股息不写" in desc
+    assert "不可比" in fx.SYSTEM_PROMPT
+    assert "scale" in fx.SCHEMA["properties"]["highlights"]["items"]["required"]
 
 
 def test_hidden_text_is_dropped():
@@ -572,3 +616,21 @@ def test_zero_eps_estimate_still_gets_a_verdict():
                       {"taken_at": "t", "quarter": {"eps_avg": 0.0, "eps_year_ago": 0.02},
                        "next_quarter": {}})
     assert judged["eps"]["verdict"] == fx.MISS
+
+
+def test_summary_percentage_points_and_chinese_magnitudes():
+    src = ("Revenue was $10.2 billion, up 15%.\n"
+           "Gross margin | 74.8% | 73.4%\n"
+           "Operating margin expanded 120 basis points")
+    # 同一行两个百分比之差、原文写的 bps、百万 / 十亿 换算都算对
+    assert fx.check_summary("毛利率74.8%，同比提升1.4个百分点。", src, {}) == []
+    assert fx.check_summary("营业利润率提升 1.2 pp（120bps）。", src, {}) == []
+    assert fx.check_summary("营收 10,200 百万美元，即 10.2 十亿。", src, {}) == []
+    # 凑不出来的百分点差、对不上的金额照样挑出来
+    assert fx.check_summary("毛利率提升9个百分点。", src, {}) == ["9个百分点"]
+    assert fx.check_summary("营收 99 亿美元。", src, {}) == ["99亿"]
+
+
+def test_percentage_point_diffs_do_not_pair_across_lines():
+    src = "Gross margin was 74.8%\nOperating margin was 65.8%"
+    assert fx.check_summary("毛利率比营业利润率高 9 个百分点", src, {}) == ["9个百分点"]
