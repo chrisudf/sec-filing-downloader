@@ -394,7 +394,10 @@ Yahoo 这个接口不是正式开放的，条款只允许个人使用。自己�
 ## 13F 大佬动向
 
 代码在 `app/mobile_13f.py`，管理人名单在 `app/f13_managers.json`（照 Dataroma 跟踪的那批人整理，
-CIK 逐个在 EDGAR 核对过；Scion 2025 年起不再申报，没放进来）。分两半：
+另补了 5 家成长 / 科技向的：Duquesne（Druckenmiller）、Coatue、Altimeter、D1、Whale Rock；
+CIK 逐个在 EDGAR 核对过；Scion 2025 年起不再申报，没放进来。量化和多策略（Citadel、
+Millennium、Renaissance、Two Sigma）以及 Soros 这类换手快、对冲多的不放：季末快照里的加减
+多半是噪声）。分两半：
 
 - **批量**：`python -m app.mobile_13f`，每天跑一次。逐家取 SEC 的 13F-HR（当前季和上一季），
   CUSIP 经 OpenFIGI 换成代码，写 `reports/f13/latest.json`。申报按 accession 缓存在
@@ -427,7 +430,7 @@ CIK 逐个在 EDGAR 核对过；Scion 2025 年起不再申报，没放进来）�
 
 ```json
 {"ticker": "GOOG", "period": "2026-09-30", "prev_period": "2026-06-30",
- "next_deadline": "2027-02-16", "tracked": 82, "reported": 76, "holders": 41,
+ "next_deadline": "2027-02-16", "tracked": 87, "reported": 76, "holders": 41,
  "counts": {"new": 2, "add": 13, "reduce": 40, "sold": 0, "hold": 1, "minor": 9},
  "summary": "减持的家数是增持的 2.7 倍",
  "split": {"factor": 1.0, "checked": true},
