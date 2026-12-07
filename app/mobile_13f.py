@@ -210,19 +210,24 @@ def amendment_type(primary_doc: bytes) -> str | None:
     return None
 
 
+FULL_RESTATE_SHARE = 0.8  # NEW HOLDINGS 修订里出现了原有行的这么多，当整份重报
+
+
 def combine(filings: list[dict]) -> dict[str, list[float]] | None:
     """同一季的几份申报（按申报日排好）拼成一份持仓：原件打底，RESTATEMENT 整份替换，
     NEW HOLDINGS 补上原来没有的行。没有信息表的修订（只改封面）不动持仓。
 
-    NEW HOLDINGS 里原来已经有的 CUSIP 用修订的数覆盖，不往上加：不少家把整份重报标成
-    NEW HOLDINGS（First Eagle、Check Capital 2026 Q2 都是），加上去组合市值直接翻倍。"""
+    不少家把整份重报标成 NEW HOLDINGS（First Eagle、Check Capital 2026 Q2 都是），照字面相加
+    组合市值直接翻倍。所以：修订里出现了原有行的八成以上，当整份重报（整体替换，重报里
+    没有的旧行就是清掉了）；否则原有的 CUSIP 用修订的数覆盖、新的补上，都不相加。"""
     held: dict[str, list[float]] | None = None
     for f in filings:
         rows = f.get("rows")
         if rows is None:
             continue
         kind = f.get("kind")
-        if held is None or kind != "NEW HOLDINGS":
+        if (held is None or kind != "NEW HOLDINGS"
+                or len(held.keys() & rows.keys()) >= FULL_RESTATE_SHARE * len(held)):
             held = {c: list(v) for c, v in rows.items()}
         else:
             for c, v in rows.items():

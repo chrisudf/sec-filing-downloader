@@ -95,6 +95,13 @@ def test_combine_amendments():
     assert f13.combine([orig, add, cover_only]) == {"A": [10, 100], "B": [1, 10], "C": [2, 20]}
     full_restate = {"kind": "NEW HOLDINGS", "rows": {"A": [10, 100], "B": [5, 50]}}
     assert f13.combine([orig, full_restate]) == orig["rows"]
+    # 整份重报（覆盖了原有行的八成以上）里没有的旧行是清掉了，不能留着
+    big = {"kind": None, "rows": {c: [1, 10] for c in "ABCDEFGHIJ"}}
+    restate9 = {"kind": "NEW HOLDINGS", "rows": {c: [2, 20] for c in "ABCDEFGHI"}}
+    assert f13.combine([big, restate9]) == {c: [2, 20] for c in "ABCDEFGHI"}
+    # 只补几行的照常：覆盖已有、补上新的、其余不动
+    patch = {"kind": "NEW HOLDINGS", "rows": {"A": [3, 30], "Z": [4, 40]}}
+    assert f13.combine([big, patch]) == {**big["rows"], "A": [3, 30], "Z": [4, 40]}
     assert f13.combine([orig, add, restated]) == {"A": [7, 70]}
     assert f13.combine([]) is None
     # 原件不该被改到
