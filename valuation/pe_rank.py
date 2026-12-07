@@ -50,6 +50,14 @@ pe_rank_YYYY-MM-DD-manual.*，网页不读，也不会覆盖当天的整表。
   ʸ —— 外国发行人（20-F，无季度 XBRL，TSM/ASML）：TTM PE 这组的分子换成 Yahoo 季度 EPS（币种逐年
     判定：美元或本币，本币按当日汇率换美元），经 20-F 年度 EPS 逐年核对（foreign_band.py）。整条带同一来源，不与 SEC 季度数拼接；只在外国发行人
     形态启用，取数失败不换源。营业线那组仍为 n/a（Yahoo 无季度营业利润长历史）。
+  EPS 下修压力测试（三列，2026-12）—— 周期股看峰值 PE 会上当：利润在顶部时 PE 最便宜。
+    隐含下修 = 1 − 收盘 ÷ (TTM EPS × 近 3 年 P25)：现价相当于 EPS 已经下修了多少、再给历史
+    偏低的倍数（「无」= 现价高于 EPS 不变 × P25）。EPS−30/−50% 价 = TTM EPS × (1−c) × 近 3 年
+    P10——盈利真下修时高成长溢价通常一起消失，所以用 P10 不用 P25；对卖 put 是「一次正常
+    周期下行后」的参照价。营业利润最大回撤 = SEC 年报营业利润从正峰值起的最大跌幅（转亏 =
+    跌穿零），判断 30–50% 的下修对这只票现不现实（半导体真转亏过，必需消费品 10–30%）。
+    EPS 与带子同口径（一次性项还原过的行用还原后的 EPS 与 clean 带）；† 行不给。
+    带子是 trailing 口径：高成长股的 P25/P10 里仍含增长溢价，读数偏乐观。
   分位与前瞻 PE 回答的是两个问题（历史位置 vs 预期兑现后的倍数），要一起读。
 """
 import argparse
@@ -388,6 +396,8 @@ def summarize(b10, b5, last_px_date, key):
         p3 = (b5.get("recent") or {}).get("pctiles")
     lag = (last_px_date - date.fromisoformat(cur["date"])).days
     return {"pe": x, "date": cur["date"], "fresh": lag <= STALE_DAYS,
+            # 当前窗口的 TTM 每股分母（GAAP 带 = 稀释 EPS）：EPS 下修压力测试（bear_reading）要用
+            "eps": cur.get("ttm_eps"),
             "ttm_period": cur.get("ttm_period"), "days10": b10["days"],
             "thin": b10["thin_coverage"], "r10": r10, "r5": r5, "r3": r3, "p3": p3}
 
@@ -475,6 +485,90 @@ def growth_flag(row):
     if r is None or r >= HG_RANK:
         return None
     return {"growth": g, "rank": r}
+
+
+BEAR_CUTS = (0.30, 0.50)   # EPS 下修压力测试的两档
+BEAR_IMPLIED_Q = 25        # 「现价已隐含的下修」用近 3 年带的 P25 倍数
+BEAR_PRICE_Q = 10          # 下修后价格用 P10 倍数：盈利真下修时高成长溢价通常一起消失
+
+
+def op_max_drawdown(annual):
+    """年度营业利润 {期末: {"val"}} -> 历史最大回撤 {"dd", "peak", "trough"} 或 None。纯函数。
+
+    从正的峰值算起（峰值 ≤ 0 没有「回撤」可言）；dd < −1 = 跌穿零、转为营业亏损。
+    用营业利润不用净利：净利的最大回撤多半是营业线以下的一次性项（KO 2010 的 CCE 重估、
+    MO 2016 的百威英博换股、GOOG 2017 的税改），不代表业务本身会跌多深。"""
+    peak = pk = None
+    best = None
+    for end, r in sorted(annual.items()):
+        v = r["val"]
+        if peak is None or v > peak:
+            peak, pk = v, end
+        elif peak > 0:
+            dd = v / peak - 1
+            if best is None or dd < best["dd"]:
+                best = {"dd": dd, "peak": pk, "trough": end}
+    return best if best and best["dd"] < 0 else None
+
+
+def bear_reading(row):
+    """EPS 下修压力测试 -> dict 或 None。纯函数。
+
+    implied_cut = 1 − 收盘 ÷ (TTM EPS × 近 3 年 P25)：现价相当于 EPS 下修了多少、再给历史
+    偏低的倍数。≤ 0 = 现价比「EPS 不变 × P25」还高，没有反映任何下修。
+    px[c] = TTM EPS × (1 − c) × 近 3 年 P10：EPS 下修 c 后、倍数也落到历史低位时的价格。
+    EPS 与带子同口径：一次性项还原过的行用还原后的 EPS 和 clean 带；† 行（当前窗口被剔、
+    没还原）不给——旧窗口的 EPS 配今天的价格没有意义。"""
+    m = row.get("gaap") or {}
+    close = row.get("close")
+    if "err" in m or not close:
+        return None
+    ot = m.get("onetime")
+    if ot:
+        p3 = (ot.get("clean") or {}).get("p3")
+        if not ot.get("pe"):
+            return None
+        if str(ot.get("asof")) == str(row.get("px_date")):
+            eps = close / ot["pe"]
+        elif m.get("fresh") and m.get("eps") and ot.get("ratio"):
+            # 当前窗口还原（带子末点与收盘差几天）：同一扇窗口的 EPS 按同一比例还原。
+            # † 行退回旧窗口还原的不给——旧窗口 EPS 配今天的价格没有意义（#79 评审）
+            eps = m["eps"] / ot["ratio"]
+        else:
+            return None
+    else:
+        if not m.get("fresh") or not m.get("pe"):
+            return None
+        p3 = m.get("p3")
+        eps = m.get("eps") or close / m["pe"]
+    if not p3 or eps <= 0:
+        return None
+    q = lambda k: p3.get(k, p3.get(str(k)))        # 读回来的 JSON 键是字符串
+    lo, mid = q(BEAR_PRICE_Q), q(BEAR_IMPLIED_Q)
+    if not lo or not mid:
+        return None
+    return {"eps": eps, "p_lo": lo, "p_mid": mid,
+            "implied_cut": 1 - close / (eps * mid),
+            "px": {str(c): eps * (1 - c) * lo for c in BEAR_CUTS}}
+
+
+def _cut_txt(v):
+    return f"−{v * 100:.0f}%" if v > 0 else "无"
+
+
+def _bear_cells(row):
+    b, d = row.get("bear"), row.get("op_dd")
+    if not b:
+        cells = ["—", "—"]
+    else:
+        cells = [_cut_txt(b["implied_cut"]),
+                 "/".join(f"{b['px'][str(c)]:.0f}" for c in BEAR_CUTS)]
+    if not d:
+        cells.append("—")
+    else:
+        cells.append(("转亏" if d["dd"] < -1 else f"−{-d['dd'] * 100:.0f}%")
+                     + f"({d['peak'][:4]}→{d['trough'][:4]})")
+    return cells
 
 
 def growth_note(hg):
@@ -592,6 +686,11 @@ def collect(t, kind, email):
         rev = {k: (v / x["fx_now"] if k in ("eps", "eps_30d") and v is not None else v)
                for k, v in rev.items()}
     apply_revisions(row, rev)
+    try:
+        row["op_dd"] = op_max_drawdown(pb.op_income_rows(inputs["facts"])[0])
+    except Exception:                       # 压力测试是附加列，取不到不拖累整行
+        row["op_dd"] = None
+    row["bear"] = bear_reading(row)
     hg = growth_flag(row)
     if hg:
         row["fwd"]["hg_low"] = hg
@@ -686,7 +785,7 @@ def _ps_cell(m):
 
 HEADER = ["票", "收盘", "TTM PE", "10y", "5y", "3y", "3y P10/50/90", "营业线 PE",
           "未来12个月 PE", "下财年 PE", "下财年区间", "EPS 增速", "下财年修正(30天)", "下财年",
-          "P/S", "Yahoo tPE"]
+          "P/S", "Yahoo tPE", "隐含下修", "EPS−30/−50% 价", "营业利润最大回撤"]
 
 
 INTRADAY_NOTE = "⚠ 运行时美股在盘中：「收盘」列是盘中价，分位与前瞻 PE 随之浮动"
@@ -721,6 +820,10 @@ def render(rows, asof, intraday=False):
           "（亏损股报绝对值），只做展示、未经回测；"
           f"↓ = 分母在被下修（下调 ≥{REV_MIN_DOWN} 家且多于上调、一致预期下降，两个都要）；"
           "Yahoo tPE = Yahoo 的 GAAP TTM PE，只做对账（和 TTM 原值差很多 = 有一次性项）；"
+          f"隐含下修 = 1 − 收盘 ÷ (TTM EPS × 近 3 年 P{BEAR_IMPLIED_Q})，现价相当于 EPS 已下修多少"
+          f"（无 = 现价高于 EPS 不变 × P{BEAR_IMPLIED_Q}）；EPS−30/−50% 价 = TTM EPS × (1−30%/50%) × 近 3 年 "
+          f"P{BEAR_PRICE_Q}；营业利润最大回撤 = SEC 年报营业利润从峰值的最大跌幅（转亏 = 跌穿零；SEC 没有年度营业利润序列时为 —），"
+          "用来判断 30–50% 的下修对这只票现不现实；"
           "ʸ = 外国发行人（20-F 无季度 XBRL），TTM 分子为 Yahoo 季度 EPS（币种逐年判定）、经 20-F 年度数核对。"
           "口径细节见 valuation/pe_rank.py 文件头。", ""]
     if intraday:
@@ -735,7 +838,8 @@ def render(rows, asof, intraday=False):
         md.append("| " + " | ".join(
             [t, f"{r['close']:.2f}"] + _hg(_band_cells(r["gaap"]), r) + [_op_cell(r)]
             + _fwd_cells(r.get("fwd")) + [revision_cell(r.get("rev")), r["fy_labels"][1],
-                                          _ps_cell(r.get("ps")), _f(yh.get("tpe"))]) + " |")
+                                          _ps_cell(r.get("ps")), _f(yh.get("tpe"))]
+            + _bear_cells(r)) + " |")
         for lbl, m in (("TTM", r["gaap"]), ("营业线", r["op"])):
             if "err" in m:
                 notes.append(f"{t} {lbl}: {m['err']}")
@@ -783,6 +887,12 @@ def csv_rows(rows):
         rec["fy1_label"], rec["fy2_label"] = labels
         yh = r.get("yh") or {}
         rec["yahoo_tpe"] = yh.get("tpe")
+        b, d = r.get("bear") or {}, r.get("op_dd") or {}
+        rec["bear_implied_cut"] = b.get("implied_cut")
+        for c in BEAR_CUTS:
+            rec[f"bear_px_{c * 100:.0f}"] = (b.get("px") or {}).get(str(c))
+        rec["op_max_dd"], rec["op_dd_peak"], rec["op_dd_trough"] = (
+            d.get("dd"), d.get("peak"), d.get("trough"))
         out.append(rec)
     return out
 

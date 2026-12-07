@@ -87,6 +87,8 @@ const GROUPS = [
   ["前瞻 · 一致预期", 6, "收盘 ÷ yfinance 分析师一致预期 EPS（通常是调整后口径，与 GAAP 不同）"],
   ["P/S", 1, "市值 ÷ 过去四个季度营收（SEC XBRL）。亏损股 PE 全空时主要看它；10/5/3 年分位在悬停里"],
   ["Yahoo", 1, "Yahoo 自己的 trailingPE（GAAP TTM，一次性项全在里面），供和左边 TTM 原值对账"],
+  ["EPS 下修压力测试", 3, "周期股看峰值 PE 会上当：利润在顶部时 PE 最便宜。这组问的是「盈利掉下来、"
+    + "倍数也回到历史低位时值多少」。带子是 trailing 口径，高成长股的 P25/P10 仍含增长溢价，读数偏乐观"],
 ];
 const winTitle = (n) => `当前 PE 在近 ${n} 年有效交易日里的分位。P7 = 约 7% 的日子 PE 比现在低`;
 const P3_TITLE = "近 3 年的 PE 分布：10% 的交易日低于第一个数，一半低于中间数（中位数），"
@@ -107,8 +109,14 @@ const SUBS = [...BAND_SUBS,
               ["下财年止"],
               ["P/S", "市值 ÷ TTM 营收"],
               ["tPE", "Yahoo 的 trailingPE = 现价 ÷ Yahoo 的 GAAP TTM EPS。和左边 TTM 原值（悬停 ⚠ 可见）"
-                + "差很多，说明 TTM 里有一次性项，比如 GOOG 17.5 含 2026 上半年的持股重估收益"]];
-const GSTART = new Set([0, 5, 6, 12, 13]);     // 每组第一列画左边线
+                + "差很多，说明 TTM 里有一次性项，比如 GOOG 17.5 含 2026 上半年的持股重估收益"],
+              ["隐含下修", "1 − 收盘 ÷ (TTM EPS × 近 3 年 P25)：现价相当于 EPS 已经下修了多少、"
+                + "再给历史偏低的倍数。「无」= 现价比 EPS 不变 × P25 还高"],
+              ["EPS −30% / −50%", "TTM EPS × (1−30%) 或 (1−50%) × 近 3 年 P10：盈利下修、倍数也落到"
+                + "历史低位时的价格。卖 put 时拿行权价和它比"],
+              ["营业利润最大回撤", "SEC 年报营业利润从峰值起的最大跌幅（转亏 = 跌穿零）。"
+                + "用来判断 30–50% 的下修对这只票现不现实"]];
+const GSTART = new Set([0, 5, 6, 12, 13, 14]);     // 每组第一列画左边线
 
 function head() {
   const r1 = el("tr", {}, el("th", { text: "票", cls: "tk", attrs: { rowspan: 2 } }),
@@ -246,6 +254,35 @@ function fwdCells(fw, labels, rv) {
           growth, rev, el("td", { text: (labels && labels[1]) || "—" })];
 }
 
+// EPS 下修压力测试三格（pe_rank.bear_reading / op_max_drawdown）；旧 json 没有这两项 -> —
+function bearCells(r) {
+  const b = r.bear, d = r.op_dd;
+  const na = (why) => el("td", { text: "—", cls: "na", title: why });
+  const cells = [];
+  if (!b) {
+    const why = "缺 TTM EPS 或近 3 年带（† 行 / 亏损 / 样本不足 / 旧结果没有这一项）";
+    cells.push(na(why), na(why));
+  } else {
+    const c = b.implied_cut;
+    cells.push(el("td", {
+      text: c > 0 ? `−${Math.round(c * 100)}%` : "无",
+      title: `TTM EPS ${b.eps.toFixed(2)} × 近 3 年 P25 ${b.p_mid.toFixed(1)}x = `
+             + `${(b.eps * b.p_mid).toFixed(2)}；现价相当于 EPS ${c > 0 ? `下修 ${Math.round(c * 100)}%` : "不变甚至更高"}` }));
+    const px30 = b.px["0.3"], px50 = b.px["0.5"];
+    cells.push(el("td", {
+      text: `${Math.round(px30)} / ${Math.round(px50)}`,
+      title: `TTM EPS ${b.eps.toFixed(2)} × 0.7 / 0.5 × 近 3 年 P10 ${b.p_lo.toFixed(1)}x` }));
+  }
+  if (!d) cells.push(na("SEC 没有年度营业利润序列（IFRS 外国发行人）、不足两年或从未回撤"));
+  else {
+    cells.push(el("td", {
+      text: d.dd < -1 ? "转亏" : `−${Math.round(-d.dd * 100)}%`,
+      title: `${d.peak} 财年峰值 → ${d.trough} 财年：−${Math.round(-d.dd * 100)}%`
+             + (d.dd < -1 ? "（跌穿零，营业亏损）" : "") }));
+  }
+  return cells;
+}
+
 function bodyRow(r) {
   const tk = el("td", { cls: "tk" }, el("a", {
     text: r.ticker + " ", title: "在新标签页打开财务图表",
@@ -260,7 +297,7 @@ function bodyRow(r) {
   // 分组左边线按组画、不按列序号：一次性项那组会把三格合并成一格，序号就错位了
   const groups = [bandCells(r.gaap, (r.fwd || {}).hg_low), [opCell(r)],
                   fwdCells(r.fwd, r.fy_labels, r.rev), [psCell(r.ps)],
-                  [el("td", { text: fmtNum(yh.tpe) })]];
+                  [el("td", { text: fmtNum(yh.tpe) })], bearCells(r)];
   groups.forEach((g) => g[0].classList.add("gstart"));
   return el("tr", {}, tk, el("td", { text: r.close == null ? "—" : r.close.toFixed(2) }),
             ...groups.flat());
@@ -271,6 +308,10 @@ function bodyRow(r) {
 function sortKey(r, path) {
   const [grp, k] = path.split(".");
   // 疑含一次性项的 GAAP 分位按还原口径排（与表格显示的一致）
+  if (grp === "bear" || grp === "op_dd") {
+    const v = (r[grp] || {})[k];
+    return v == null ? [1, 0] : [0, v];
+  }
   const ot = grp === "gaap" && (r.gaap || {}).onetime;
   const v = ot ? (ot.clean || {})[k] : (r[grp] || {})[k];
   return v == null ? [1, 0] : [0, v];

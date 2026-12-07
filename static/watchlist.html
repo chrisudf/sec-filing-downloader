@@ -114,6 +114,8 @@
       <option value="fwd.ntm_pe">未来 12 个月 PE</option>
       <option value="fwd.fy2_pe">下财年 PE</option>
       <option value="fwd.growth">EPS 增速</option>
+      <option value="bear.implied_cut">隐含 EPS 下修（大的在后）</option>
+      <option value="op_dd.dd">营业利润最大回撤（深的在前）</option>
       <option value="ps.r10">P/S 10 年分位</option>
     </select>
     <button class="go" id="refresh">刷新</button>
@@ -158,6 +160,7 @@
           <li><b>近3年 P10 / P50 / P90</b>：把近 3 年每个交易日的 PE 从低到高排——10% 的日子低于 P10，一半低于 P50（中位数），90% 低于 P90。例：NVDA 33 / 51 / 73 = 近 3 年一半时间 PE 低于 51x，只有 10% 的时间低于 33x。</li>
           <li><b>本财年 / 下财年 PE</b>：收盘 ÷ yfinance 一致预期（分析师口径，通常是调整后）。Yahoo 的 forwardPE 就是「下财年」这一列，不是未来 12 个月——错位财年（NVDA）会领先约 16 个月。</li>
           <li><b>下财年修正</b>：近 30 天上调 / 下调下财年 EPS 预期的分析师家数（Yahoo eps_revisions），加一致预期较 30 天前的变动；亏损股报绝对值（−0.09→−0.07 是减亏，算百分比方向会反）。下财年 PE 格打 <span class="mark">↓</span> 要家数和幅度同时朝下：下调 ≥5 家且多于上调，并且一致预期确实下降——只看家数会误标（TSLA ↑1/↓4 但一致预期 +1.1%，RKLB ↑2/↓6 但亏损在收窄）。只做展示，未经回测；快照在 watchlist-scanner 那边存。</li>
+          <li><b>EPS 下修压力测试</b>：周期股看峰值 PE 会上当——利润在顶部时 PE 看起来最便宜。<b>隐含下修</b> = 1 − 收盘 ÷ (TTM EPS × 近 3 年 P25)：现价相当于 EPS 已经下修了多少、再给历史偏低的倍数；「无」= 现价比 EPS 不变 × P25 还高，没有给任何下修留余地。<b>EPS −30% / −50%</b> = TTM EPS 下修 30% 或 50% 后 × 近 3 年 P10：盈利真下修时高成长溢价通常一起消失，所以用 P10；卖 put 时拿行权价和它比，在它下面 = 一次正常周期下行也还有垫子。<b>营业利润最大回撤</b> = SEC 年报营业利润从峰值起的最大跌幅（转亏 = 跌穿零），判断 30–50% 对这只票现不现实：半导体真转亏过，必需消费品多在 10–30%。EPS 与带子同口径（标 ⚠ 的行用还原后的 EPS 和还原带），† 行不给。带子是 trailing 口径，高成长股的 P25/P10 里仍含增长溢价，读数偏乐观。只做参照，未经回测。</li>
         </ul>
       </details>
     </div>
