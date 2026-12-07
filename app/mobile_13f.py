@@ -296,8 +296,15 @@ async def manager_holdings(sec: _Sec, cik: int, cur: date, prev: date, cache: Pa
         lst = sorted(by_period.get(q.isoformat(), []), key=lambda x: (x[0], x[2] != "13F-HR", x[1]))
         if not lst:
             continue
-        filings = [await _filing(sec, cik, acc, form, cache) for _, acc, form in lst]
-        out[key] = combine(filings)
+        try:
+            filings = [await _filing(sec, cik, acc, form, cache) for _, acc, form in lst]
+            out[key] = combine(filings)
+        except Exception:
+            if key != "early":
+                raise
+            # 抢先看取不到只少这一家的抢先看，不能连累主表：当没交处理
+            log.warning("13F：CIK %s 的 %s 抢先看申报取数失败，跳过", cik, q, exc_info=True)
+            continue
         if key in ("cur", "early"):
             out["filed" if key == "cur" else "early_filed"] = lst[0][0]
     return out

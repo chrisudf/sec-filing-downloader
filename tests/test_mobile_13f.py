@@ -462,6 +462,16 @@ def test_manager_holdings_reads_early_quarter_and_respects_today(tmp_path):
     h = asyncio.run(f13.manager_holdings(_FakeSec(routes), 7, cur, prev, tmp_path / "f",
                                          early=early, today=date(2027, 1, 10)))
     assert h["early"] is None and h["early_filed"] is None and h["cur"] is not None
+    # 抢先看那份取数失败：只丢抢先看，主表照常；主表那份失败照样抛
+    broken = {k: v for k, v in routes.items() if not k.startswith(base + "e1/")}
+    h = asyncio.run(f13.manager_holdings(_FakeSec(broken), 7, cur, prev, tmp_path / "g",
+                                         early=early, today=date(2027, 2, 1)))
+    assert h["early"] is None and h["early_filed"] is None
+    assert h["cur"] == {"AAA000001": [20, 200]} and h["prev"] == {"AAA000001": [10, 100]}
+    broken = {k: v for k, v in routes.items() if not k.startswith(base + "c1/")}
+    with pytest.raises(KeyError):
+        asyncio.run(f13.manager_holdings(_FakeSec(broken), 7, cur, prev, tmp_path / "h",
+                                         early=early, today=date(2027, 2, 1)))
 
 
 def _early_data():
