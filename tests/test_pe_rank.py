@@ -742,6 +742,9 @@ def test_op_max_drawdown_peak_to_trough():
     assert d == {"dd": 60 / 120 - 1, "peak": "2011-12-31", "trough": "2013-12-31"}
     # 跌穿零 = 转亏，dd < −1
     assert pr.op_max_drawdown(_ann(100, -12))["dd"] == pytest.approx(-1.12)
+    # 正好跌到零 = −100%，不是转亏（#79 评审）
+    zero = {"bear": None, "op_dd": pr.op_max_drawdown(_ann(100, 0))}
+    assert zero["op_dd"]["dd"] == -1 and pr._bear_cells(zero)[2] == "−100%(2010→2011)"
     # 一路上涨、负的起点之后才有正峰值：没有回撤
     assert pr.op_max_drawdown(_ann(-5, 10, 20, 30)) is None
     assert pr.op_max_drawdown({}) is None
@@ -780,10 +783,11 @@ def test_bear_reading_uses_restored_eps_and_clean_band():
     r = _bear_row(onetime={"pe": 25.0, "asof": TODAY.isoformat(), "ratio": 1.25, "clean": clean})
     b = pr.bear_reading(r)
     assert b["eps"] == pytest.approx(4.0) and b["p_mid"] == 36.0 and b["p_lo"] == 30.0
-    # 还原的是旧点（† 行退回旧窗口）：同一扇窗口的 EPS 按同一比例还原
-    r = _bear_row(fresh=False, onetime={"pe": 25.0, "asof": "2026-01-02", "ratio": 1.25,
-                                        "clean": clean})
-    assert pr.bear_reading(r)["eps"] == pytest.approx(5.0 / 1.25)
+    # 当前窗口（fresh），带子末点不是收盘那天：同一扇窗口的 EPS 按同一比例还原
+    old = {"pe": 25.0, "asof": "2026-01-02", "ratio": 1.25, "clean": clean}
+    assert pr.bear_reading(_bear_row(onetime=old))["eps"] == pytest.approx(5.0 / 1.25)
+    # † 行退回旧窗口还原：旧窗口 EPS 配今天的价格，不给（#79 评审）
+    assert pr.bear_reading(_bear_row(fresh=False, onetime=old)) is None
     # 还原后亏损：不给
     r = _bear_row(onetime={"pe": None, "asof": TODAY.isoformat(), "ratio": None, "clean": {}})
     assert pr.bear_reading(r) is None

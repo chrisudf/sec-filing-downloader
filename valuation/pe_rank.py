@@ -530,8 +530,10 @@ def bear_reading(row):
             return None
         if str(ot.get("asof")) == str(row.get("px_date")):
             eps = close / ot["pe"]
-        elif m.get("eps") and ot.get("ratio"):
-            eps = m["eps"] / ot["ratio"]          # 还原的是旧点：同一扇窗口的 EPS 按同一比例还原
+        elif m.get("fresh") and m.get("eps") and ot.get("ratio"):
+            # 当前窗口还原（带子末点与收盘差几天）：同一扇窗口的 EPS 按同一比例还原。
+            # † 行退回旧窗口还原的不给——旧窗口 EPS 配今天的价格没有意义（#79 评审）
+            eps = m["eps"] / ot["ratio"]
         else:
             return None
     else:
@@ -564,7 +566,7 @@ def _bear_cells(row):
     if not d:
         cells.append("—")
     else:
-        cells.append(("转亏" if d["dd"] <= -1 else f"−{-d['dd'] * 100:.0f}%")
+        cells.append(("转亏" if d["dd"] < -1 else f"−{-d['dd'] * 100:.0f}%")
                      + f"({d['peak'][:4]}→{d['trough'][:4]})")
     return cells
 
@@ -820,7 +822,7 @@ def render(rows, asof, intraday=False):
           "Yahoo tPE = Yahoo 的 GAAP TTM PE，只做对账（和 TTM 原值差很多 = 有一次性项）；"
           f"隐含下修 = 1 − 收盘 ÷ (TTM EPS × 近 3 年 P{BEAR_IMPLIED_Q})，现价相当于 EPS 已下修多少"
           f"（无 = 现价高于 EPS 不变 × P{BEAR_IMPLIED_Q}）；EPS−30/−50% 价 = TTM EPS × (1−30%/50%) × 近 3 年 "
-          f"P{BEAR_PRICE_Q}；营业利润最大回撤 = SEC 年报营业利润从峰值的最大跌幅（转亏 = 跌穿零），"
+          f"P{BEAR_PRICE_Q}；营业利润最大回撤 = SEC 年报营业利润从峰值的最大跌幅（转亏 = 跌穿零；SEC 没有年度营业利润序列时为 —），"
           "用来判断 30–50% 的下修对这只票现不现实；"
           "ʸ = 外国发行人（20-F 无季度 XBRL），TTM 分子为 Yahoo 季度 EPS（币种逐年判定）、经 20-F 年度数核对。"
           "口径细节见 valuation/pe_rank.py 文件头。", ""]
