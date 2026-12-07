@@ -273,12 +273,12 @@ function bearCells(r) {
       text: `${Math.round(px30)} / ${Math.round(px50)}`,
       title: `TTM EPS ${b.eps.toFixed(2)} × 0.7 / 0.5 × 近 3 年 P10 ${b.p_lo.toFixed(1)}x` }));
   }
-  if (!d) cells.push(na("SEC 没有年度营业利润序列（IFRS 外国发行人）、不足两年或从未回撤"));
+  if (!d) cells.push(na("SEC 没有年度营业利润、不足两年或从未回撤"));
   else {
     cells.push(el("td", {
-      text: d.dd < -1 ? "转亏" : `−${Math.round(-d.dd * 100)}%`,
+      text: `−${Math.round(-d.dd * 100)}%${d.dd < -1 ? " 转亏" : ""}`,
       title: `${d.peak} 财年峰值 → ${d.trough} 财年：−${Math.round(-d.dd * 100)}%`
-             + (d.dd < -1 ? "（跌穿零，营业亏损）" : "") }));
+             + (d.dd < -1 ? `（跌穿零：谷底营业亏损约为峰值的 ${Math.round((-d.dd - 1) * 100)}%）` : "") }));
   }
   return cells;
 }

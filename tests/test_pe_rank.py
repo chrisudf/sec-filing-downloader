@@ -801,7 +801,7 @@ def test_bear_columns_in_table_and_csv():
     lines = [ln for ln in text.splitlines() if ln.startswith("| ")]
     assert all(ln.count("|") == len(pr.HEADER) + 1 for ln in lines)
     nv = [ln for ln in lines if ln.startswith("| NVDA ")][0]
-    assert nv.endswith("| −50% | 52/38 | 转亏(2008→2010) |")
+    assert nv.endswith("| −50% | 52/38 | −112% 转亏(2008→2010) |")
     ko = [ln for ln in lines if ln.startswith("| KO ")][0]
     assert ko.endswith("| — | — | — |")                            # 旧结果没有这两项
     assert pr._bear_cells({"bear": pr.bear_reading(_bear_row()),
@@ -814,3 +814,47 @@ def test_bear_columns_in_table_and_csv():
     assert recs[0]["op_max_dd"] == -1.12 and recs[0]["op_dd_trough"] == "2010-01-31"
     # 整份 payload 仍是严格 JSON
     json.loads(json.dumps(pr._jsonable(r), allow_nan=False))
+
+
+def _fy(vals, unit, tag="ProfitLossFromOperatingActivities"):
+    ents = [{"start": f"{y}-01-01", "end": f"{y}-12-31", "fp": "FY", "form": "20-F",
+             "filed": f"{y + 1}-02-15", "val": v} for y, v in vals]
+    return {tag: {"units": {unit: ents}}}
+
+
+def test_op_dd_foreign_issuer_any_currency():
+    """20-F 外国发行人：营业利润是欧元 / 新台币、IFRS 标签——pe_band.op_income_rows 只认美元
+    取不到，回撤是比值、与币种无关，退到按单一币种直接取（ASML 2007→2009 实测 −120%）。"""
+    eur = _fy([(2007, 814.7), (2008, 600.0), (2009, -163.1), (2010, 1300.0)], "EUR")
+    d = pr.op_max_drawdown(pr.op_annual_for_dd({"facts": eur, "facts_alt": {}}))
+    assert d["dd"] == pytest.approx(-163.1 / 814.7 - 1) and d["trough"] == "2009-12-31"
+    # 另一套 taxonomy 里才有（facts 是空桩）也能取到
+    d2 = pr.op_annual_for_dd({"facts": {}, "facts_alt": _fy([(2022, 11.2), (2023, 9.2)], "TWD",
+                                                            tag="OperatingIncomeLoss")})
+    assert len(d2) == 2
+    # 两个币种并存（换过申报币种）：取年度行多的那个，不混在一条序列里
+    mixed = _fy([(2007, 1.0), (2008, 2.0), (2009, 3.0)], "EUR")
+    mixed["ProfitLossFromOperatingActivities"]["units"]["USD"] = (
+        _fy([(2010, 900.0)], "USD")["ProfitLossFromOperatingActivities"]["units"]["USD"])
+    assert set(pr.op_annual_for_dd({"facts": mixed})) == {f"{y}-12-31" for y in (2007, 2008, 2009)}
+    assert pr.op_annual_for_dd({"facts": {}}) == {}
+
+
+def test_bear_cell_shows_magnitude_with_loss_mark():
+    deep = {"bear": None, "op_dd": {"dd": -1.2, "peak": "2007-12-31", "trough": "2009-12-31"}}
+    assert pr._bear_cells(deep)[2] == "−120% 转亏(2007→2009)"
+
+
+def test_op_dd_merges_taxonomies_and_breaks_ties_stably():
+    """#80 评审：换过准则的发行人历史分在 facts / facts_alt 两边，同币种要合并；
+    行数并列时选择要稳定（美元优先、再按币种代码），不随 set 遍历顺序变。"""
+    early = _fy([(2007, 800.0), (2008, 100.0)], "JPY", tag="OperatingIncomeLoss")
+    late = _fy([(2009, -50.0), (2010, 900.0)], "JPY")
+    rows = pr.op_annual_for_dd({"facts": late, "facts_alt": early})
+    assert len(rows) == 4
+    assert pr.op_max_drawdown(rows)["dd"] == pytest.approx(-50 / 800 - 1)
+    tie = _fy([(2007, 1.0), (2008, 2.0)], "EUR")
+    tie["ProfitLossFromOperatingActivities"]["units"]["CHF"] = (
+        _fy([(2007, 5.0), (2008, 1.0)], "CHF")["ProfitLossFromOperatingActivities"]["units"]["CHF"])
+    picks = {pr.op_annual_for_dd({"facts": tie})["2008-12-31"]["val"] for _ in range(5)}
+    assert picks == {2.0}                      # EUR > CHF（按币种代码），每次都一样
