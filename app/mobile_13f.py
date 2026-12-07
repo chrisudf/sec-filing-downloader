@@ -212,7 +212,10 @@ def amendment_type(primary_doc: bytes) -> str | None:
 
 def combine(filings: list[dict]) -> dict[str, list[float]] | None:
     """同一季的几份申报（按申报日排好）拼成一份持仓：原件打底，RESTATEMENT 整份替换，
-    NEW HOLDINGS 往上加。没有信息表的修订（只改封面）不动持仓。"""
+    NEW HOLDINGS 补上原来没有的行。没有信息表的修订（只改封面）不动持仓。
+
+    NEW HOLDINGS 里原来已经有的 CUSIP 用修订的数覆盖，不往上加：不少家把整份重报标成
+    NEW HOLDINGS（First Eagle、Check Capital 2026 Q2 都是），加上去组合市值直接翻倍。"""
     held: dict[str, list[float]] | None = None
     for f in filings:
         rows = f.get("rows")
@@ -222,10 +225,8 @@ def combine(filings: list[dict]) -> dict[str, list[float]] | None:
         if held is None or kind != "NEW HOLDINGS":
             held = {c: list(v) for c, v in rows.items()}
         else:
-            for c, (sh, val) in rows.items():
-                row = held.setdefault(c, [0.0, 0.0])
-                row[0] += sh
-                row[1] += val
+            for c, v in rows.items():
+                held[c] = list(v)
     return held
 
 

@@ -91,7 +91,10 @@ def test_combine_amendments():
     add = {"kind": "NEW HOLDINGS", "rows": {"B": [1, 10], "C": [2, 20]}}
     cover_only = {"kind": "RESTATEMENT", "rows": None}
     restated = {"kind": "RESTATEMENT", "rows": {"A": [7, 70]}}
-    assert f13.combine([orig, add, cover_only]) == {"A": [10, 100], "B": [6, 60], "C": [2, 20]}
+    # B 原来就有：修订的数覆盖，不相加（整份重报被标成 NEW HOLDINGS 时不会翻倍）
+    assert f13.combine([orig, add, cover_only]) == {"A": [10, 100], "B": [1, 10], "C": [2, 20]}
+    full_restate = {"kind": "NEW HOLDINGS", "rows": {"A": [10, 100], "B": [5, 50]}}
+    assert f13.combine([orig, full_restate]) == orig["rows"]
     assert f13.combine([orig, add, restated]) == {"A": [7, 70]}
     assert f13.combine([]) is None
     # 原件不该被改到
