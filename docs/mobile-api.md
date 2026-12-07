@@ -719,6 +719,20 @@ Note 15 实测；开了自启动、省电不限制、在最近任务里锁住都
 密钥是 Firebase 控制台「项目设置 → 服务账号」生成的 JSON，**不进仓库、不进镜像**：
 放在 droplet 的 `deploy/secrets/fcm.json`（`chmod 600`），compose 只读挂到容器的 `/secrets`。
 
+## 介绍页、隐私政策和删除账号说明
+
+代码在 `app/mobile_legal.py`，三个静态页面，不用登录：
+
+| 路径 | 用在哪 |
+|---|---|
+| `/api/m/legal` | 介绍页，带联系方式。Google 登录同意屏幕的「首页」；App Store 的 Support URL 也可以填它 |
+| `/api/m/legal/privacy` | 隐私政策。Google 同意屏幕、App Store、Google Play 都要这个链接；app 的登录页和设置 → 关于也链到它 |
+| `/api/m/legal/delete` | 怎么删除账号和数据。Google Play「数据安全」表单要一个不装 app 也打得开的删号说明 |
+
+页面上写了什么就得做到什么：改了 `mobile_store` 里删号删哪些表、备份留多久、接了新的第三方服务，要同步改这里
+（`UPDATED` 也改）。删除账号说明里「管理员核对后 30 天内删除」是对用户的承诺，管理员在 app 的管理页里删。
+加了 Sign in with Apple 以后，隐私政策的「我们存什么」「交给谁处理」要补上 Apple 那一条。
+
 ## 不往外给的东西
 
 scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `optflow`、市场状态里的
@@ -755,6 +769,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_CORS_ORIGINS` | 空 | 逗号分隔的来源。只有用浏览器调试 app 的网页版时才需要 |
 | `MOBILE_SCANNER_KEY` | 空（不启用） | watchlist-scanner 来取「别的用户加的票」用的密钥 |
 | `MOBILE_LOGO_URL` | 一个公开的免费地址 | 图标上游的地址模板，`{ticker}` 换成代码。设成空 = 不给图标 |
+| `MOBILE_CONTACT_EMAIL` | 空 | 介绍页、隐私政策、删除账号说明里的联系邮箱。不设就写「联系邀请你使用的管理员」。上架前要设（见「介绍页、隐私政策和删除账号说明」） |
 | `MOBILE_STREAM` | `1` | 设成 `0` 关掉推送报价（`/api/m/stream` 一连上就以 4403 断开，app 退回轮询） |
 | `MOBILE_STREAM_SOURCE` | `yahoo` | 推送报价的上游：`yahoo` 或 `finnhub` |
 | `FINNHUB_TOKEN` | 空 | `MOBILE_STREAM_SOURCE=finnhub` 时必填；放 `.env`，不进仓库 |
