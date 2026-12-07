@@ -8,6 +8,10 @@ yfinance>=0.2
 beautifulsoup4>=4.12
 lxml>=5.0
 pillow>=10.0
+# 财报速看调大模型用（app/llm.py）。用到哪家才 import 哪家；自己起的开源模型和别的
+# OpenAI 兼容服务也走 openai 这个包
+anthropic>=2.17
+openai>=3.65
 
 # 测试专用（护栏用例 pytest tests/，运行时不需要）
 pytest>=8.0

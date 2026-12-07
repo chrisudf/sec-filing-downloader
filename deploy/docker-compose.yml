@@ -14,6 +14,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env                       # SEC_EMAIL=...（gitignore，不进镜像）
+                                   # 财报速看的模型 key 也放这里：ANTHROPIC_API_KEY / OPENAI_API_KEY /
+                                   # LLM_API_KEY（docs/mobile-api.md「财报速看 · 用哪家模型」）
     environment:
       SEC_DISABLE_VALUATION: "1"   # 估值判断层要本机 claude CLI，线上跑不了
       SEC_MAX_FILES: "10"          # zip 在内存里打，1GB 机器扛不住 60 份
@@ -25,6 +27,9 @@ services:
       # 安卓推送直发 Firebase 用的服务账号密钥（docs/mobile-api.md「安卓直发」）。
       # 文件不存在就不直发、全走 Expo
       FCM_SERVICE_ACCOUNT: /secrets/fcm.json
+      # 财报速看（docs/mobile-api.md「财报速看」）：默认不开。买好 key、在 .env 里配好模型以后
+      # 把下面这行的注释去掉；先用 MOBILE_EARNINGS_TICKERS 只盯两三只票试几天
+      # MOBILE_EARNINGS: "1"
     volumes:
       - jobs:/app/jobs             # insider / segments 磁盘缓存
       - reports:/app/reports       # pe_rank 结果（watchlist 页读最近一份）

@@ -20,7 +20,7 @@
                                         （不是用户 token，是 MOBILE_SCANNER_KEY）
     GET    /api/m/me/notify             推送：服务器开没开、我登记了几台设备、各类别的开关
     PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..,
-                                        "zone_live": ..}
+                                        "zone_live": .., "brief": ..}
                                         和静音时段 {"quiet": {"start": "22:00", "end": "07:30", "tz": ".."} | null}
     GET    /api/m/me/alerts             价格提醒 -> {"alerts": [{"id", "ticker", "kind", "price", "created",
                                         "triggered_at"}], "max", "server_enabled"}
@@ -35,6 +35,7 @@
     GET    /api/m/insider/{ticker}      内部人交易明细（Form 4，近一年；首次约 10-60 秒）
     GET    /api/m/offering/{ticker}     最近一次定价增发和 ATM 额度（一句话 + 明细）
     GET    /api/m/13f/{ticker}          13F 大佬动向：跟踪的管理人上一季建 / 加 / 减 / 清（见 mobile_13f）
+    GET    /api/m/earnings/{ticker}     财报速看：最近一份业绩新闻稿的实际数和预期差多少（见 mobile_earnings）
 
     POST   /api/m/auth/register/start   邮箱注册第一步 {"invite", "username", "password", "email"}：
                                         发 6 位验证码到邮箱，还不开号 -> {"sent", "minutes"}
@@ -675,6 +676,7 @@ class NotifyBody(BaseModel):
     insider: bool | None = None
     calendar: bool | None = None
     zone_live: bool | None = None       # 盘中现价进入价值区 / 跌破下沿（默认关，见 mobile_alerts）
+    brief: bool | None = None           # 财报速看
     # 不带这个字段 = 不动；带 null = 取消静音时段
     quiet: QuietBody | None = None
 
@@ -1320,11 +1322,23 @@ def ticker_card(ticker: str, user: dict = Depends(current_user)):
 def feed(days: int | None = Query(None, ge=1), user: dict = Depends(current_user)):
     """不带 days：只看最近一份扫描（一直以来的行为，回应里也没有新字段）。
     带 days（1–14，再大按 14 算）：最近这么多天各份扫描里的事，见 feed_history。"""
+    from . import mobile_earnings       # 那个模块反过来依赖本模块，这里用到时再引
     ctx = _Ctx(user)
+    # 财报速看不跟着扫描走（文件一到 EDGAR 就有），所以不在 feed_items 里：推送轮询拿 feed_items
+    # 和上一份扫描比，速看有自己的推送
+    briefs = mobile_earnings.feed_items(ctx.tickers)
     if days is None:
-        return {"scan": _scan_meta(ctx.scan), "items": feed_items(ctx)}
+        items = feed_items(ctx) + briefs
+        items.sort(key=lambda i: TIER_ORDER.get(i["tier"], 3))
+        items.sort(key=lambda i: i["date"] or "", reverse=True)
+        return {"scan": _scan_meta(ctx.scan), "items": items}
     days = min(days, mobile_history.MAX_DAYS)
     items, since = feed_history(ctx, days)
+    cutoff = time.time() - days * 86400
+    items += [i for i in briefs if i["ts"] >= cutoff]
+    items.sort(key=lambda i: i["ts"], reverse=True)
+    items.sort(key=lambda i: TIER_ORDER.get(i["tier"], 3))
+    items.sort(key=lambda i: i["date"] or "", reverse=True)
     return {"scan": _scan_meta(ctx.scan), "items": items[:FEED_HISTORY_MAX_ITEMS],
             "history_days": days, "history_from": since,
             "history_truncated": len(items) > FEED_HISTORY_MAX_ITEMS}

@@ -100,7 +100,7 @@ def test_register_and_remove_device(env, monkeypatch):  # noqa: F811
     assert client.get("/api/m/me/notify", headers=a).json() == {
         "server_enabled": False, "alerts_enabled": False, "devices": 0,
         "prefs": {"state": True, "filing": True, "insider": True, "calendar": False,
-                  "zone_live": False},
+                  "zone_live": False, "brief": True},
         "quiet": None}
     monkeypatch.setenv("MOBILE_PUSH", "1")
     r = client.put("/api/m/me/devices", json={"token": TOKEN_A, "platform": "ios"}, headers=a)
@@ -126,10 +126,10 @@ def test_prefs_partial_update(env):  # noqa: F811
     h = login("alice")
     r = client.put("/api/m/me/notify", json={"calendar": True, "insider": False}, headers=h)
     assert r.json()["prefs"] == {"state": True, "filing": True, "insider": False, "calendar": True,
-                                 "zone_live": False}
+                                 "zone_live": False, "brief": True}
     r = client.put("/api/m/me/notify", json={"state": False}, headers=h)
     assert r.json()["prefs"] == {"state": False, "filing": True, "insider": False, "calendar": True,
-                                 "zone_live": False}
+                                 "zone_live": False, "brief": True}
     assert client.put("/api/m/me/notify", json={"state": "maybe"}, headers=h).status_code == 422
 
 

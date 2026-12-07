@@ -1,0 +1,921 @@
+# -*- coding: utf-8 -*-
+"""财报速看：盯着用户名单里的公司，业绩 8-K 一到 EDGAR 就取新闻稿、让模型抽数字和要点、
+和事先存好的一致预期比、推到手机。
+
+    GET  /api/m/earnings/{ticker}        这只票最近一份速看 + 下次财报前的预期（个股页的卡片）
+  管理员才能用的：
+    GET  /api/m/admin/earnings           轮询和模型的状态、最近处理过的几份
+    POST /api/m/admin/earnings/run       {"ticker"}：现在就把这只票最近一份业绩 8-K 跑一遍
+                                         （不推送）。配好 key 以后用它确认整条链是通的
+
+默认不启动。MOBILE_EARNINGS=1 才在服务启动时起轮询（和 MOBILE_PUSH 一样只支持单进程部署）。
+不开时接口照常在，只是没有内容。
+
+一份速看按 SEC 的 accession 号存一个文件（jobs/earnings/filings/），生成一次，之后谁来看都读它，
+不再调模型。同一份只有管理员手动重跑才会重新生成；公司发更正版是新的 accession。
+
+时间线（目标是文件到 EDGAR 后一两分钟内推到手机）：
+  前一天   每天存一次一致预期（yfinance）——财报一出 Yahoo 就把预期换成下一季的了，必须提前存
+  财报日   日历上今天前后一天要出财报的公司，盘前 / 盘后窗口内每 10 秒读一次它的申报列表
+  其他     所有公司窗口内每 5 分钟、其余时段每 30 分钟读一次（兜住日历不准和临时公告）
+  发现后   取 EX-99.1 → 转文字 → 模型填表 → 程序校验和判定（earnings_extract.py）→ 存盘 → 推送
+
+盯哪些公司：手机默认名单 + watchlist.toml + 用户们自己加的票，最多 MAX_TICKERS 只。
+
+模型那一步用哪家在 llm.py 里配（Claude / OpenAI / 自己起的开源模型）。没配、失败、新闻稿是图片：
+照样存一份、照样推一条「业绩已公布」带事先存好的预期，只是没有抽出来的实际数；配好以后
+管理员可以重跑。
+
+推送：登记了设备、名单里有这只票、「财报速看」开着的人各一条。落在静音时段里的先排着，
+静音结束再发；排了超过一天的不发了。要 MOBILE_PUSH=1（没开推送就只进动态页）。
+
+服务器或这个进程挂了的话什么都发不出来，所以另有一条带外的心跳（MOBILE_EARNINGS_HEARTBEAT_URL）：
+轮询正常时每 5 分钟向心跳服务报一次平安，报不上去由那边来告警。
+
+只管 8-K 的 2.02 条目。TSM / ASML 这类外国发行人交的是 6-K，而且要等 EDGAR 早上 6 点开门
+才到（公司自己几小时前就发了），这里不处理。
+
+    python -m app.mobile_earnings NVDA      命令行跑一只票最近一份，打印结果（不推送）
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import os
+import re
+import sys
+import time
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import httpx
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel
+
+from . import earnings_extract as fx
+from . import edgar, llm, mobile_limit
+from . import mobile_store as store
+from .common import validate_ticker
+from .mobile_service import (Shared, _Ctx, _mobile_default_tickers, _throttle, current_user,
+                             owner_confirmed, owner_user)
+
+log = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parent.parent
+DIR = ROOT / "jobs" / "earnings"
+ET = ZoneInfo("America/New_York")
+
+MAX_TICKERS = 300            # 盯这么多只：财报窗口里每 5 分钟各读一次申报列表，一轮约 40 秒
+TICK_SECONDS = 10.0
+HOT_INTERVAL = 10            # 今天前后要出财报的公司，窗口内
+WARM_INTERVAL = 5 * 60       # 所有公司窗口内；热门公司窗口外
+COLD_INTERVAL = 30 * 60      # 所有公司，EDGAR 收件时段的其余时间
+FRESH_SECONDS = 6 * 3600     # 超过这么久才发现的（补录、重启）不推送
+MAX_SNAPSHOT_AGE = 14 * 86400
+SNAPSHOT_HOUR_ET = 12
+MAX_PARALLEL = 3             # 同一时刻最多几份在抽（财报季 16:05 会同时到好几家）
+STUCK_SECONDS = 15 * 60
+HEARTBEAT_SECONDS = 5 * 60   # 多久向心跳服务报一次平安
+UNHEALTHY_ROUNDS = 3         # 连续几轮一家公司都没读成，就不再报平安
+ROSTER_TTL = 300             # 名单和财报日历多久重读一次（每 10 秒一轮，不值得每轮都读库和文件）
+FEED_DAYS = 7                # 速看在动态页留几天
+OUTBOX_KEEP = 24 * 3600      # 待发通知排多久还没发出去就不发了
+
+_ACC_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+_next_poll: dict[str, float] = {}
+_unsupported: set[str] = set()     # SEC 查不到的代码（ETF 等）
+_tasks: set[asyncio.Task] = set()
+_status: dict = {}
+_snapshot_day: list[str] = [""]
+_roster_cache: list = [0.0, [], {}]
+_heartbeat: dict = {"at": 0.0, "last_ok": None, "error": None}
+_poll_failures: list[int] = [0]
+_sem: list[asyncio.Semaphore | None] = [None]
+# (用户 id, accession) -> 已经直发成功的设备。Expo 那边临时失败、下一轮重发时跳过它们（同 mobile_push）
+_direct_sent: dict[tuple[int, str], set[tuple[str, str | None]]] = {}
+
+
+def _flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+def enabled() -> bool:
+    return _flag("MOBILE_EARNINGS")
+
+
+def backfill() -> bool:
+    """MOBILE_EARNINGS_BACKFILL=1：第一次见到一家公司时，把它最近一份业绩 8-K 也处理一遍
+    （不推送），个股页的卡片一上线就有内容。默认关：名单里每只票都要调一次模型。"""
+    return _flag("MOBILE_EARNINGS_BACKFILL")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path: Path, data) -> None:
+    """先写临时文件再改名：进程中途被杀不会留下半份 JSON。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- 去 SEC 的请求一起排队
+
+_pace = {"loop": None, "lock": None, "last": 0.0}
+
+
+async def _sec_gap(_request) -> None:
+    """这个模块所有去 SEC 的请求（轮询、取索引、取新闻稿，几份同时在处理时也算）共用一个间隔，
+    合起来不超过 SEC 的每秒 10 次。"""
+    loop = asyncio.get_running_loop()
+    if _pace["loop"] is not loop:           # 测试里每次 asyncio.run 是新的循环，锁不能跨循环用
+        _pace.update(loop=loop, lock=asyncio.Lock(), last=0.0)
+    async with _pace["lock"]:
+        wait = _pace["last"] + edgar.REQUEST_GAP - loop.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _pace["last"] = loop.time()
+
+
+def _sec_client():
+    client = edgar._client(edgar.contact_email())
+    if isinstance(client, httpx.AsyncClient):      # 测试里换成的假客户端不排队
+        client.event_hooks = {"request": [_sec_gap],
+                              "response": client.event_hooks.get("response", [])}
+    return client
+
+
+# ---------------------------------------------------------------- 盯哪些公司、什么时候盯得紧
+
+def roster(shared: Shared | None = None) -> list[str]:
+    """手机默认名单 + watchlist.toml + 用户们自己名单里的票（看的人多的在前），去重，
+    最多 MAX_TICKERS 只。MOBILE_EARNINGS_TICKERS 可以整个覆盖。ETF / 指数不用在这里剔：
+    SEC 的代码表里没有它们，第一次读申报列表就会记成不支持。"""
+    override = os.environ.get("MOBILE_EARNINGS_TICKERS", "").strip()
+    if override:
+        seq = [t.strip().upper() for t in override.split(",") if t.strip()]
+    else:
+        shared = shared or Shared()
+        seq = [*_mobile_default_tickers(), *shared.cfg["tickers"],
+               *store.watched_tickers(MAX_TICKERS)]
+    out: list[str] = []
+    for t in seq:
+        if t not in out:
+            out.append(t)
+    return out[:MAX_TICKERS]
+
+
+def earnings_calendar(shared: Shared, tickers: list[str]) -> dict[str, str]:
+    """{代码: 'YYYY-MM-DD'}：扫描结果里的下次财报日，没有的用预期快照里的补。都来自 Yahoo，
+    会有错的和缺的——所以它只决定谁被盯得紧，不决定谁被盯。"""
+    out: dict[str, str] = {}
+    for sym, r in shared.results.items():
+        d = r.get("earnings") if isinstance(r, dict) else None
+        if isinstance(sym, str) and isinstance(d, str) and _DATE_RE.match(d):
+            out[sym.upper()] = d[:10]
+    for ticker in tickers:
+        if ticker in out:
+            continue
+        snaps = load_snapshots(ticker)
+        d = snaps[-1].get("earnings_date") if snaps else None
+        if isinstance(d, str) and _DATE_RE.match(d):
+            out[ticker] = d[:10]
+    return out
+
+
+def hot_tickers(now_et: datetime, calendar: dict[str, str]) -> set[str]:
+    """日历上昨天、今天、明天要出财报的。前后各放一天：Yahoo 的日期常差一天，
+    盘后和次日盘前也分不清。"""
+    days = {(now_et.date() + timedelta(days=d)).isoformat() for d in (-1, 0, 1)}
+    return {t for t, d in calendar.items() if d in days}
+
+
+def poll_interval(now_et: datetime, hot: bool) -> int | None:
+    """这家公司现在多久读一次申报列表；None = 现在不读。
+
+    窗口是实测出来的：近 6 季的业绩 8-K 盘后在 16:00–16:41、盘前在 07:02–07:09
+    到 EDGAR。EDGAR 只在工作日 06:00–22:00（美东）收件。
+    """
+    if now_et.weekday() >= 5:
+        return None
+    m = now_et.hour * 60 + now_et.minute
+    if not 6 * 60 <= m < 22 * 60:
+        return None
+    in_window = 6 * 60 <= m < 9 * 60 + 35 or 16 * 60 <= m < 18 * 60 + 30
+    if in_window:
+        return HOT_INTERVAL if hot else WARM_INTERVAL
+    return WARM_INTERVAL if hot else COLD_INTERVAL
+
+
+# ---------------------------------------------------------------- 一致预期快照
+
+def _snap_file(ticker: str) -> Path:
+    return DIR / "consensus" / f"{ticker}.json"
+
+
+def load_snapshots(ticker: str) -> list[dict]:
+    data = _read_json(_snap_file(ticker), [])
+    return [s for s in data if isinstance(s, dict)] if isinstance(data, list) else []
+
+
+def _num(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) or math.isinf(f) else f
+
+
+def take_snapshot(ticker: str) -> dict | None:
+    """现在的一致预期（同步、会联网，放线程里跑）。取不到返回 None。"""
+    import yfinance as yf     # 放这里是不想让 import 这个模块就拉起 pandas
+
+    t = yf.Ticker(ticker)
+    try:
+        ee, rev = t.earnings_estimate, t.revenue_estimate
+    except Exception as e:  # noqa: BLE001 —— yfinance 对缺数据的票会抛各种异常
+        log.info("%s 取预期失败 %s: %s", ticker, type(e).__name__, e)
+        return None
+
+    def period(key: str) -> dict:
+        out = {}
+        for df, names in ((ee, {"avg": "eps_avg", "low": "eps_low", "high": "eps_high",
+                                "yearAgoEps": "eps_year_ago", "numberOfAnalysts": "eps_analysts"}),
+                          (rev, {"avg": "rev_avg", "low": "rev_low", "high": "rev_high",
+                                 "yearAgoRevenue": "rev_year_ago",
+                                 "numberOfAnalysts": "rev_analysts"})):
+            for col, name in names.items():
+                try:
+                    out[name] = _num(df.loc[key, col])
+                except Exception:  # noqa: BLE001 —— 缺行缺列都当没有
+                    out[name] = None
+        return out
+
+    snap = {"ticker": ticker, "taken_at": _now_iso(), "source": "yfinance",
+            "quarter": period("0q"), "next_quarter": period("+1q"),
+            "history": [], "earnings_date": None}
+    if snap["quarter"].get("eps_avg") is None and snap["quarter"].get("rev_avg") is None:
+        return None
+    try:
+        today = datetime.now(ET).date()
+        for ts, row in t.earnings_dates.iterrows():
+            day = ts.date()
+            if day >= today:
+                # 表是新的在前：最后留下的是离今天最近的那个未来日期
+                snap["earnings_date"] = day.isoformat()
+            else:
+                snap["history"].append({"date": day.isoformat(),
+                                        "eps_estimate": _num(row.get("EPS Estimate")),
+                                        "eps_reported": _num(row.get("Reported EPS"))})
+        snap["history"] = snap["history"][:6]
+    except Exception as e:  # noqa: BLE001 —— 历史表是锦上添花，取不到不影响快照本身
+        log.info("%s 取财报日历史失败 %s: %s", ticker, type(e).__name__, e)
+    return snap
+
+
+def save_snapshot(snap: dict) -> None:
+    snaps = load_snapshots(snap["ticker"])
+    _write_json(_snap_file(snap["ticker"]), (snaps + [snap])[-40:])
+
+
+def consensus_for(ticker: str, accepted_at: str) -> dict | None:
+    """这份财报该和哪份预期比：到 EDGAR 之前存下的最后一份快照（不超过 14 天）。
+
+    没有（刚部署、补录旧财报）就退一步：用最新快照里 Yahoo 事后登记的那一行——只有 EPS 的
+    预期和实际，没有营收，也带上说明。再没有就 None。
+    """
+    snaps = load_snapshots(ticker)
+    accepted = datetime.fromisoformat(accepted_at)
+    for snap in reversed(snaps):
+        taken = datetime.fromisoformat(snap["taken_at"])
+        if taken < accepted and (accepted - taken).total_seconds() <= MAX_SNAPSHOT_AGE:
+            return snap
+    day = accepted.astimezone(ET).date()
+    for snap in reversed(snaps):
+        for row in snap.get("history") or []:
+            try:
+                gap = abs((datetime.fromisoformat(row["date"]).date() - day).days)
+            except (KeyError, ValueError):
+                continue
+            if gap <= 1 and row.get("eps_estimate") is not None:
+                return {"ticker": ticker, "taken_at": None, "source": "yfinance",
+                        "note": "这份财报出来之前没存预期；EPS 预期用的是 Yahoo 事后登记的数，营收没有预期",
+                        "quarter": {"eps_avg": row["eps_estimate"],
+                                    "eps_reported": row.get("eps_reported")},
+                        "next_quarter": {}}
+    return None
+
+
+async def snapshot_all(tickers: list[str]) -> int:
+    n = 0
+    for ticker in tickers:
+        if ticker in _unsupported:
+            continue
+        snap = await asyncio.to_thread(take_snapshot, ticker)
+        if snap:
+            save_snapshot(snap)
+            n += 1
+    log.info("财报速看：存了 %d 份一致预期", n)
+    return n
+
+
+def snapshot_due(now_et: datetime, tickers: list[str]) -> bool:
+    """每个工作日美东中午存一次；一份都没有的时候（刚部署）立刻存。"""
+    today = now_et.date().isoformat()
+    if _snapshot_day[0] == today:
+        return False
+    none_yet = not any(_snap_file(t).exists() for t in tickers)
+    return none_yet or (now_et.weekday() < 5 and now_et.hour >= SNAPSHOT_HOUR_ET)
+
+
+# ---------------------------------------------------------------- 发现新文件
+
+def _record_file(accession: str) -> Path:
+    return DIR / "filings" / f"{accession}.json"
+
+
+def load_record(accession: str) -> dict | None:
+    rec = _read_json(_record_file(accession), None)
+    return rec if isinstance(rec, dict) else None
+
+
+_INDEX_KEYS = ("accession", "ticker", "accepted_at", "detected_at", "status", "title", "body",
+               "urls")
+_index_cache: list = [None, None, []]      # [文件夹, 文件夹的修改时间, 目录]
+
+
+def index() -> list[dict]:
+    """所有记录的目录（每份只留几个小字段），新的在前。
+
+    个股页和动态页每个请求都要问「这只票最近一份是哪份」，不能每次把几百上千个文件读一遍：
+    目录按文件夹的修改时间缓存，有文件新建或改名（_write_json 就是改名）才重读。"""
+    folder = DIR / "filings"
+    try:
+        stamp = folder.stat().st_mtime_ns
+    except OSError:
+        return []
+    if _index_cache[0] != folder or _index_cache[1] != stamp:
+        rows = []
+        for path in folder.glob("*.json"):
+            r = _read_json(path, None)
+            if isinstance(r, dict) and r.get("accepted_at") and r.get("accession"):
+                rows.append({k: r.get(k) for k in _INDEX_KEYS})
+        rows.sort(key=lambda r: r["accepted_at"], reverse=True)
+        _index_cache[:] = [folder, stamp, rows]
+    return _index_cache[2]
+
+
+def list_records(limit: int = 30) -> list[dict]:
+    recs = (load_record(row["accession"]) for row in index()[:limit])
+    return [r for r in recs if r is not None]
+
+
+def latest_record(ticker: str) -> dict | None:
+    row = next((r for r in index() if r.get("ticker") == ticker), None)
+    return load_record(row["accession"]) if row else None
+
+
+def earnings_filings(subs: dict) -> list[dict]:
+    """申报列表里的业绩 8-K（条目含 2.02），新的在前。"""
+    r = (subs.get("filings") or {}).get("recent") or {}
+    out = []
+    for i, form in enumerate(r.get("form") or []):
+        try:
+            items, acc = r["items"][i], r["accessionNumber"][i]
+            if form not in ("8-K", "8-K/A") or "2.02" not in (items or "") or not _ACC_RE.match(acc):
+                continue
+            accepted = datetime.fromisoformat(r["acceptanceDateTime"][i].replace("Z", "+00:00"))
+            if accepted.tzinfo is None:
+                accepted = accepted.replace(tzinfo=timezone.utc)
+            out.append({"accession": acc, "form": form, "items": items,
+                        "filed": r["filingDate"][i], "primary": r["primaryDocument"][i],
+                        "accepted_at": accepted.isoformat()})
+        except (KeyError, IndexError, ValueError):
+            continue
+    out.sort(key=lambda f: f["accepted_at"], reverse=True)
+    return out
+
+
+def _seen_file() -> Path:
+    return DIR / "seen.json"
+
+
+def new_filings(ticker: str, filings: list[dict]) -> list[dict]:
+    """哪些是没见过的。第一次见到一家公司：全部记成见过，不把上一季的旧财报当新的。
+    开了 MOBILE_EARNINGS_BACKFILL 时把最新一份拿出来补一遍（隔了很久的不会推送）。"""
+    seen = _read_json(_seen_file(), {})
+    if not isinstance(seen, dict):
+        seen = {}
+    if ticker not in seen:
+        todo = filings[:1] if backfill() else []
+    else:
+        known = set(seen[ticker])
+        todo = [f for f in filings if f["accession"] not in known]
+    seen[ticker] = sorted({*seen.get(ticker, []), *(f["accession"] for f in filings)})
+    _write_json(_seen_file(), seen)
+    return todo
+
+
+async def poll_ticker(client, ticker: str, now: float | None = None) -> list[dict]:
+    """读一家公司的申报列表，新的业绩 8-K 各起一个后台任务去处理。返回这次发现的。"""
+    now = time.time() if now is None else now
+    cik, subs = await edgar._submissions(client, ticker)
+    seen = _read_json(_seen_file(), {})
+    # 第一次见到这家公司时拿出来的那份是补录（MOBILE_EARNINGS_BACKFILL），不管多新都不推
+    first_sight = not isinstance(seen, dict) or ticker not in seen
+    todo = new_filings(ticker, earnings_filings(subs))
+    for filing in todo:
+        age = now - datetime.fromisoformat(filing["accepted_at"]).timestamp()
+        task = asyncio.get_running_loop().create_task(
+            process(ticker, cik, str(subs.get("name") or ticker), filing,
+                    push=not first_sight and age < FRESH_SECONDS))
+        _tasks.add(task)
+        task.add_done_callback(_tasks.discard)
+    return todo
+
+
+# ---------------------------------------------------------------- 处理一份
+
+_STATUS_WHY = {"no_llm": "实际数还没抽出来", "no_exhibit": "没找到新闻稿附件",
+               "no_text": "新闻稿是图片，读不出文字", "too_long": "附件太长，不像新闻稿",
+               "failed": "实际数没抽出来"}
+
+
+def _fallback_text(ticker: str, rec: dict, consensus: dict | None) -> tuple[str, str]:
+    """没有抽出实际数时的 (标题, 正文)：事先存好的预期 + 一句为什么。给所有用户看的，
+    不写服务器配置上的细节（那些在管理页）。"""
+    q = (consensus or {}).get("quarter") or {}
+    parts = []
+    if q.get("rev_avg"):
+        parts.append(f"预期营收 {fx.fmt_money(q['rev_avg'])}")
+    if q.get("eps_avg") is not None:
+        parts.append(f"预期 EPS {q['eps_avg']:.2f}")
+    parts.append(_STATUS_WHY.get(rec["status"], ""))
+    return f"{ticker} 业绩已公布", " · ".join(p for p in parts if p)
+
+
+async def process(ticker: str, cik: int, company: str, filing: dict, *, push: bool) -> dict:
+    """一份 8-K 从头到尾：取新闻稿 → 抽 → 校验 → 判定 → 存盘 → 排推送。"""
+    if _sem[0] is None:
+        _sem[0] = asyncio.Semaphore(MAX_PARALLEL)
+    acc = filing["accession"]
+    nodash = acc.replace("-", "")
+    rec = {**filing, "ticker": ticker, "cik": cik, "company": company,
+           "detected_at": _now_iso(), "status": "processing", "error": None,
+           "prompt_version": fx.PROMPT_VERSION,
+           "urls": {"index": edgar.INDEX_HTML_URL.format(cik=cik, acc=nodash, acc_dashed=acc),
+                    "exhibit": None}}
+    _write_json(_record_file(acc), rec)
+    consensus = consensus_for(ticker, filing["accepted_at"])
+    async with _sem[0]:
+        try:
+            async with _sec_client() as client:
+                doc = await edgar._8k_press_release(client, cik, nodash, filing["primary"])
+                if not doc:
+                    rec["status"] = "no_exhibit"
+                else:
+                    url = edgar.DOC_URL.format(cik=cik, acc=nodash, doc=doc)
+                    rec["urls"]["exhibit"] = url
+                    resp = await client.get(url)
+                    resp.raise_for_status()
+                    text = await asyncio.to_thread(fx.html_to_text, resp.content)
+                    rec["text_chars"] = len(text)
+                    if len(text) < 500:
+                        rec["status"] = "no_text"
+                    elif len(text) > fx.MAX_DOC_CHARS:
+                        rec["status"] = "too_long"
+                    elif not llm.enabled():
+                        rec["status"] = "no_llm"
+                    else:
+                        raw, usage = await llm.fill(
+                            fx.SYSTEM_PROMPT, fx.user_prompt(ticker, company, filing["filed"], text),
+                            fx.SCHEMA, name="earnings_brief")
+                        clean, dropped = fx.verify(raw, text)
+                        judged = fx.judge(clean, consensus)
+                        if consensus and consensus.get("note"):
+                            judged["notes"].insert(0, consensus["note"])
+                        rec.update(status="complete", extraction=clean, dropped=dropped,
+                                   judged=judged, usage=usage)
+        except Exception as e:  # noqa: BLE001 —— 任何失败都落到记录里给管理页看，不能让它悄悄消失
+            # LLMError 的文字本来就是写给人看的；别的异常带上类名才知道是哪一步
+            why = str(e) if isinstance(e, llm.LLMError) else f"{type(e).__name__}: {e}"
+            rec.update(status="failed", error=why[:500])
+            log.warning("财报速看 %s %s 处理失败：%s", ticker, acc, rec["error"])
+    rec["completed_at"] = _now_iso()
+    rec["consensus"] = consensus and {k: consensus.get(k) for k in
+                                      ("taken_at", "source", "quarter", "next_quarter")}
+    if rec["status"] == "complete":
+        rec["title"], rec["body"] = fx.headline(ticker, rec["extraction"], rec["judged"])
+    else:
+        rec["title"], rec["body"] = _fallback_text(ticker, rec, consensus)
+    _write_json(_record_file(acc), rec)
+    if push:
+        try:
+            await enqueue(rec)
+        except Exception:  # noqa: BLE001 —— 排推送出错不能让这份速看本身算失败
+            log.exception("财报速看 %s 排推送失败", acc)
+    return rec
+
+
+def recover_stuck(now: float | None = None) -> int:
+    """进程在抽取中途被杀：那份记录会永远停在 processing。启动时把它们标成失败，管理员可以重跑。"""
+    now = time.time() if now is None else now
+    n = 0
+    for row in index():
+        rec = load_record(row["accession"]) if row.get("status") == "processing" else None
+        if rec is None or rec.get("status") != "processing":
+            continue
+        try:
+            age = now - datetime.fromisoformat(rec["detected_at"]).timestamp()
+        except (KeyError, ValueError):
+            age = STUCK_SECONDS + 1
+        if age > STUCK_SECONDS:
+            rec.update(status="failed", error="处理到一半服务重启了", completed_at=_now_iso())
+            rec["title"], rec["body"] = _fallback_text(rec["ticker"], rec, None)
+            _write_json(_record_file(rec["accession"]), rec)
+            n += 1
+    return n
+
+
+async def run_latest(ticker: str) -> dict:
+    """现在就把这只票最近一份业绩 8-K 跑一遍（不推送）。管理页和命令行用。"""
+    async with _sec_client() as client:
+        cik, subs = await edgar._submissions(client, ticker)
+    filings = earnings_filings(subs)
+    if not filings:
+        raise edgar.EdgarError(404, f"{ticker} 最近的申报里没有业绩 8-K（外国发行人交的是 6-K，这里不处理）")
+    if not load_snapshots(ticker):
+        # 一份预期都没存过：先存一份，里面有 Yahoo 事后登记的那几季，至少 EPS 能比
+        snap = await asyncio.to_thread(take_snapshot, ticker)
+        if snap:
+            save_snapshot(snap)
+    return await process(ticker, cik, str(subs.get("name") or ticker), filings[0], push=False)
+
+
+# ---------------------------------------------------------------- 给 app 的样子
+
+def _sources(clean: dict) -> list[dict]:
+    """每个用上的数字出自原文哪一句：卡片底下「数字出处」那一栏。"""
+    out = [{"label": label, "raw": clean[name]["raw"], "quote": clean[name]["quote"]}
+           for name, label in fx.FIGURE_FIELDS.items() if isinstance(clean.get(name), dict)]
+    for g in clean.get("guidance") or []:
+        for part, word in (("low", "下限"), ("high", "上限"), ("point", "")):
+            fig = g.get(part)
+            if isinstance(fig, dict):
+                out.append({"label": f"指引·{g.get('label') or g.get('metric')}{word}",
+                            "raw": fig["raw"], "quote": fig["quote"]})
+    return out
+
+
+def public(rec: dict) -> dict:
+    """一份记录给普通用户看的部分。用量、失败原因、内部路径这些只在管理页。"""
+    out = {k: rec.get(k) for k in ("accession", "ticker", "company", "form", "filed",
+                                    "accepted_at", "status", "title", "body")}
+    out["urls"] = {k: (rec.get("urls") or {}).get(k) for k in ("index", "exhibit")}
+    clean, judged = rec.get("extraction"), rec.get("judged")
+    if rec.get("status") != "complete" or not isinstance(clean, dict) or not isinstance(judged, dict):
+        return {**out, "report_type": None, "fiscal_period": None, "summary": None, "rows": [],
+                "points": [], "highlights": [], "notes": [], "sources": [],
+                "consensus_at": (rec.get("consensus") or {}).get("taken_at"), "model": None}
+    notes = list(judged.get("notes") or [])
+    if judged["eps"].get("basis_note") and judged["eps"].get("actual") is None:
+        notes.append(f"EPS：{judged['eps']['basis_note']}")
+    return {**out,
+            "report_type": clean.get("report_type"), "fiscal_period": clean.get("fiscal_period") or None,
+            "summary": clean.get("summary") or None,
+            "rows": fx.metric_rows(clean, judged),
+            "points": [{"text": p["text"], "quote": p["quote"]} for p in clean.get("points") or []],
+            "highlights": clean.get("highlights") or [],
+            "notes": notes, "sources": _sources(clean),
+            "consensus_at": judged.get("consensus_at"),
+            "model": (rec.get("usage") or {}).get("model")}
+
+
+def upcoming(ticker: str, today: str) -> dict | None:
+    """下次财报之前的预期（最近一份快照）。没存过返回 None。"""
+    snaps = load_snapshots(ticker)
+    if not snaps:
+        return None
+    s = snaps[-1]
+    q = s.get("quarter") or {}
+    day = s.get("earnings_date")
+    analysts = [n for n in (q.get("eps_analysts"), q.get("rev_analysts")) if n]
+    return {"date": day if isinstance(day, str) and day >= today else None,
+            "taken_at": s.get("taken_at"),
+            "revenue": fx.fmt_money(q["rev_avg"]) if q.get("rev_avg") else None,
+            "eps": f"{q['eps_avg']:.2f}" if q.get("eps_avg") is not None else None,
+            "analysts": int(max(analysts)) if analysts else None}
+
+
+def feed_items(tickers: list[str], now: float | None = None) -> list[dict]:
+    """动态页里的速看：这些票最近 FEED_DAYS 天的，一份一条。形状和 mobile_service.feed_items 一样。"""
+    now = time.time() if now is None else now
+    mine = set(tickers)
+    out = []
+    for rec in index():
+        if rec.get("ticker") not in mine or rec.get("status") == "processing":
+            continue
+        try:
+            accepted = datetime.fromisoformat(rec["accepted_at"])
+        except ValueError:
+            continue
+        if now - accepted.timestamp() > FEED_DAYS * 86400:
+            break                       # 新的在前：后面的只会更旧
+        out.append({"id": f"brief:{rec['accession']}", "kind": "brief", "ticker": rec["ticker"],
+                    "date": accepted.astimezone(ET).date().isoformat(),
+                    "ts": int(accepted.timestamp()),
+                    "title": rec.get("title") or f"{rec['ticker']} 业绩已公布",
+                    "detail": rec.get("body") or None, "tier": "important",
+                    "url": (rec.get("urls") or {}).get("exhibit")
+                           or (rec.get("urls") or {}).get("index")})
+    return out
+
+
+# ---------------------------------------------------------------- 推送
+
+def message(rec: dict) -> dict:
+    return {"title": rec.get("title") or f"{rec['ticker']} 业绩已公布",
+            "body": rec.get("body") or "", "data": {"url": f"/ticker/{rec['ticker']}"},
+            "sound": "default", "channelId": "default", "priority": "high"}
+
+
+def _recipients(ticker: str) -> list[int]:
+    """登记了设备、名单里有这只票、「财报速看」开着的人。"""
+    shared = Shared()
+    return [u["id"] for u in store.users_with_devices()
+            if store.get_prefs(u["id"]).get("brief") and ticker in _Ctx(u, shared).tickers]
+
+
+async def enqueue(rec: dict) -> int:
+    """给该收的人各排一条待发通知。没开推送就不排。返回新排了几条。"""
+    from . import mobile_push
+    if not mobile_push.enabled():
+        return 0
+
+    def work() -> int:
+        return store.queue_briefs(rec["accession"], _recipients(rec["ticker"]), time.time())
+    return await asyncio.to_thread(work)
+
+
+async def flush_outbox(post=None, now: datetime | None = None, fcm_post=None) -> int:
+    """把排着的通知发出去，返回发了几条（一台设备算一条）。在静音时段里的人先跳过，下一轮再看。
+    post、now、fcm_post 只给测试用。"""
+    from . import mobile_push
+    now = now or datetime.now(timezone.utc)
+    await asyncio.to_thread(store.purge_briefs, now.timestamp() - OUTBOX_KEEP)
+    sent = 0
+    for item in await asyncio.to_thread(store.pending_briefs):
+        user, acc = item["user"], item["accession"]
+        key = (user["id"], acc)
+        try:
+            rec = load_record(acc)
+            devices = await asyncio.to_thread(store.get_devices, user["id"])
+            wanted = (await asyncio.to_thread(store.get_prefs, user["id"])).get("brief")
+            if rec is None or not devices or not wanted:
+                await asyncio.to_thread(store.drop_brief, *key)     # 没东西可发、没处可发、不想收了
+                _direct_sent.pop(key, None)
+                continue
+            if mobile_push.in_quiet(await asyncio.to_thread(store.get_quiet, user["id"]), now):
+                continue
+            already = _direct_sent.get(key, set())
+            todo = [d for d in devices if (d["token"], d.get("fcm")) not in already]
+            result = await mobile_push.deliver(message(rec), todo, post or mobile_push._post,
+                                               fcm_post)
+            for token in result["dead"]:
+                await asyncio.to_thread(store.remove_device, token)
+            for err in result["errors"]:
+                log.warning("财报速看推送给 %s: %s", user["name"], err)
+            if result["tickets"]:
+                await asyncio.to_thread(store.add_tickets, result["tickets"], now.timestamp())
+            if result["retry"]:
+                done = set(result["direct"])
+                _direct_sent[key] = already | {(d["token"], d.get("fcm")) for d in todo
+                                               if d["token"] in done}
+                continue                # 没送到推送服务：留着，下一轮重发
+            sent += len(todo) - len(result["dead"])
+            await asyncio.to_thread(store.drop_brief, *key)
+            _direct_sent.pop(key, None)
+        except Exception:  # noqa: BLE001 —— 一个用户出错不能拖住别的用户
+            log.exception("财报速看推送给 %s 失败", user["name"])
+    return sent
+
+
+# ---------------------------------------------------------------- 后台循环
+
+async def tick(now: float | None = None) -> list[str]:
+    """一轮：到点的公司各读一次申报列表；该存预期了就存。返回这一轮读了哪些公司。"""
+    now = time.time() if now is None else now
+    now_et = datetime.fromtimestamp(now, ET)
+    if now - _roster_cache[0] >= ROSTER_TTL or not _roster_cache[1]:
+        def load():
+            shared = Shared()
+            tickers = roster(shared)
+            return tickers, earnings_calendar(shared, tickers)
+        _roster_cache[:] = [now, *await asyncio.to_thread(load)]
+    tickers, calendar = _roster_cache[1], _roster_cache[2]
+    hot = hot_tickers(now_et, calendar)
+    if snapshot_due(now_et, tickers):
+        _snapshot_day[0] = now_et.date().isoformat()
+        if backfill() and not any(_snap_file(t).exists() for t in tickers):
+            # 刚部署又要补录：先把预期存好再往下走，补录旧财报时才有东西可比
+            await snapshot_all(tickers)
+        else:
+            task = asyncio.get_running_loop().create_task(snapshot_all(tickers))
+            _tasks.add(task)
+            task.add_done_callback(_tasks.discard)
+    seen = _read_json(_seen_file(), {})
+    due = []
+    for t in tickers:
+        if t in _unsupported or now < _next_poll.get(t, 0):
+            continue
+        interval = poll_interval(now_et, t in hot)
+        # 从没见过的公司不等时段：立刻读一次，把它现有的申报记成见过，之后才认得出新的
+        if interval is None and t in seen:
+            continue
+        due.append((t, interval or COLD_INTERVAL))
+    polled = []
+    failed = 0
+    if due:
+        async with _sec_client() as client:
+            for t, interval in due:
+                _next_poll[t] = now + interval
+                try:
+                    await poll_ticker(client, t, now)
+                    polled.append(t)
+                except edgar.EdgarError as e:
+                    if e.status == 404:
+                        _unsupported.add(t)      # ETF 之类，SEC 没有这个代码，以后不再问
+                    else:
+                        failed += 1
+                        log.warning("财报速看 %s 读申报列表失败：%s", t, e.msg)
+                except Exception as e:  # noqa: BLE001 —— 一家出错不耽误下一家
+                    failed += 1
+                    log.warning("财报速看 %s 读申报列表失败 %s: %s", t, type(e).__name__, e)
+    # 这一轮该读的全都没读成（SEC 封了我们、网络断了）：记一笔。偶尔一轮不算，连着几轮才算出事
+    if failed and not polled:
+        _poll_failures[0] += 1
+    elif polled:
+        _poll_failures[0] = 0
+    _status.update(last_tick=_now_iso(), hot=sorted(hot), tickers=len(tickers),
+                   unsupported=len(_unsupported), poll_failures=_poll_failures[0])
+    return polled
+
+
+def healthy() -> bool:
+    return _poll_failures[0] < UNHEALTHY_ROUNDS
+
+
+async def ping_heartbeat(now: float | None = None) -> bool:
+    """向心跳服务报一次平安（每 HEARTBEAT_SECONDS 最多一次）。返回这次有没有真的发。
+
+    只在一切正常时调用——出了问题就不报，由心跳服务按「好久没收到」来告警。这样服务器断电、
+    容器被杀、进程卡死、SEC 把我们封了，走的都是同一条告警，而且不依赖这台机器还能往外发东西。
+    MOBILE_EARNINGS_HEARTBEAT_URL 没配时什么都不做。
+    """
+    url = os.environ.get("MOBILE_EARNINGS_HEARTBEAT_URL", "").strip()
+    if not url:
+        return False
+    now = time.time() if now is None else now
+    if now - _heartbeat["at"] < HEARTBEAT_SECONDS:
+        return False
+    _heartbeat["at"] = now
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+        _heartbeat.update(last_ok=_now_iso(), error=None)
+    except Exception as e:  # noqa: BLE001 —— 报平安失败不能影响轮询；心跳服务那边自然会告警
+        _heartbeat["error"] = f"{type(e).__name__}: {e}"[:200]
+        log.warning("财报速看心跳没报上去 %s", _heartbeat["error"])
+    return True
+
+
+async def _watch() -> None:
+    try:
+        n = await asyncio.to_thread(recover_stuck)
+        if n:
+            log.info("财报速看：%d 份上次没处理完的记录标成了失败", n)
+    except Exception:  # noqa: BLE001
+        log.exception("财报速看启动检查出错")
+    while True:
+        try:
+            edgar.contact_email()
+        except edgar.EdgarError as e:
+            _status.update(error=e.msg)
+            await asyncio.sleep(300)             # 没配 SEC 邮箱：不轮询，隔一阵再看
+            continue
+        try:
+            await tick()
+            _status.pop("error", None)
+            if healthy():
+                await ping_heartbeat()
+        except Exception as e:  # noqa: BLE001 —— 轮询不能因为一次意外就停掉
+            log.exception("财报速看轮询出错")
+            _status.update(error=f"{type(e).__name__}: {e}"[:200])
+        try:
+            await flush_outbox()
+        except Exception:  # noqa: BLE001
+            log.exception("财报速看发通知出错")
+        await asyncio.sleep(TICK_SECONDS)
+
+
+def start() -> asyncio.Task | None:
+    """服务启动时调用；没开 MOBILE_EARNINGS 就不起。"""
+    if not enabled():
+        return None
+    log.info("财报速看轮询已启动（模型：%s）",
+             " → ".join(s.label for s in llm.specs()) or "没配")
+    return asyncio.get_running_loop().create_task(_watch())
+
+
+async def stop(task: asyncio.Task | None) -> None:
+    pending = [t for t in (task, *_tasks) if t is not None]
+    for t in pending:
+        t.cancel()
+    for t in pending:
+        with suppress(asyncio.CancelledError, Exception):
+            await t
+
+
+# ---------------------------------------------------------------- 接口
+
+router = APIRouter(prefix="/api/m")
+
+
+class RunBody(BaseModel):
+    ticker: str
+
+
+@router.get("/earnings/{ticker}")
+def earnings_brief(ticker: str, user: dict = Depends(current_user)):
+    """个股页的卡片：最近一份速看（没有是 null）+ 下次财报前的预期（没存过是 null）。
+    只读已经落盘的文件，不联网、不调模型。"""
+    ticker = validate_ticker(ticker)
+    rec = latest_record(ticker)
+    if rec and rec.get("status") == "processing":
+        rec = None
+    return {"ticker": ticker, "brief": public(rec) if rec else None,
+            "upcoming": upcoming(ticker, datetime.now(ET).date().isoformat()),
+            "watching": enabled(), "llm": llm.enabled()}
+
+
+def _admin_row(rec: dict) -> dict:
+    usage = rec.get("usage") or {}
+    return {"accession": rec.get("accession"), "ticker": rec.get("ticker"),
+            "accepted_at": rec.get("accepted_at"), "completed_at": rec.get("completed_at"),
+            "status": rec.get("status"), "error": rec.get("error"), "title": rec.get("title"),
+            "body": rec.get("body"), "provider": usage.get("provider"), "model": usage.get("model"),
+            "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+            "attempts": usage.get("attempts") or [], "dropped": rec.get("dropped") or []}
+
+
+@router.get("/admin/earnings")
+def admin_earnings(user: dict = Depends(owner_user)):
+    return {"enabled": enabled(), "watching": bool(_status.get("last_tick")),
+            "status": dict(_status), "llm": llm.status(),
+            "heartbeat": {
+                "configured": bool(os.environ.get("MOBILE_EARNINGS_HEARTBEAT_URL", "").strip()),
+                "last_ok": _heartbeat["last_ok"], "error": _heartbeat["error"]},
+            "recent": [_admin_row(r) for r in list_records(limit=10)]}
+
+
+@router.post("/admin/earnings/run")
+async def admin_run(body: RunBody, user: dict = Depends(owner_confirmed)):
+    """现在就跑一只票最近一份业绩 8-K。会去 SEC 取文件、调一次模型（花钱），所以单独限流。"""
+    ticker = validate_ticker(body.ticker)
+    _throttle(mobile_limit.LLM, str(user["id"]))
+    rec = await run_latest(ticker)
+    return {"record": _admin_row(rec), "brief": public(rec)}
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 1:
+        print("用法：python -m app.mobile_earnings <代码>", file=sys.stderr)
+        return 2
+    print(json.dumps(llm.status(), ensure_ascii=False, indent=1), file=sys.stderr)
+    try:
+        rec = asyncio.run(run_latest(validate_ticker(argv[0])))
+    except edgar.EdgarError as e:
+        print(e.msg, file=sys.stderr)
+        return 1
+    print(json.dumps({"record": _admin_row(rec), "brief": public(rec)}, ensure_ascii=False, indent=1))
+    return 0 if rec["status"] == "complete" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
