@@ -616,3 +616,21 @@ def test_zero_eps_estimate_still_gets_a_verdict():
                       {"taken_at": "t", "quarter": {"eps_avg": 0.0, "eps_year_ago": 0.02},
                        "next_quarter": {}})
     assert judged["eps"]["verdict"] == fx.MISS
+
+
+def test_summary_percentage_points_and_chinese_magnitudes():
+    src = ("Revenue was $10.2 billion, up 15%.\n"
+           "Gross margin | 74.8% | 73.4%\n"
+           "Operating margin expanded 120 basis points")
+    # 同一行两个百分比之差、原文写的 bps、百万 / 十亿 换算都算对
+    assert fx.check_summary("毛利率74.8%，同比提升1.4个百分点。", src, {}) == []
+    assert fx.check_summary("营业利润率提升 1.2 pp（120bps）。", src, {}) == []
+    assert fx.check_summary("营收 10,200 百万美元，即 10.2 十亿。", src, {}) == []
+    # 凑不出来的百分点差、对不上的金额照样挑出来
+    assert fx.check_summary("毛利率提升9个百分点。", src, {}) == ["9个百分点"]
+    assert fx.check_summary("营收 99 亿美元。", src, {}) == ["99亿"]
+
+
+def test_percentage_point_diffs_do_not_pair_across_lines():
+    src = "Gross margin was 74.8%\nOperating margin was 65.8%"
+    assert fx.check_summary("毛利率比营业利润率高 9 个百分点", src, {}) == ["9个百分点"]

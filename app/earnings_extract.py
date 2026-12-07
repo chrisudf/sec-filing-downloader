@@ -328,36 +328,50 @@ _MAGNITUDE_RE = re.compile(r"^[BMK]$|亿|万|千|百万|十亿|billion|million|t
 
 # 摘要里的数：可带千分位和小数，后面可能跟 亿 / 万 / % / B / M / K / billion / million
 _SUM_NUM_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(\d[\d,]*(?:\.\d+)?)\s*(万亿|亿|万|%|％|billion|million|thousand|bn|B|M|K)?"
+    r"(?<![A-Za-z0-9.])(\d[\d,]*(?:\.\d+)?)\s*"
+    r"(个百分点|百分点|万亿|十亿|百万|亿|千|万|%|％|billion|million|thousand|bps|bn|pp|B|M|K)?"
     r"(?![A-Za-z0-9])",     # 边界只看 ASCII：汉字在 \w 里，「增长103%」会被跳过
     re.I)
 # 日期、年份、期间这些不是业绩数字，核对前先去掉
 _SUM_SKIP_RE = re.compile(r"\d{4}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}\s*月|\d{1,2}\s*日|"
                           r"\d{4}\s*财年|(?:FY|Q|H)\s*\d{1,4}|\d{4}\s*(?:fiscal|FY)|第\s*\d+\s*(?:季度|周|财季)",
                           re.I)
-_SUM_MULT = {"万亿": 1e12, "亿": 1e8, "万": 1e4, "billion": 1e9, "bn": 1e9, "b": 1e9,
+_SUM_MULT = {"万亿": 1e12, "十亿": 1e9, "亿": 1e8, "百万": 1e6, "万": 1e4, "千": 1e3,
+             "billion": 1e9, "bn": 1e9, "b": 1e9,
              "million": 1e6, "m": 1e6, "thousand": 1e3, "k": 1e3}
-_SRC_NUM_RE = re.compile(r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)\s*(billion|million|thousand|%)?", re.I)
+_SRC_NUM_RE = re.compile(r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)\s*"
+                         r"(billion|million|thousand|%|basis\s+points?|bps|percentage\s+points?)?", re.I)
 
 
-def _source_values(source_text: str) -> tuple[list[float], list[float]]:
-    """原文里出现过的数：(金额和计数可能的值, 百分比)。表格里的数量级在表头，看不到，
-    所以每个不带量级词的数都按 1 / 千 / 百万 / 十亿 各算一遍。"""
-    amounts, pcts = [], []
-    for num, word in _SRC_NUM_RE.findall(source_text):
-        try:
-            v = float(num.replace(",", ""))
-        except ValueError:
-            continue
-        w = word.lower()
-        if w == "%":
-            pcts.append(v)
-        elif w:
-            amounts.append(v * _SUM_MULT[w])
-        else:
-            pcts.append(v)          # 表格里的百分比常常不带 %（表头写了）
-            amounts.extend(v * m for m in (1, 1e3, 1e6, 1e9))
-    return amounts, pcts
+def _source_values(source_text: str) -> tuple[list[float], list[float], list[float]]:
+    """原文里出现过的数：(金额和计数可能的值, 百分比, 百分点差)。表格里的数量级在表头，
+    看不到，所以每个不带量级词的数都按 1 / 千 / 百万 / 十亿 各算一遍。
+    百分点差只拿同一行里两个百分比相减（表格一行「74.8% | 73.4%」），不跨行配对，
+    不然几乎什么差值都凑得出来。"""
+    amounts, pcts, diffs = [], [], []
+    for line in source_text.splitlines():
+        line_pcts = []
+        for num, word in _SRC_NUM_RE.findall(line):
+            try:
+                v = float(num.replace(",", ""))
+            except ValueError:
+                continue
+            w = word.lower()
+            if w == "%":
+                line_pcts.append(v)
+            elif w.startswith(("basis", "bps")):
+                diffs.append(v / 100)
+            elif w.startswith("percentage"):
+                diffs.append(v)
+            elif w:
+                amounts.append(v * _SUM_MULT[w])
+            else:
+                line_pcts.append(v)     # 表格里的百分比常常不带 %（表头写了）
+                amounts.extend(v * m for m in (1, 1e3, 1e6, 1e9))
+        pcts += line_pcts
+        if len(line_pcts) <= 12:
+            diffs += [abs(a - b) for i, a in enumerate(line_pcts) for b in line_pcts[i + 1:]]
+    return amounts, pcts, diffs
 
 
 def _derived_pcts(clean: dict) -> list[float]:
@@ -376,9 +390,10 @@ def check_summary(summary: str, source_text: str, clean: dict) -> list[str]:
 
     金额 / 计数：换算量级后和原文里某个数差不到 0.6%（「1158 亿」对「$115.8 billion」）。
     百分比：和原文里某个数、或者已核对数字算出的同比差不到 0.6 个百分点（「增长 103%」对 103.2%）。
+    百分点 / pp / bps：原文写出来的，或者原文同一行两个百分比之差，差不到 0.15 个百分点。
     """
     text = _SUM_SKIP_RE.sub(" ", summary.translate(_LOOSE))
-    amounts, pcts = _source_values(source_text)
+    amounts, pcts, diffs = _source_values(source_text)
     pcts += _derived_pcts(clean)
     bad = []
     for num, word in _SUM_NUM_RE.findall(text):
@@ -389,6 +404,9 @@ def check_summary(summary: str, source_text: str, clean: dict) -> list[str]:
         w = word.lower()
         if w in ("%", "％"):
             ok = any(abs(v - p) <= 0.6 for p in pcts)
+        elif w in ("个百分点", "百分点", "pp", "bps"):
+            pts = v / 100 if w == "bps" else v
+            ok = any(abs(pts - p) <= 0.15 for p in pcts + diffs)
         else:
             v *= _SUM_MULT.get(w, 1)
             ok = any(abs(v - a) <= max(abs(a) * 0.006, 0.006) for a in amounts)
