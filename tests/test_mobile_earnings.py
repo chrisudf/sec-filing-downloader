@@ -769,9 +769,21 @@ def test_feed_carries_recent_briefs(earn, monkeypatch):
     assert items[0] == {"id": f"brief:{ACC}", "kind": "brief", "ticker": "AAA",
                         "date": datetime.fromisoformat(fresh).astimezone(ET).date().isoformat(),
                         "title": rec["title"], "detail": rec["body"], "tier": "important",
-                        "url": rec["urls"]["exhibit"]}
+                        "url": rec["urls"]["exhibit"],
+                        "ts": int(datetime.fromisoformat(fresh).timestamp())}
     theirs = client.get("/api/m/feed", headers=other).json()["items"]
     assert not [i for i in theirs if i["kind"] == "brief"]           # 名单里没有这只票的人看不到
+
+    # 带 days 的动态（14 天历史）也带上速看，按 days 截
+    hist = client.get("/api/m/feed?days=14", headers=h).json()["items"]
+    assert [i["id"] for i in hist if i["kind"] == "brief"] == [f"brief:{ACC}"]
+    old = datetime.fromtimestamp(now - 3 * 86400, timezone.utc).isoformat()
+    run_one(acc="0000000001-26-000002", accepted=old)
+    one_day = client.get("/api/m/feed?days=1", headers=h).json()["items"]
+    assert [i["id"] for i in one_day if i["kind"] == "brief"] == [f"brief:{ACC}"]
+    four = client.get("/api/m/feed?days=4", headers=h).json()["items"]
+    assert [i["id"] for i in four if i["kind"] == "brief"] == [f"brief:{ACC}",
+                                                                 "brief:0000000001-26-000002"]
 
 
 # ---------------------------------------------------------------- 推送
@@ -801,7 +813,7 @@ def test_brief_pref_defaults_on_and_can_be_switched_off(earn):
     assert client.get("/api/m/me/notify", headers=h).json()["prefs"]["brief"] is True
     r = client.put("/api/m/me/notify", json={"brief": False}, headers=h)
     assert r.json()["prefs"] == {"state": True, "filing": True, "insider": True,
-                                 "calendar": False, "brief": False}
+                                 "calendar": False, "zone_live": False, "brief": False}
     r = client.put("/api/m/me/notify", json={"calendar": True}, headers=h)
     assert r.json()["prefs"]["brief"] is False                       # 改别的不动它
 
@@ -819,7 +831,7 @@ def test_prefs_table_from_before_this_feature_gains_the_column(tmp_path):
     con.commit()
     con.close()
     assert store.get_prefs(uid, path=db) == {"state": False, "filing": True, "insider": True,
-                                             "calendar": True, "brief": True}
+                                             "calendar": True, "zone_live": False, "brief": True}
 
 
 def test_push_goes_to_users_who_watch_the_ticker(phones):

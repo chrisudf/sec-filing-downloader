@@ -166,7 +166,7 @@ def test_zone_live_pref_defaults_off_and_old_apps_are_unaffected(env):   # noqa:
     assert r.json()["prefs"]["zone_live"] is True
     r = client.put("/api/m/me/notify", json={"state": False}, headers=h)
     assert r.json()["prefs"] == {"state": False, "filing": True, "insider": True, "calendar": False,
-                                 "zone_live": True}
+                                 "zone_live": True, "brief": True}
 
 
 def test_old_database_gets_zone_live_column(tmp_path):
@@ -183,7 +183,7 @@ def test_old_database_gets_zone_live_column(tmp_path):
     con.commit()
     con.close()
     assert store.get_prefs(1, path=path) == {"state": False, "filing": True, "insider": True,
-                                             "calendar": True, "zone_live": False}
+                                             "calendar": True, "zone_live": False, "brief": True}
     assert store.set_prefs(1, {"zone_live": True}, path=path)["zone_live"] is True
     assert store.list_alerts(1, path=path) == []
 
