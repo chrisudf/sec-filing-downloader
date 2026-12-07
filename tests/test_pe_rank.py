@@ -161,7 +161,7 @@ def test_csv_rows_flatten_all_kinds():
     assert recs[0]["gaap_3y_p50"] == 51 and recs[1]["skip"] == "index"
     assert recs[0]["fy2_label"] == "FY2028(至2028-01)"
     # PEG 已删（LESSONS.md 2026-10-12）：Yahoo 组只留 tPE 做对账
-    assert pr.HEADER[-1] == "Yahoo tPE" and "PEG" not in pr.HEADER
+    assert "Yahoo tPE" in pr.HEADER and "PEG" not in pr.HEADER
     assert recs[0]["yahoo_tpe"] == 28.47 and "yahoo_peg" not in recs[0]
 
 
@@ -730,3 +730,83 @@ def test_hg_mark_on_ttm_cell():
     text, _ = pr.render([r], "2026-12-04")
     line = [ln for ln in text.splitlines() if ln.startswith(f"| {r['ticker']} ")][0]
     assert line.split(" | ")[2].endswith("⇡")
+
+
+# ---- EPS 下修压力测试（bear_reading / op_max_drawdown）----
+def _ann(*vals):
+    return {f"{2010 + i}-12-31": {"val": v} for i, v in enumerate(vals)}
+
+
+def test_op_max_drawdown_peak_to_trough():
+    d = pr.op_max_drawdown(_ann(100, 120, 90, 60, 150, 140))
+    assert d == {"dd": 60 / 120 - 1, "peak": "2011-12-31", "trough": "2013-12-31"}
+    # 跌穿零 = 转亏，dd < −1
+    assert pr.op_max_drawdown(_ann(100, -12))["dd"] == pytest.approx(-1.12)
+    # 一路上涨、负的起点之后才有正峰值：没有回撤
+    assert pr.op_max_drawdown(_ann(-5, 10, 20, 30)) is None
+    assert pr.op_max_drawdown({}) is None
+
+
+def _bear_row(**gaap):
+    m = {"pe": 20.0, "eps": 5.0, "date": TODAY.isoformat(), "fresh": True,
+         "p3": {10: 15.0, 25: 18.0, 50: 22.0, 75: 26.0, 90: 30.0}}
+    m.update(gaap)
+    return {"ticker": "X", "close": 100.0, "px_date": TODAY, "gaap": m}
+
+
+def test_bear_reading_implied_cut_and_prices():
+    b = pr.bear_reading(_bear_row())
+    assert b["implied_cut"] == pytest.approx(1 - 100 / (5 * 18))      # 现价高于 EPS×P25：负 = 无
+    assert b["px"] == {"0.3": pytest.approx(5 * 0.7 * 15), "0.5": pytest.approx(5 * 0.5 * 15)}
+    cheap = pr.bear_reading(dict(_bear_row(), close=45.0))
+    assert cheap["implied_cut"] == pytest.approx(0.5)                 # 45 = 5 × 0.5 × 18
+    # 读回来的 JSON：分位键是字符串
+    js = pr.bear_reading(_bear_row(p3={"10": 15.0, "25": 18.0}))
+    assert js["px"]["0.5"] == pytest.approx(37.5)
+    # 没有 eps 字段的旧结果 / 外国发行人：退回 收盘 ÷ PE
+    assert pr.bear_reading(_bear_row(eps=None))["eps"] == pytest.approx(5.0)
+
+
+def test_bear_reading_refuses_unusable_rows():
+    assert pr.bear_reading(_bear_row(fresh=False)) is None            # † 行：旧窗口配今天的价
+    assert pr.bear_reading(_bear_row(p3=None)) is None
+    assert pr.bear_reading(_bear_row(p3={10: 15.0, 50: 22.0})) is None  # 缺 P25
+    assert pr.bear_reading({"ticker": "X", "close": 1.0, "gaap": {"err": "x"}}) is None
+
+
+def test_bear_reading_uses_restored_eps_and_clean_band():
+    clean = {"p3": {10: 30.0, 25: 36.0}}
+    # 还原的是今天：EPS = 收盘 ÷ 还原后的 PE，带子换 clean
+    r = _bear_row(onetime={"pe": 25.0, "asof": TODAY.isoformat(), "ratio": 1.25, "clean": clean})
+    b = pr.bear_reading(r)
+    assert b["eps"] == pytest.approx(4.0) and b["p_mid"] == 36.0 and b["p_lo"] == 30.0
+    # 还原的是旧点（† 行退回旧窗口）：同一扇窗口的 EPS 按同一比例还原
+    r = _bear_row(fresh=False, onetime={"pe": 25.0, "asof": "2026-01-02", "ratio": 1.25,
+                                        "clean": clean})
+    assert pr.bear_reading(r)["eps"] == pytest.approx(5.0 / 1.25)
+    # 还原后亏损：不给
+    r = _bear_row(onetime={"pe": None, "asof": TODAY.isoformat(), "ratio": None, "clean": {}})
+    assert pr.bear_reading(r) is None
+
+
+def test_bear_columns_in_table_and_csv():
+    r = _row()
+    r["bear"] = pr.bear_reading(dict(_bear_row(), close=45.0))
+    r["op_dd"] = {"dd": -1.12, "peak": "2008-01-27", "trough": "2010-01-31"}
+    text, _ = pr.render([r, _row(ticker="KO")], "2026-12-04")
+    lines = [ln for ln in text.splitlines() if ln.startswith("| ")]
+    assert all(ln.count("|") == len(pr.HEADER) + 1 for ln in lines)
+    nv = [ln for ln in lines if ln.startswith("| NVDA ")][0]
+    assert nv.endswith("| −50% | 52/38 | 转亏(2008→2010) |")
+    ko = [ln for ln in lines if ln.startswith("| KO ")][0]
+    assert ko.endswith("| — | — | — |")                            # 旧结果没有这两项
+    assert pr._bear_cells({"bear": pr.bear_reading(_bear_row()),
+                           "op_dd": {"dd": -0.281, "peak": "2012-12-31",
+                                     "trough": "2017-12-31"}}) == ["无", "52/38", "−28%(2012→2017)"]
+    recs = pr.csv_rows([r, {"ticker": "QQQ", "skip": "index"}])
+    assert list(recs[0]) == list(recs[1])
+    assert recs[0]["bear_implied_cut"] == pytest.approx(0.5)
+    assert recs[0]["bear_px_30"] == pytest.approx(52.5) and recs[0]["bear_px_50"] == pytest.approx(37.5)
+    assert recs[0]["op_max_dd"] == -1.12 and recs[0]["op_dd_trough"] == "2010-01-31"
+    # 整份 payload 仍是严格 JSON
+    json.loads(json.dumps(pr._jsonable(r), allow_nan=False))
