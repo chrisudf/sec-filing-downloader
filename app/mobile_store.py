@@ -17,7 +17,8 @@ SQLite 一个文件（默认 jobs/mobile/mobile.db，compose 里 jobs 是持久�
     python -m app.mobile_store list-users
     python -m app.mobile_store backup 目标路径.db          # 在线备份一份（服务照跑），并做完整性检查
 
-token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐）。库被拿走也登不进来。
+token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐，参数跟着每条记录存，
+登录时发现参数旧了就顺手按现行参数重算）。库被拿走也登不进来。
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -68,7 +70,10 @@ CREATE TABLE IF NOT EXISTS credentials (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     salt    BLOB NOT NULL,
     hash    BLOB NOT NULL,
-    updated REAL NOT NULL
+    updated REAL NOT NULL,
+    -- 这条摘要是用什么参数算的（"scrypt:log2(N):r:p"）。默认值是加这一列之前一直用的那组：
+    -- 老库补列后，已有的行自然被标成它
+    kdf     TEXT NOT NULL DEFAULT 'scrypt:14:8:1'
 );
 -- 邀请码：一次性。used_by 不设外键 —— 用的人后来删号了，这个码也不能复活
 CREATE TABLE IF NOT EXISTS invites (
@@ -85,11 +90,16 @@ CREATE TABLE IF NOT EXISTS reset_codes (
     created   REAL NOT NULL,
     failures  INTEGER NOT NULL DEFAULT 0
 );
--- 密码连错几次就先锁一阵：按用户名记
-CREATE TABLE IF NOT EXISTS login_failures (
-    name  TEXT PRIMARY KEY,
+-- 密码连错几次就先锁一阵：按「用户名 + 来源 IP」记，只锁试的那个来源 —— 按用户名锁的话，
+-- 知道用户名的人随便输几次错密码就能把本人一直挡在外面。ip = '*' 的那一行是这个用户名
+-- 不分来源的总数（换着 IP 试密码的兜底），first 是它这一窗的起点
+CREATE TABLE IF NOT EXISTS login_fails (
+    name  TEXT NOT NULL,
+    ip    TEXT NOT NULL,
     count INTEGER NOT NULL,
-    last  REAL NOT NULL
+    first REAL NOT NULL,
+    last  REAL NOT NULL,
+    PRIMARY KEY (name, ip)
 );
 -- 推送：一台设备一行。token 是主键 —— 同一台手机换了登录用户，这一行跟着换人
 CREATE TABLE IF NOT EXISTS devices (
@@ -165,23 +175,73 @@ CREATE TABLE IF NOT EXISTS signups (
     hash        BLOB NOT NULL,
     code_hash   TEXT NOT NULL,
     created     REAL NOT NULL,
-    failures    INTEGER NOT NULL DEFAULT 0
+    failures    INTEGER NOT NULL DEFAULT 0,
+    kdf         TEXT NOT NULL DEFAULT 'scrypt:14:8:1'   -- hash 是用什么参数算的，开号时照抄
+);
+-- 价格提醒：现价涨到 / 跌到某个数就推一条。触发一次记下时间、不再推，重新打开（rearm）才再等
+CREATE TABLE IF NOT EXISTS price_alerts (
+    id           INTEGER PRIMARY KEY,
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker       TEXT NOT NULL,
+    kind         TEXT NOT NULL,         -- above：现价 >= price；below：现价 <= price
+    price        REAL NOT NULL,
+    created      REAL NOT NULL,
+    triggered_at REAL                   -- NULL = 还在等
+);
+CREATE INDEX IF NOT EXISTS price_alerts_user ON price_alerts(user_id);
+-- 盘中进价值区提醒（zone_live）的记账：上一次看到这只票在这个人价值区的哪一边、当时的区间
+-- （区间变了就重新记，不当成行情变化）、「进入」和「跌破」各自上一次推是纽约时间哪一天
+CREATE TABLE IF NOT EXISTS zone_live (
+    user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker    TEXT NOT NULL,
+    pos       TEXT NOT NULL,
+    lo        REAL NOT NULL,
+    hi        REAL NOT NULL,
+    in_day    TEXT,
+    below_day TEXT,
+    PRIMARY KEY (user_id, ticker)
+);
+-- 盘中提醒（价格提醒 + zone_live）要发、还没发出去的：静音时段里触发的、推送服务暂时不通的
+-- 都先放这里，下一轮合成一条发
+CREATE TABLE IF NOT EXISTS alert_outbox (
+    id      INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ticker  TEXT NOT NULL,
+    text    TEXT NOT NULL,
+    created REAL NOT NULL
 );
 """
 
-PREF_KEYS = ("state", "filing", "insider", "calendar")
-# 日历（财报 / 除息）默认不推：它是已知的日程，不是新发生的事
-PREF_DEFAULTS = {"state": True, "filing": True, "insider": True, "calendar": False}
+PREF_KEYS = ("state", "filing", "insider", "calendar", "zone_live")
+# 日历（财报 / 除息）默认不推：它是已知的日程，不是新发生的事。
+# zone_live（盘中现价进入价值区 / 跌破下沿）默认不推：要服务器盘中一直去取报价，想要的人自己开
+PREF_DEFAULTS = {"state": True, "filing": True, "insider": True, "calendar": False,
+                 "zone_live": False}
+MAX_ALERTS = 50             # 每人最多这么多条价格提醒（触发过的也算，删掉或重新打开）
+ALERT_KINDS = ("above", "below")
+ALERT_PRICE_MAX = 1_000_000.0
+OUTBOX_KEEP = 24 * 3600     # 没发出去的盘中提醒最多留这么久
 MAX_DEVICES = 10
 INVITE_DAYS = 30
 # 永久码给的 expires：老版本 app 直接拿 expires 比大小，给 None 会显示成「已过期」，所以给个很远的时间
 PERMANENT_EXPIRES = 4102444800.0      # 2100-01-01
-MAX_FAILURES = 5            # 密码连错这么多次
-LOCK_SECONDS = 15 * 60      # 就锁这么久
+MAX_FAILURES = 5            # 同一个来源对同一个用户名密码连错这么多次
+LOCK_SECONDS = 15 * 60      # 就把这个来源锁这么久
+NAME_MAX_FAILURES = 50      # 一个用户名在 NAME_WINDOW 里不分来源总共错这么多次，所有来源都先停
+NAME_WINDOW = 15 * 60
+ANY_IP = "*"
+# 密码摘要的现行参数："scrypt:log2(N):r:p"。OWASP 现行建议里的一档（N=2^15, r=8, p=3，
+# 一次约 32 MB 内存、0.2 秒）。要再调就改这一行：老的摘要在本人下次密码登录时自动重算
+KDF = "scrypt:15:8:3"
+KDF_LEGACY = "scrypt:14:8:1"
+# 同时最多算这么多个：一次 32 MB，登录请求一拥而上时不让它把小机器的内存吃光
+_KDF_GATE = threading.BoundedSemaphore(2)
 PASSWORD_MIN, PASSWORD_MAX = 8, 200
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{2,31}$")
 SEEN_KEEP_DAYS = 90
 RESET_MINUTES = 15          # 重置码有效期
+REAUTH_MINUTES = 10         # 「再确认是本人」之后这么久内，管理员的写操作不用再输密码
+DISABLED_MSG = "账号已停用，找管理员"
 RESET_MAX_FAILURES = 5      # 对着一个用户名输错这么多次重置码，这个码就作废
 # 重置码要在手机上照着打：8 位，去掉 0/O/1/I/L 这些容易看错的字符（约 40 位熵，15 分钟、错 5 次作废）
 RESET_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
@@ -223,6 +283,24 @@ def _migrate(con) -> None:
     _add_column(con, "users", "email", "TEXT")
     # 永久邀请码：不过期，但仍然只能注册一个账号
     _add_column(con, "invites", "permanent", "INTEGER NOT NULL DEFAULT 0")
+    # 密码摘要的参数：老库里的都是加这一列之前那组参数算的
+    _add_column(con, "credentials", "kdf", f"TEXT NOT NULL DEFAULT '{KDF_LEGACY}'")
+    # 注册到一半的人的密码摘要同理：升级前存进来的是老参数算的，开号时要照抄过去
+    _add_column(con, "signups", "kdf", f"TEXT NOT NULL DEFAULT '{KDF_LEGACY}'")
+    # 连错锁定原来按用户名记（login_failures），现在按「用户名 + 来源」记在 login_fails。
+    # 老表里只有还没过期的锁，丢掉最多是让被锁的人提前解锁
+    con.execute("DROP TABLE IF EXISTS login_failures")
+    # 管理员停用的账号：什么方式都登录不了，名单和设置留着，恢复后接着用
+    _add_column(con, "users", "disabled", "INTEGER NOT NULL DEFAULT 0")
+    # 这个 token 最近一次「再确认是本人」的时间（POST /me/reauth，或者刚用密码 / Google 登录）：
+    # 管理员的写操作要求它在 REAUTH_MINUTES 分钟内。记在库里而不是内存里：服务重启、
+    # 多个 worker 都认，token 作废时跟着这一行一起没
+    _add_column(con, "tokens", "reauth_at", "REAL")
+    # 这条推送登记是哪个登录（token 摘要）报上来的：单独让一台设备退出时，把它的登记一起摘掉。
+    # 老行是 NULL，那台设备下次打开 app 重新登记时补上
+    _add_column(con, "devices", "session", "TEXT")
+    # 通知类别 zone_live：老库里已有的人一律是关
+    _add_column(con, "notify_prefs", "zone_live", "INTEGER NOT NULL DEFAULT 0")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) "
                 "WHERE email IS NOT NULL")
 
@@ -315,6 +393,8 @@ def new_token(name: str, *, path: Path | None = None) -> str:
         row = con.execute("SELECT id FROM users WHERE name = ?", (normalize_name(name),)).fetchone()
         if row is None:
             raise ValueError(f"没有用户 {name}")
+        if _disabled(con, row["id"]):
+            raise ValueError(f"用户 {name} 已停用：先 enable-user")
         return _issue(con, row["id"])
 
 
@@ -337,9 +417,161 @@ def sign_out_user(uid: int, *, path: Path | None = None) -> int:
 
 
 def revoke_token(token: str, *, path: Path | None = None) -> None:
-    """作废这一个 token（退出登录）。"""
+    """作废这一个 token（退出登录），它报上来的推送登记一起摘掉。"""
     with connect(path) as con:
+        con.execute("DELETE FROM devices WHERE session = ?", (_hash(token),))
         con.execute("DELETE FROM tokens WHERE token_hash = ?", (_hash(token),))
+
+
+def _drop_orphan_devices(con, uid: int) -> None:
+    """登录已经作废的那些设备，推送登记也摘掉（退出了就不该再收到这个账号的通知）。
+    只动记了是哪个登录报上来的行；老行（session 为空）分不清是哪台的，留着。"""
+    con.execute("DELETE FROM devices WHERE user_id = ? AND session IS NOT NULL AND session NOT IN "
+                "(SELECT token_hash FROM tokens WHERE user_id = ?)", (uid, uid))
+
+
+def _drop_devices_after_revoke(con, uid: int) -> bool:
+    """批量作废了别的登录（退出其他设备、改密码、重置密码）之后摘推送登记：作废的登录报上来的，
+    加上分不清是哪台的老登记（升级前报上来的，session 为空）—— 退出的设备不能接着收这个账号的
+    通知。返回有没有摘掉老登记：本机的那条可能也在里面，调用方让 app 重新登记一次。"""
+    legacy = con.execute("DELETE FROM devices WHERE user_id = ? AND session IS NULL",
+                         (uid,)).rowcount
+    _drop_orphan_devices(con, uid)
+    return legacy > 0
+
+
+# --------------------------------------------------------------------------
+# 登录设备：一个 token 一台。对外的编号是 token 摘要的前 12 位（摘要本身不往外给）
+# --------------------------------------------------------------------------
+
+SESSION_ID_LEN = 12
+_SESSION_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def session_id(token: str) -> str:
+    return _hash(token)[:SESSION_ID_LEN]
+
+
+def list_sessions(uid: int, current: str | None = None, *, now: float | None = None,
+                  path: Path | None = None) -> list[dict]:
+    """这个人现在还有效的登录，最近用过的在前。current 是发请求的这个 token（标出「本机」）。
+    last_used 一小时最多刷新一次（TOKEN_TOUCH_SECONDS），不是精确到秒的。"""
+    cur = _hash(current) if current else ""
+    with connect(path) as con:
+        _purge_idle(con, time.time() if now is None else now)
+        return [{"id": r["token_hash"][:SESSION_ID_LEN], "created": r["created"],
+                 "last_used": r["last_used"], "current": r["token_hash"] == cur}
+                for r in con.execute(
+                    "SELECT token_hash, created, last_used FROM tokens WHERE user_id = ? "
+                    "ORDER BY COALESCE(last_used, created) DESC, created DESC", (uid,))]
+
+
+def revoke_session(uid: int, sid: str, *, current: str | None = None,
+                   path: Path | None = None) -> str:
+    """让这个人的某一台设备退出。返回 "ok" / "missing"（没有这个编号）/ "current"
+    （是发请求的这一台：不在这里删，走退出登录）。"""
+    if not _SESSION_ID_RE.match(sid or ""):
+        return "missing"
+    with connect(path) as con:
+        row = con.execute("SELECT token_hash FROM tokens WHERE user_id = ? AND "
+                          "substr(token_hash, 1, ?) = ?", (uid, SESSION_ID_LEN, sid)).fetchone()
+        if row is None:
+            return "missing"
+        if current and row["token_hash"] == _hash(current):
+            return "current"
+        con.execute("DELETE FROM tokens WHERE token_hash = ?", (row["token_hash"],))
+        _drop_orphan_devices(con, uid)
+        return "ok"
+
+
+def revoke_other_sessions(uid: int, keep: str, *, path: Path | None = None) -> tuple[int, bool]:
+    """除了 keep 这个 token，这个人别的登录全部作废，它们的推送登记一起摘掉。
+    返回 (作废了几个, 有没有摘掉分不清是哪台的老登记)。
+
+    老登记（升级前报上来的，没记是哪个登录）分不清是别的设备还是本机的：和 sign_out_user
+    一个口径，一起摘掉 —— 退出的设备不能接着收通知；本机的那条可能也在里面，所以第二个
+    返回值为真时 app 要把本机重新登记一次。"""
+    kept = _hash(keep)
+    with connect(path) as con:
+        n = con.execute("DELETE FROM tokens WHERE user_id = ? AND token_hash != ?",
+                        (uid, kept)).rowcount
+        return n, _drop_devices_after_revoke(con, uid)
+
+
+# --------------------------------------------------------------------------
+# 再确认是本人：管理员的写操作要求当前 token 在 REAUTH_MINUTES 分钟内确认过
+# --------------------------------------------------------------------------
+
+def mark_reauth(token: str, *, now: float | None = None, path: Path | None = None) -> None:
+    with connect(path) as con:
+        con.execute("UPDATE tokens SET reauth_at = ? WHERE token_hash = ?",
+                    (time.time() if now is None else now, _hash(token)))
+
+
+def reauth_fresh(token: str, *, now: float | None = None, path: Path | None = None) -> bool:
+    now = time.time() if now is None else now
+    with connect(path) as con:
+        row = con.execute("SELECT reauth_at FROM tokens WHERE token_hash = ?",
+                          (_hash(token),)).fetchone()
+    return bool(row and row["reauth_at"] is not None
+                and 0 <= now - row["reauth_at"] < REAUTH_MINUTES * 60)
+
+
+# --------------------------------------------------------------------------
+# 停用 / 删除用户（管理员）
+# --------------------------------------------------------------------------
+
+def _disabled(con, uid: int) -> bool:
+    row = con.execute("SELECT disabled FROM users WHERE id = ?", (uid,)).fetchone()
+    return bool(row and row["disabled"])
+
+
+def set_disabled(uid: int, disabled: bool, *, path: Path | None = None) -> int:
+    """停用 / 恢复一个账号，返回停用时作废了几个登录。
+
+    停用 = 全部登录作废、推送设备摘掉、没用的重置码和邮箱验证码作废，之后密码、Google、
+    重置码都登录不了（DISABLED_MSG）；名单、价值区、设置都留着。恢复后要重新登录。"""
+    with connect(path) as con:
+        if con.execute("UPDATE users SET disabled = ? WHERE id = ?",
+                       (int(bool(disabled)), uid)).rowcount == 0:
+            raise ValueError("没有这个用户")
+        if not disabled:
+            return 0
+        con.execute("DELETE FROM push_tickets WHERE token IN "
+                    "(SELECT token FROM devices WHERE user_id = ?)", (uid,))
+        con.execute("DELETE FROM devices WHERE user_id = ?", (uid,))
+        con.execute("DELETE FROM reset_codes WHERE user_id = ?", (uid,))
+        con.execute("DELETE FROM email_codes WHERE user_id = ?", (uid,))
+        return con.execute("DELETE FROM tokens WHERE user_id = ?", (uid,)).rowcount
+
+
+def set_disabled_by_name(name: str, disabled: bool, *, path: Path | None = None) -> int:
+    """命令行用。"""
+    with connect(path) as con:
+        row = con.execute("SELECT id FROM users WHERE name = ?", (normalize_name(name),)).fetchone()
+    if row is None:
+        raise ValueError(f"没有用户 {name}")
+    return set_disabled(row["id"], disabled, path=path)
+
+
+def _delete_user(con, uid: int) -> None:
+    """删掉这个人和他的一切（外键级联）：token、名单、价值区、设备、通知设置、推送记账。"""
+    name = con.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()["name"]
+    con.execute("DELETE FROM push_tickets WHERE token IN "
+                "(SELECT token FROM devices WHERE user_id = ?)", (uid,))
+    _clear_failures(con, name)
+    con.execute("DELETE FROM users WHERE id = ?", (uid,))
+
+
+def admin_delete_user(uid: int, *, path: Path | None = None) -> str:
+    """管理员删号：和本人在 app 里删号删的是同一批东西，不用对方的密码。返回被删的用户名。
+    能不能删（不能删自己、不能删别的管理员）由接口层把关。"""
+    with connect(path) as con:
+        row = con.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()
+        if row is None:
+            raise ValueError("没有这个用户")
+        _delete_user(con, uid)
+        return row["name"]
 
 
 # --------------------------------------------------------------------------
@@ -347,15 +579,25 @@ def revoke_token(token: str, *, path: Path | None = None) -> None:
 # --------------------------------------------------------------------------
 
 class AccountError(ValueError):
-    """给用户看的原因；locked=True 表示是连错太多被锁住了。"""
+    """给用户看的原因；locked=True 表示是连错太多被锁住了；code 是给 app 看的机器可读原因
+    （reauth_required：要先确认是本人；reauth_failed：给的密码 / Google 账号不对）。"""
 
-    def __init__(self, msg: str, locked: bool = False):
+    def __init__(self, msg: str, locked: bool = False, code: str | None = None):
         super().__init__(msg)
         self.locked = locked
+        self.code = code
 
 
-def _scrypt(password: str, salt: bytes) -> bytes:
-    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+def _scrypt(password: str, salt: bytes, kdf: str | None = None) -> bytes:
+    """按 kdf（"scrypt:log2(N):r:p"，不给 = 现行参数）算摘要。"""
+    algo, ln, r, p = (kdf or KDF).split(":")
+    if algo != "scrypt":
+        raise ValueError(f"不认识的密码摘要算法：{algo}")
+    n, r, p = 2 ** int(ln), int(r), int(p)
+    with _KDF_GATE:
+        # maxmem 默认 32 MiB，N=2^15、r=8 刚好超一点：按实际要用的两倍给
+        return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32,
+                              maxmem=2 * 128 * r * n)
 
 
 def normalize_name(name: str) -> str:
@@ -376,19 +618,33 @@ def check_password(password: str) -> None:
 
 def _set_password(con, uid: int, password: str) -> None:
     salt = secrets.token_bytes(16)
+    kdf = KDF
     con.execute(
-        "INSERT INTO credentials (user_id, salt, hash, updated) VALUES (?, ?, ?, ?) "
+        "INSERT INTO credentials (user_id, salt, hash, updated, kdf) VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT (user_id) DO UPDATE SET salt = excluded.salt, hash = excluded.hash, "
-        "updated = excluded.updated", (uid, salt, _scrypt(password, salt), time.time()))
+        "updated = excluded.updated, kdf = excluded.kdf",
+        (uid, salt, _scrypt(password, salt, kdf), time.time(), kdf))
 
 
 def _password_ok(con, uid: int, password: str) -> bool:
-    row = con.execute("SELECT salt, hash FROM credentials WHERE user_id = ?", (uid,)).fetchone()
+    row = con.execute("SELECT salt, hash, kdf FROM credentials WHERE user_id = ?",
+                      (uid,)).fetchone()
     if row is None:
         # 没有这个用户 / 没设过密码也照样算一次：不然从响应快慢就能看出用户名存不存在
         _scrypt(password, b"\0" * 16)
         return False
-    return hmac.compare_digest(_scrypt(password, row["salt"]), row["hash"])
+    return hmac.compare_digest(_scrypt(password, row["salt"], row["kdf"]), row["hash"])
+
+
+def _rehash_if_stale(con, uid: int, password: str) -> None:
+    """密码刚验对：摘要要是用旧参数算的，趁手里有明文按现行参数重算一遍（换新盐）。"""
+    row = con.execute("SELECT kdf FROM credentials WHERE user_id = ?", (uid,)).fetchone()
+    if row is not None and row["kdf"] != KDF:
+        _set_password(con, uid, password)
+
+
+def _clear_failures(con, name: str) -> None:
+    con.execute("DELETE FROM login_fails WHERE name = ?", (name,))
 
 
 def add_invite(note: str = "", *, permanent: bool = False, path: Path | None = None) -> str:
@@ -465,35 +721,55 @@ def register(invite: str, name: str, password: str, *, now: float | None = None,
         _set_password(con, uid, password)
         con.execute("UPDATE invites SET used_by = ?, used_at = ? WHERE code_hash = ?",
                     (name, now, _hash(invite.strip())))
-        return uid, _issue(con, uid)
+        return uid, _issue(con, uid, confirmed=True)
 
 
-def login(name: str, password: str, *, now: float | None = None,
+def login(name: str, password: str, *, ip: str = "", now: float | None = None,
           path: Path | None = None) -> tuple[dict, str]:
     """密码登录，返回 (用户, 新发的明文 token)。每登录一次发一个 token（一台设备一个）。
 
-    用户名不存在和密码不对给同一句话。同一个用户名连错 MAX_FAILURES 次锁 LOCK_SECONDS；
-    锁着的时候连密码都不验（不给继续试的机会）。"""
+    用户名不存在和密码不对给同一句话。同一个来源（ip）对同一个用户名连错 MAX_FAILURES 次，
+    这个来源锁 LOCK_SECONDS —— 别的来源不受影响，本人照常能登录。另有一道兜底：一个用户名在
+    NAME_WINDOW 里不分来源总共错了 NAME_MAX_FAILURES 次，所有来源都先停到这一窗结束（防换着
+    IP 试密码）。锁着的时候连密码都不验（不给继续试的机会）。"""
     now = time.time() if now is None else now
     name = normalize_name(name)
     with connect(path) as con:
-        fail = con.execute("SELECT count, last FROM login_failures WHERE name = ?",
-                           (name,)).fetchone()
+        fail = con.execute("SELECT count, last FROM login_fails WHERE name = ? AND ip = ?",
+                           (name, ip)).fetchone()
         if fail and fail["count"] >= MAX_FAILURES and now - fail["last"] < LOCK_SECONDS:
             wait = int((LOCK_SECONDS - (now - fail["last"])) // 60) + 1
             raise AccountError(f"密码连错太多次，{wait} 分钟后再试", locked=True)
+        total = con.execute("SELECT count, first FROM login_fails WHERE name = ? AND ip = ?",
+                            (name, ANY_IP)).fetchone()
+        if total and now - total["first"] >= NAME_WINDOW:
+            total = None                # 这一窗过了，重新数
+        if total and total["count"] >= NAME_MAX_FAILURES:
+            wait = int((NAME_WINDOW - (now - total["first"])) // 60) + 1
+            raise AccountError(f"这个账号被试了太多次密码，{wait} 分钟后再试", locked=True)
         user = con.execute("SELECT id, name, is_owner FROM users WHERE name = ?",
                            (name,)).fetchone()
         if _password_ok(con, user["id"] if user is not None else -1, password):
-            con.execute("DELETE FROM login_failures WHERE name = ?", (name,))
+            _rehash_if_stale(con, user["id"], password)
+            # 只清这个来源的：总数那一行是别人试出来的，不因为本人登录成功就给他们续上额度
+            con.execute("DELETE FROM login_fails WHERE name = ? AND ip = ?", (name, ip))
+            if _disabled(con, user["id"]):
+                # 密码对了才说：不让没密码的人试出哪个账号被停用了
+                con.commit()
+                raise AccountError(DISABLED_MSG, code="account_disabled")
             return ({"id": user["id"], "name": user["name"], "is_owner": bool(user["is_owner"])},
-                    _issue(con, user["id"]))
+                    _issue(con, user["id"], confirmed=True))
         # 锁过期后重新从 1 数
         count = 1 if not fail or now - fail["last"] >= LOCK_SECONDS else fail["count"] + 1
-        con.execute(
-            "INSERT INTO login_failures (name, count, last) VALUES (?, ?, ?) "
-            "ON CONFLICT (name) DO UPDATE SET count = excluded.count, last = excluded.last",
-            (name, count, now))
+        upsert = ("INSERT INTO login_fails (name, ip, count, first, last) VALUES (?, ?, ?, ?, ?) "
+                  "ON CONFLICT (name, ip) DO UPDATE SET count = excluded.count, "
+                  "first = excluded.first, last = excluded.last")
+        con.execute(upsert, (name, ip, count, now, now))
+        con.execute(upsert, (name, ANY_IP, total["count"] + 1 if total else 1,
+                             total["first"] if total else now, now))
+        # 顺手清掉早就过期的行：拿一堆不存在的用户名来试的话，不让这张表一直长
+        con.execute("DELETE FROM login_fails WHERE last < ?",
+                    (now - max(LOCK_SECONDS, NAME_WINDOW),))
         con.commit()                    # 记下这次失败，再抛（抛了会回滚）
         raise AccountError("用户名或密码不对")
 
@@ -504,8 +780,10 @@ def has_password(uid: int, *, path: Path | None = None) -> bool:
 
 
 def change_password(uid: int, old: str | None, new: str, *, keep_token: str | None = None,
-                    google_sub: str | None = None, path: Path | None = None) -> None:
+                    google_sub: str | None = None, path: Path | None = None) -> bool:
     """改密码，并作废这个用户别的 token（别的设备要重新登录）；keep_token 是当前这台的。
+    返回有没有摘掉分不清是哪台的老推送登记（和 revoke_other_sessions 一样，为真时 app 把
+    本机重新登记一次）。
 
     用 Google 注册、从没设过密码的人没有原密码：改成刚刚重新验证过的 Google 账号
     （google_sub，接口层验过 ID token）当凭据，设第一个密码。"""
@@ -516,6 +794,7 @@ def change_password(uid: int, old: str | None, new: str, *, keep_token: str | No
         _set_password(con, uid, new)
         con.execute("DELETE FROM tokens WHERE user_id = ? AND token_hash != ?",
                     (uid, _hash(keep_token) if keep_token else ""))
+        return _drop_devices_after_revoke(con, uid)
 
 
 def set_password(name: str, password: str, *, path: Path | None = None) -> None:
@@ -526,7 +805,7 @@ def set_password(name: str, password: str, *, path: Path | None = None) -> None:
         if row is None:
             raise ValueError(f"没有用户 {name}")
         _set_password(con, row["id"], password)
-        con.execute("DELETE FROM login_failures WHERE name = ?", (normalize_name(name),))
+        _clear_failures(con, normalize_name(name))
 
 
 def new_reset_code(uid: int, *, now: float | None = None, path: Path | None = None) -> str:
@@ -583,12 +862,17 @@ def reset_password(name: str, code: str, password: str, *, now: float | None = N
             con.commit()                # 记下这次错，再抛（抛了会回滚）
             raise bad
         uid = user["id"]
+        if _disabled(con, uid):
+            # 码对了才说（和密码登录一样）。码留着：恢复以后还在有效期内的话接着能用
+            raise AccountError(DISABLED_MSG, code="account_disabled")
         _set_password(con, uid, password)
         con.execute("DELETE FROM reset_codes WHERE user_id = ?", (uid,))
         con.execute("DELETE FROM tokens WHERE user_id = ?", (uid,))
-        con.execute("DELETE FROM login_failures WHERE name = ?", (user["name"],))
+        # 本机换了新 token，app 登录后会自己重新登记推送
+        _drop_devices_after_revoke(con, uid)
+        _clear_failures(con, user["name"])
         return ({"id": uid, "name": user["name"], "is_owner": bool(user["is_owner"])},
-                _issue(con, uid))
+                _issue(con, uid, confirmed=True))
 
 
 def _reauth_ok(con, uid: int, password: str | None, google_sub: str | None) -> bool:
@@ -602,6 +886,54 @@ def _reauth_ok(con, uid: int, password: str | None, google_sub: str | None) -> b
     return False
 
 
+def reauth_exempt(uid: int, *, path: Path | None = None) -> bool:
+    """既没设过密码、也没绑 Google 的账号（命令行建的、只用 token 登录）：没有东西可以拿来
+    再确认一次，敏感操作对它不设这道关。给它设个密码（set-password）这道关就生效了。"""
+    with connect(path) as con:
+        return _reauth_exempt(con, uid)
+
+
+def _reauth_exempt(con, uid: int) -> bool:
+    return (con.execute("SELECT 1 FROM credentials WHERE user_id = ?", (uid,)).fetchone() is None
+            and con.execute("SELECT 1 FROM identities WHERE provider = 'google' AND user_id = ?",
+                            (uid,)).fetchone() is None)
+
+
+def require_reauth(uid: int, password: str | None, google_sub: str | None = None, *,
+                   path: Path | None = None) -> None:
+    """换绑 / 解绑邮箱和 Google 之前再确认一次是本人。只拿着登录 token 不够：这几样改了以后
+    能走「忘记密码」把号拿走，等于绕过了改密码要原密码那道关。
+
+    有密码的验密码；没密码、绑了 Google 的验刚重新登录拿到的 Google 账号（google_sub）。
+    没给凭据抛 code=reauth_required，给了不对抛 code=reauth_failed。"""
+    with connect(path) as con:
+        if _reauth_exempt(con, uid):
+            return
+        has_pw = con.execute("SELECT 1 FROM credentials WHERE user_id = ?", (uid,)).fetchone()
+        if has_pw and password is None:
+            raise AccountError("要先输入密码，确认是你本人", code="reauth_required")
+        if not has_pw and not google_sub:
+            raise AccountError("要先用 Google 重新登录一次，确认是你本人", code="reauth_required")
+        if not _reauth_ok(con, uid, password, google_sub):
+            raise AccountError("密码不对" if has_pw else "这不是绑在这个账号上的 Google 账号",
+                               code="reauth_failed")
+
+
+def google_subject(uid: int, *, path: Path | None = None) -> str | None:
+    """这个人现在绑着的 Google 账号编号；没绑是 None。"""
+    with connect(path) as con:
+        r = con.execute("SELECT subject FROM identities WHERE provider = 'google' AND user_id = ?",
+                        (uid,)).fetchone()
+        return r["subject"] if r else None
+
+
+def get_email(uid: int, *, path: Path | None = None) -> str | None:
+    """这个人绑定的（验证过的）邮箱；没绑是 None。"""
+    with connect(path) as con:
+        r = con.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
+        return r["email"] if r else None
+
+
 def delete_account(uid: int, password: str | None, *, google_sub: str | None = None,
                    path: Path | None = None) -> None:
     """删号：用户、token、名单、价值区、设备、通知设置、推送记账全部删掉（外键级联）。
@@ -610,11 +942,7 @@ def delete_account(uid: int, password: str | None, *, google_sub: str | None = N
     with connect(path) as con:
         if not _reauth_ok(con, uid, password, google_sub):
             raise AccountError("密码不对")
-        name = con.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()["name"]
-        con.execute("DELETE FROM push_tickets WHERE token IN "
-                    "(SELECT token FROM devices WHERE user_id = ?)", (uid,))
-        con.execute("DELETE FROM login_failures WHERE name = ?", (name,))
-        con.execute("DELETE FROM users WHERE id = ?", (uid,))
+        _delete_user(con, uid)
 
 
 # --------------------------------------------------------------------------
@@ -670,7 +998,9 @@ def google_login(sub: str, email: str | None, *, path: Path | None = None
                                   "AND subject = ?", (sub,)).fetchone()
         if row is None:
             return None
-        return _user_row(con, row["user_id"]), _issue(con, row["user_id"])
+        if _disabled(con, row["user_id"]):
+            raise AccountError(DISABLED_MSG, code="account_disabled")
+        return _user_row(con, row["user_id"]), _issue(con, row["user_id"], confirmed=True)
 
 
 def google_register(invite: str, name: str, sub: str, email: str | None, *,
@@ -698,7 +1028,7 @@ def google_register(invite: str, name: str, sub: str, email: str | None, *,
         _claim_email(con, uid, email)
         con.execute("UPDATE invites SET used_by = ?, used_at = ? WHERE code_hash = ?",
                     (name, now, _hash(invite.strip())))
-        return uid, _issue(con, uid)
+        return uid, _issue(con, uid, confirmed=True)
 
 
 def link_google(uid: int, sub: str, email: str | None, *, path: Path | None = None) -> None:
@@ -795,7 +1125,7 @@ def start_signup(invite: str, name: str, password: str, email: str, *, now: floa
     email = normalize_email(email)
     code = _email_code()
     salt = secrets.token_bytes(16)
-    pw_hash = _scrypt(password, salt)           # 慢，放在拿写锁之前算
+    pw_hash = _scrypt(password, salt, KDF)      # 慢，放在拿写锁之前算
     invite_hash = _hash(invite.strip())
     with connect(path) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -812,12 +1142,12 @@ def start_signup(invite: str, name: str, password: str, email: str, *, now: floa
         if prev and now - prev["created"] < RESEND_SECONDS:
             raise AccountError(f"刚发过，{int(RESEND_SECONDS - (now - prev['created'])) + 1} 秒后再试")
         con.execute(
-            "INSERT INTO signups (email, name, invite_hash, salt, hash, code_hash, created, failures) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (email) DO UPDATE SET "
+            "INSERT INTO signups (email, name, invite_hash, salt, hash, code_hash, created, failures, "
+            "kdf) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT (email) DO UPDATE SET "
             "name = excluded.name, invite_hash = excluded.invite_hash, salt = excluded.salt, "
             "hash = excluded.hash, code_hash = excluded.code_hash, created = excluded.created, "
-            "failures = 0",
-            (email, name, invite_hash, salt, pw_hash, _hash(code), now))
+            "failures = 0, kdf = excluded.kdf",
+            (email, name, invite_hash, salt, pw_hash, _hash(code), now, KDF))
     return email, code
 
 
@@ -867,8 +1197,10 @@ def confirm_signup(email: str, code: str, *, now: float | None = None,
             raise give_up("这个邮箱已经注册过了：直接登录，忘了密码可以用邮箱找回")
         uid = con.execute("INSERT INTO users (name, is_owner, created, email) VALUES (?, 0, ?, ?)",
                           (row["name"], now, email)).lastrowid
-        con.execute("INSERT INTO credentials (user_id, salt, hash, updated) VALUES (?, ?, ?, ?)",
-                    (uid, row["salt"], row["hash"], now))
+        # kdf 照抄 signups 里记的：不写就落成列默认的 KDF_LEGACY，新参数算的摘要永远验不对；
+        # 升级前开始注册的那几条是老参数算的，也不能一律写 KDF
+        con.execute("INSERT INTO credentials (user_id, salt, hash, updated, kdf) "
+                    "VALUES (?, ?, ?, ?, ?)", (uid, row["salt"], row["hash"], now, row["kdf"]))
         con.execute("UPDATE invites SET used_by = ?, used_at = ? WHERE code_hash = ?",
                     (row["name"], now, row["invite_hash"]))
         con.execute("DELETE FROM signups WHERE email = ?", (email,))
@@ -891,7 +1223,7 @@ def start_email_reset(login: str, *, now: float | None = None,
         # 查「刚发过没有」和换新码在同一个拿了写锁的事务里：并发的两个请求只有一个能发信
         con.execute("BEGIN IMMEDIATE")
         user = _find_user(con, login)
-        if user is None:
+        if user is None or _disabled(con, user["id"]):
             return None
         email = con.execute("SELECT email FROM users WHERE id = ?", (user["id"],)).fetchone()["email"]
         if not email:
@@ -903,11 +1235,13 @@ def start_email_reset(login: str, *, now: float | None = None,
         return email, user["name"], _new_reset_code(con, user["id"], now)
 
 
-def _issue(con, uid: int) -> str:
+def _issue(con, uid: int, *, confirmed: bool = False) -> str:
+    """发一个 token。confirmed：这个 token 是刚验过密码 / Google / 重置码换来的，
+    算「刚确认过是本人」（见 reauth_fresh）；命令行发的不算。"""
     token = secrets.token_urlsafe(32)
     now = time.time()
-    con.execute("INSERT INTO tokens (token_hash, user_id, created, last_used) VALUES (?, ?, ?, ?)",
-                (_hash(token), uid, now, now))
+    con.execute("INSERT INTO tokens (token_hash, user_id, created, last_used, reauth_at) "
+                "VALUES (?, ?, ?, ?, ?)", (_hash(token), uid, now, now, now if confirmed else None))
     return token
 
 
@@ -922,9 +1256,10 @@ def user_for_token(token: str, *, now: float | None = None,
     th = _hash(token)
     with connect(path) as con:
         row = con.execute(
-            "SELECT u.id, u.name, u.is_owner, t.last_used FROM tokens t "
+            "SELECT u.id, u.name, u.is_owner, u.disabled, t.last_used FROM tokens t "
             "JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?", (th,)).fetchone()
-        if row is None:
+        if row is None or row["disabled"]:
+            # 停用时 token 已经全删了；这里再挡一道，防的是停用以后又从别的路发出来的
             return None
         last = row["last_used"]
         if last is None:
@@ -950,7 +1285,7 @@ def list_users(*, now: float | None = None, path: Path | None = None) -> list[di
     with connect(path) as con:
         _purge_idle(con, time.time() if now is None else now)
         return [dict(r) for r in con.execute(
-            "SELECT u.id, u.name, u.is_owner, u.created, "
+            "SELECT u.id, u.name, u.is_owner, u.created, u.disabled, "
             "(SELECT COUNT(*) FROM tokens t WHERE t.user_id = u.id) AS tokens, "
             "(SELECT MAX(t.last_used) FROM tokens t WHERE t.user_id = u.id) AS last_seen, "
             "(SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id) AS devices, "
@@ -1030,19 +1365,23 @@ def delete_zone(uid: int, ticker: str, *, path: Path | None = None) -> None:
 # --------------------------------------------------------------------------
 
 def add_device(uid: int, token: str, platform: str, fcm: str | None = None, *,
-               path: Path | None = None) -> int:
+               session: str | None = None, path: Path | None = None) -> int:
     """登记一台设备（已存在就更新，换了用户就换人），返回这个用户现在有几台。
     fcm 每次登记都整个换掉：旧版 app 不报，就清掉，回到只走 Expo。
     Firebase 设备号认的是手机上这次安装，不认账号：别的用户名下还挂着同一个号（换账号登录、
-    旧行没删），就从那边摘掉，免得把别人的通知直发到这台手机。"""
+    旧行没删），就从那边摘掉，免得把别人的通知直发到这台手机。
+    session 是报这条登记的登录 token（明文，这里只存摘要）：那个登录被单独作废时，这条跟着摘掉。"""
+    sess = _hash(session) if session else None
     with connect(path) as con:
         if fcm:
             con.execute("UPDATE devices SET fcm = NULL WHERE fcm = ? AND user_id != ?", (fcm, uid))
         con.execute(
-            "INSERT INTO devices (token, user_id, platform, updated, fcm) VALUES (?, ?, ?, ?, ?) "
+            "INSERT INTO devices (token, user_id, platform, updated, fcm, session) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (token) DO UPDATE SET user_id = excluded.user_id, "
-            "platform = excluded.platform, updated = excluded.updated, fcm = excluded.fcm",
-            (token, uid, platform, time.time(), fcm))
+            "platform = excluded.platform, updated = excluded.updated, fcm = excluded.fcm, "
+            "session = excluded.session",
+            (token, uid, platform, time.time(), fcm, sess))
         # 超了就丢最久没更新的（换过很多台手机、旧 token 又没被推送服务判失效）
         con.execute(
             "DELETE FROM devices WHERE user_id = ? AND token NOT IN "
@@ -1082,7 +1421,7 @@ def users_with_devices(*, path: Path | None = None) -> list[dict]:
 
 def get_prefs(uid: int, *, path: Path | None = None) -> dict[str, bool]:
     with connect(path) as con:
-        row = con.execute("SELECT state, filing, insider, calendar FROM notify_prefs "
+        row = con.execute("SELECT state, filing, insider, calendar, zone_live FROM notify_prefs "
                           "WHERE user_id = ?", (uid,)).fetchone()
     return {k: bool(row[k]) for k in PREF_KEYS} if row else dict(PREF_DEFAULTS)
 
@@ -1093,9 +1432,10 @@ def set_prefs(uid: int, changes: dict[str, bool], *, path: Path | None = None) -
              **{k: bool(v) for k, v in changes.items() if k in PREF_KEYS and v is not None}}
     with connect(path) as con:
         con.execute(
-            "INSERT INTO notify_prefs (user_id, state, filing, insider, calendar) "
-            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET state = excluded.state, "
-            "filing = excluded.filing, insider = excluded.insider, calendar = excluded.calendar",
+            "INSERT INTO notify_prefs (user_id, state, filing, insider, calendar, zone_live) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET state = excluded.state, "
+            "filing = excluded.filing, insider = excluded.insider, calendar = excluded.calendar, "
+            "zone_live = excluded.zone_live",
             (uid, *(int(prefs[k]) for k in PREF_KEYS)))
     return prefs
 
@@ -1119,6 +1459,151 @@ def set_quiet(uid: int, quiet: dict | None, *, path: Path | None = None) -> None
                 "ON CONFLICT (user_id) DO UPDATE SET start = excluded.start, "
                 "end = excluded.end, tz = excluded.tz",
                 (uid, quiet["start"], quiet["end"], quiet["tz"]))
+
+
+# --------------------------------------------------------------------------
+# 盘中提醒：价格提醒、zone_live 的记账、待发的（检查和发送在 mobile_alerts.py）
+# --------------------------------------------------------------------------
+
+class AlertError(ValueError):
+    """价格提醒填得不对 / 超了上限。接口回 400，code 给 app 分辨。"""
+
+    def __init__(self, msg: str, code: str | None = None):
+        super().__init__(msg)
+        self.code = code
+
+
+def _alert_row(r) -> dict:
+    return {"id": r["id"], "ticker": r["ticker"], "kind": r["kind"], "price": r["price"],
+            "created": r["created"], "triggered_at": r["triggered_at"]}
+
+
+def list_alerts(uid: int, *, path: Path | None = None) -> list[dict]:
+    """这个人的价格提醒：还在等的在前（新建的在前），触发过的在后（刚触发的在前）。"""
+    with connect(path) as con:
+        return [_alert_row(r) for r in con.execute(
+            "SELECT id, ticker, kind, price, created, triggered_at FROM price_alerts "
+            "WHERE user_id = ? ORDER BY triggered_at IS NOT NULL, "
+            "COALESCE(triggered_at, created) DESC, id DESC", (uid,))]
+
+
+def add_alert(uid: int, ticker: str, kind: str, price: float, *, now: float | None = None,
+              path: Path | None = None) -> dict:
+    """加一条。ticker 的格式由调用方先验过。上限 MAX_ALERTS（触发过的也算）。"""
+    if kind not in ALERT_KINDS:
+        raise AlertError("kind 只能是 above（涨到）或 below（跌到）")
+    try:
+        price = round(float(price), 4)
+    except (TypeError, ValueError, OverflowError):
+        raise AlertError("价格要是一个正数") from None
+    if not 0 < price <= ALERT_PRICE_MAX:        # NaN 两头都不满足，也落在这里
+        raise AlertError("价格要是一个正数")
+    with connect(path) as con:
+        con.execute("BEGIN IMMEDIATE")          # 数条数和插入在一个写事务里：连点两下不会超上限
+        if con.execute("SELECT COUNT(*) FROM price_alerts WHERE user_id = ?",
+                       (uid,)).fetchone()[0] >= MAX_ALERTS:
+            raise AlertError(f"最多 {MAX_ALERTS} 条价格提醒：先删掉几条用不着的", code="alert_limit")
+        if con.execute("SELECT 1 FROM price_alerts WHERE user_id = ? AND ticker = ? AND kind = ? "
+                       "AND price = ? AND triggered_at IS NULL", (uid, ticker, kind, price)).fetchone():
+            raise AlertError("已经有一条一样的提醒了", code="alert_duplicate")
+        aid = con.execute(
+            "INSERT INTO price_alerts (user_id, ticker, kind, price, created) VALUES (?, ?, ?, ?, ?)",
+            (uid, ticker, kind, price, time.time() if now is None else now)).lastrowid
+        return _alert_row(con.execute("SELECT * FROM price_alerts WHERE id = ?", (aid,)).fetchone())
+
+
+def delete_alert(uid: int, aid: int, *, path: Path | None = None) -> bool:
+    with connect(path) as con:
+        return con.execute("DELETE FROM price_alerts WHERE id = ? AND user_id = ?",
+                           (aid, uid)).rowcount > 0
+
+
+def rearm_alert(uid: int, aid: int, *, path: Path | None = None) -> bool:
+    """触发过的重新打开，接着等。本来就在等的不动。没有这一条返回 False。"""
+    with connect(path) as con:
+        return con.execute("UPDATE price_alerts SET triggered_at = NULL WHERE id = ? AND user_id = ?",
+                           (aid, uid)).rowcount > 0
+
+
+def pending_alerts(*, path: Path | None = None) -> list[dict]:
+    """所有人还在等的价格提醒，先建的在前（票太多要截断时先建的先保）。停用的账号不算。"""
+    with connect(path) as con:
+        return [dict(r) for r in con.execute(
+            "SELECT a.id, a.user_id, a.ticker, a.kind, a.price FROM price_alerts a "
+            "JOIN users u ON u.id = a.user_id WHERE a.triggered_at IS NULL AND u.disabled = 0 "
+            "ORDER BY a.created, a.id")]
+
+
+def trigger_alert(aid: int, ts: float, text: str, *, path: Path | None = None) -> bool:
+    """记成已触发，同一个事务里把要推的那句写进 outbox。已经触发过 / 刚被删掉返回 False
+    （不重复推）。两步分开提交的话，中间进程停了，提醒算触发了却永远没推。"""
+    with connect(path) as con:
+        if not con.execute("UPDATE price_alerts SET triggered_at = ? WHERE id = ? "
+                           "AND triggered_at IS NULL", (ts, aid)).rowcount:
+            return False
+        row = con.execute("SELECT user_id, ticker FROM price_alerts WHERE id = ?", (aid,)).fetchone()
+        con.execute("INSERT INTO alert_outbox (user_id, ticker, text, created) VALUES (?, ?, ?, ?)",
+                    (row["user_id"], row["ticker"], text, ts))
+        return True
+
+
+def zone_live_users(*, path: Path | None = None) -> list[dict]:
+    """开了 zone_live、而且有设备可推的人。停用的账号不算。"""
+    with connect(path) as con:
+        rows = con.execute(
+            "SELECT u.id, u.name, u.is_owner FROM users u JOIN notify_prefs p ON p.user_id = u.id "
+            "WHERE p.zone_live = 1 AND u.disabled = 0 "
+            "AND EXISTS (SELECT 1 FROM devices d WHERE d.user_id = u.id) ORDER BY u.id").fetchall()
+    return [{"id": r["id"], "name": r["name"], "is_owner": bool(r["is_owner"])} for r in rows]
+
+
+def get_zone_live(uid: int, *, path: Path | None = None) -> dict[str, dict]:
+    with connect(path) as con:
+        return {r["ticker"]: dict(r) for r in con.execute(
+            "SELECT ticker, pos, lo, hi, in_day, below_day FROM zone_live WHERE user_id = ?", (uid,))}
+
+
+def save_zone_live(uid: int, rows: dict[str, dict], texts: list[tuple[str, str]], ts: float, *,
+                   path: Path | None = None) -> None:
+    """rows: {代码: {"pos", "lo", "hi", "in_day", "below_day"}}，只写给了的这些票；
+    texts: [(代码, 一句话)] 这一轮要推的，和位置在同一个事务里写进 outbox（理由同 trigger_alert：
+    位置记下了、要推的没写进去的话，下一轮看位置没变，这条就丢了）。"""
+    with connect(path) as con:
+        con.executemany("INSERT INTO alert_outbox (user_id, ticker, text, created) "
+                        "VALUES (?, ?, ?, ?)", [(uid, t, x, ts) for t, x in texts])
+        con.executemany(
+            "INSERT INTO zone_live (user_id, ticker, pos, lo, hi, in_day, below_day) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, ticker) DO UPDATE SET "
+            "pos = excluded.pos, lo = excluded.lo, hi = excluded.hi, in_day = excluded.in_day, "
+            "below_day = excluded.below_day",
+            [(uid, t, r["pos"], r["lo"], r["hi"], r.get("in_day"), r.get("below_day"))
+             for t, r in rows.items()])
+
+
+def get_outbox(*, before: float | None = None, path: Path | None = None) -> dict[int, list[dict]]:
+    """待发的盘中提醒，按用户分组、先来的在前。before 给了就先删掉比它更早的（过期不发了）。"""
+    with connect(path) as con:
+        if before is not None:
+            con.execute("DELETE FROM alert_outbox WHERE created < ?", (before,))
+        out: dict[int, list[dict]] = {}
+        for r in con.execute("SELECT id, user_id, ticker, text, created FROM alert_outbox "
+                             "ORDER BY created, id"):
+            out.setdefault(r["user_id"], []).append(dict(r))
+        return out
+
+
+def drop_outbox(ids: list[int], *, path: Path | None = None) -> None:
+    if not ids:
+        return
+    with connect(path) as con:
+        con.executemany("DELETE FROM alert_outbox WHERE id = ?", [(i,) for i in ids])
+
+
+def get_user(uid: int, *, path: Path | None = None) -> dict | None:
+    with connect(path) as con:
+        r = con.execute("SELECT id, name, is_owner FROM users WHERE id = ? AND disabled = 0",
+                        (uid,)).fetchone()
+    return {"id": r["id"], "name": r["name"], "is_owner": bool(r["is_owner"])} if r else None
 
 
 # --------------------------------------------------------------------------
@@ -1197,6 +1682,7 @@ def set_snapshot_row(uid: int, ticker: str, row: dict | None, *,
 def main(argv: list[str]) -> int:
     usage = ("用法: python -m app.mobile_store "
              "add-user NAME [--owner] | new-token NAME | revoke-tokens NAME | list-users | "
+             "disable-user NAME | enable-user NAME | "
              "set-password NAME | add-invite [--permanent] [备注] | list-invites | "
              "make-permanent ID | make-expiring ID | backup DEST")
     try:
@@ -1207,6 +1693,10 @@ def main(argv: list[str]) -> int:
             print(f"新 token（只显示这一次）:\n{new_token(argv[1])}")
         elif len(argv) == 2 and argv[0] == "revoke-tokens":
             print(f"已作废 {revoke_tokens(argv[1])} 个 token")
+        elif len(argv) == 2 and argv[0] in ("disable-user", "enable-user"):
+            off = argv[0] == "disable-user"
+            n = set_disabled_by_name(argv[1], off)
+            print(f"用户 {argv[1]} 已停用，作废 {n} 个 token" if off else f"用户 {argv[1]} 已恢复，要重新登录")
         elif len(argv) == 2 and argv[0] == "set-password":
             # 密码从终端读，不回显、不进 shell 历史
             password = getpass.getpass("新密码: ")
@@ -1237,7 +1727,7 @@ def main(argv: list[str]) -> int:
         elif argv == ["list-users"]:
             for u in list_users():
                 print(f"{u['id']:>3}  {u['name']:<20} {'owner' if u['is_owner'] else '':<6} "
-                      f"token×{u['tokens']}")
+                      f"token×{u['tokens']}" + ("  已停用" if u["disabled"] else ""))
         else:
             print(usage, file=sys.stderr)
             return 2

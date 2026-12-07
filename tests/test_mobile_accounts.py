@@ -204,7 +204,7 @@ def test_change_password_and_delete_account(env):  # noqa: F811
     h = {"Authorization": f"Bearer {r.json()['token']}"}
     other = client.post("/api/m/auth/login", json={"username": "alice", "password": PW}).json()["token"]
     assert client.post("/api/m/me/password", json={"old": "bad", "new": PW2}, headers=h).status_code == 400
-    assert client.post("/api/m/me/password", json={"old": PW, "new": PW2}, headers=h).json() == {"ok": True}
+    assert client.post("/api/m/me/password", json={"old": PW, "new": PW2}, headers=h).json()["ok"] is True
     assert client.get("/api/m/me", headers={"Authorization": f"Bearer {other}"}).status_code == 401
     assert client.get("/api/m/me", headers=h).status_code == 200
     assert client.post("/api/m/me/password", json={"old": PW, "new": PW2}).status_code == 401

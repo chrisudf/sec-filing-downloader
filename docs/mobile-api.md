@@ -23,10 +23,17 @@
 | DELETE | `/api/m/me/zones/{ticker}` | 清掉自己填的，回到默认区间 |
 | GET | `/api/m/ticker/{ticker}` | 个股卡片 |
 | GET | `/api/m/feed` | 动态：最近一份扫描里和我名单有关的事 |
+| GET | `/api/m/feed?days=14` | 动态带历史：最近 N 天（1–14）各份扫描里的事，每条多 `ts`、`scan`，回应多 `history_days`、`history_from`、`history_truncated`（见下面「动态的历史」） |
+| GET | `/api/m/company/{ticker}` | 加票前查一下这个代码 → `{"ticker", "name", "found", "in_scan", "table_loaded"}`；查不到不报错（ETF、指数可能不在表里），让不让加由用户定 |
+| GET | `/api/m/company/search?q=apple&limit=10` | 按公司名或代码找票 → `{"results": [{"ticker", "name"}], "table_loaded"}`（见下面「按公司名找票」） |
 | GET | `/api/m/quotes?tickers=A,B` | 实时报价：现价、涨跌、盘前 / 盘后价、交易时段（见下面「实时报价」） |
 | WS | `/api/m/stream` | 推送报价：有成交就推，每秒最多一次（见下面「推送报价」） |
-| GET | `/api/m/me/notify` | 推送：服务器开没开、我登记了几台设备、各类别开关 |
+| GET | `/api/m/me/notify` | 推送：服务器开没开（`server_enabled`）、盘中提醒开没开（`alerts_enabled`）、我登记了几台设备、各类别开关（`prefs`，含 `zone_live`）、静音时段 |
 | PUT | `/api/m/me/notify` | 改类别开关和静音时段，只改给了的项 `{"calendar": true}`、`{"quiet": {"start": "22:00", "end": "07:30", "tz": "Australia/Brisbane"}}`；`{"quiet": null}` 取消 |
+| GET | `/api/m/me/alerts` | 价格提醒 → `{"alerts": [{"id", "ticker", "kind": "above"\|"below", "price", "created", "triggered_at"}], "max": 50, "server_enabled"}`（见下面「盘中提醒」） |
+| POST | `/api/m/me/alerts` | 加一条 `{"ticker", "kind", "price"}` → 同 GET；填得不对 400，满 50 条 400 `code=alert_limit`，和一条还在等的一模一样 400 `code=alert_duplicate` |
+| DELETE | `/api/m/me/alerts/{id}` | 删一条 → 同 GET；不是自己的 / 没有回 404 |
+| POST | `/api/m/me/alerts/{id}/rearm` | 触发过的重新打开，接着等 → 同 GET；没有回 404 |
 | PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}`；安卓可多带 `"fcm"`（Firebase 设备号，见「推送」） |
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
@@ -45,18 +52,27 @@
 | POST | `/api/m/auth/register/verify` | 第二步 `{"email", "code"}`：码对了才开号（邮箱记成已验证）、用掉邀请码 → `{"token", "user"}`；错 5 次这次注册作废 |
 | POST | `/api/m/auth/register` | 老的直接注册 `{"invite", "username", "password"}` → `{"token", "user"}`。服务器开了邮件时一律回 400 `code=need_email`（老版本 app 提示升级），没开邮件时照旧能用 |
 | POST | `/api/m/auth/login` | 密码登录 `{"username", "password"}` → `{"token", "user"}` |
-| POST | `/api/m/auth/logout` | 作废当前这个 token |
-| POST | `/api/m/me/password` | 改密码 `{"old", "new"}`；别的设备的 token 一并作废 |
+| POST | `/api/m/auth/logout` | 作废当前这个 token，它登记的推送设备一起摘掉 |
+| GET | `/api/m/me/sessions` | 我在哪些设备上登录着 → `{"sessions": [{"id", "created", "last_used", "current"}]}`，最近用过的在前；`id` 是 token 摘要的前 12 位，`current` 标出发请求的这一台。`last_used` 一小时最多刷新一次 |
+| DELETE | `/api/m/me/sessions/{id}` | 让那一台退出 → `{"ok": true}`；是当前这台回 400 `code=current_session`（用 `/auth/logout`）；没有这个编号回 404 |
+| POST | `/api/m/me/sessions/revoke-others` | 除了这一台全部退出 → `{"ok", "revoked", "reregister"}`；`reregister` 为真时 app 要把本机的推送重新登记一次（见下面「登录设备」） |
+| POST | `/api/m/me/reauth` | 再确认一次是本人 `{"password"}`（没密码、绑了 Google 的带 `{"id_token"}`）→ `{"ok", "minutes"}`：当前这个登录在 `minutes`（10）分钟内算「刚确认过」，管理员的写操作要它 |
+| POST | `/api/m/me/password` | 改密码 `{"old", "new"}` → `{"ok", "reregister"}`；别的设备的 token 一并作废，推送登记一起摘（含升级前分不清是哪台的老登记；`reregister` 为真时 app 把本机重新登记一次，同 `revoke-others`） |
 | POST | `/api/m/me/delete` | 删除账号 `{"password"}`（没设过密码的 Google 用户改带 `{"id_token"}`）；这个人的所有数据一并删掉 |
 | POST | `/api/m/auth/reset` | 凭重置码（管理员给的或邮件收到的）设新密码 `{"username", "code", "password"}`（`username` 的值可以是用户名，也可以是绑定的邮箱） → `{"token", "user"}`；别的设备全部退出 |
 | GET | `/api/m/auth/config` | 登录页开哪些按钮 → `{"google_client_id", "mail", "signup_email"}`，不用登录。`signup_email` 为真时注册走上面两步（老服务器没有这个字段） |
 | POST | `/api/m/auth/google` | Google 登录 `{"id_token"}` → `{"token", "user"}`；没对应的账号回 409 `code=need_invite`，再带 `{"invite", "username"}` 开号 |
 | POST | `/api/m/auth/forgot` | 忘记密码 `{"login": 用户名或邮箱}`：给绑定的邮箱发重置码；有没有这个人回应都一样 |
-| POST / DELETE | `/api/m/me/google` | 绑定 Google `{"id_token"}` / 解绑（没密码的不能解绑） |
-| POST / DELETE | `/api/m/me/email` | 绑定邮箱 `{"email"}`（发 6 位验证码）/ 解绑 |
+| POST | `/api/m/me/google` | 绑定 / 换绑 Google `{"id_token", "password"}`；没密码的人换绑时带 `"reauth_id_token"`（现在绑着的那个 Google 账号刚拿到的 ID token）代替密码 |
+| POST | `/api/m/me/google/unlink` | 解绑 Google `{"password"}`（没密码的不能解绑） |
+| POST | `/api/m/me/email` | 绑定 / 换绑邮箱 `{"email", "password"}`（没密码、绑了 Google 的带 `"id_token"` 代替）：发 6 位验证码 |
 | POST | `/api/m/me/email/verify` | 填验证码 `{"code"}`，对了邮箱才生效 |
+| POST | `/api/m/me/email/remove` | 解绑邮箱 `{"password"}`（或 `{"id_token"}`） |
+| DELETE | `/api/m/me/google`、`/api/m/me/email` | 老版本 app 的解绑，带不了密码：只对既没密码也没绑 Google 的账号放行，其余回 400 `code=reauth_required` |
 
-管理员（`is_owner`）才能用的，别人调回 403：
+管理员（`is_owner`）才能用的，别人调回 403。**会改东西的那几个**（发 / 改 / 作废邀请码、生成重置码、
+让人退出、停用、删除）还要求当前这个登录刚确认过是本人，否则回 403 + `code: "reauth_required"`
+（见下面「管理员的写操作要先确认」）；两个 GET 不用：
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
@@ -64,9 +80,11 @@
 | POST | `/api/m/admin/invites` | 发一个邀请码 `{"note": "给妈妈", "permanent": false}`（备注最多 60 字；`permanent` = 不过期，仍然只能注册一个账号）→ 同上一行的字段加 `code`。**明文只给这一次** |
 | PATCH | `/api/m/admin/invites/{id}` | 没用过的码改成永久 / 改回按天过期 `{"permanent": true}` → 改后的这一条；改回时仍从生成那天算，超过了立刻失效；用过的或找不到回 404 |
 | DELETE | `/api/m/admin/invites/{id}` | 作废一个还没用的邀请码；用过的或找不到回 404 |
-| GET | `/api/m/admin/users` | 用户列表：`id`、`name`、`is_owner`、`created`、`last_seen`（最近用 token 的时间）、`sessions`（登录着的设备数）、`devices`（登记推送的设备数）、`has_password`、`me` |
-| POST | `/api/m/admin/users/{id}/reset-code` | 给这个人生成重置码 → `{"code", "name", "minutes"}`；之前没用的作废 |
+| GET | `/api/m/admin/users` | 用户列表：`id`、`name`、`is_owner`、`created`、`last_seen`（最近用 token 的时间）、`sessions`（登录着的设备数）、`devices`（登记推送的设备数）、`has_password`、`disabled`（停用了没有）、`me` |
+| POST | `/api/m/admin/users/{id}/reset-code` | 给这个人生成重置码 → `{"code", "name", "minutes"}`；之前没用的作废；停用的账号回 400（先恢复） |
 | POST | `/api/m/admin/users/{id}/sign-out` | 让这个人所有设备退出登录、删掉他的推送设备（手机丢了时用）；不能对自己用 |
+| POST | `/api/m/admin/users/{id}/disable` | 停用 / 恢复 `{"disabled": true}` → `{"ok", "disabled", "revoked"}`。停用 = 全部登录作废、推送设备摘掉、没用的重置码和邮箱验证码作废，之后密码、Google、重置码都登录不了（403 `code=account_disabled`「账号已停用，找管理员」）；名单、价值区、设置留着，恢复后重新登录接着用。不能对自己、对别的管理员用（400） |
+| POST | `/api/m/admin/users/{id}/delete` | 删号 → `{"ok", "name"}`：和本人在 app 里删号删的是同一批东西，找不回来。不能对自己、对别的管理员用（400） |
 
 ## 用户、token 和密码
 
@@ -94,10 +112,19 @@ python -m app.mobile_store backup /app/jobs/backup-tmp/x.db   # 在线备份 + �
 规则：
 
 - 用户名 3–32 位，字母、数字和 `. _ -`，不分大小写。密码 8–200 位，不强求大小写和符号。
-- token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐）。
-- 每登录一次发一个新 token（一台设备一个）。退出登录作废当前这一个；改密码作废别的设备的。
-- 同一个用户名密码连错 5 次，锁 15 分钟（锁着的时候密码对也不行）。用户名不存在和密码不对
-  回同一句话，邀请码不存在 / 用过 / 过期也回同一句话。
+- token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐）。参数是 N=2^15、r=8、p=3
+  （OWASP 现行建议里的一档，一次约 32 MB 内存、0.2 秒，同时最多算两个），跟着每条记录存在
+  `credentials.kdf` 里。老库里的是 N=2^14、r=8、p=1 算的：照样能登录，本人下次用密码登录
+  成功时顺手按现行参数重算，不用谁动手。以后要再调，改 `mobile_store.KDF` 一行。
+- 每登录一次发一个新 token（一台设备一个）。退出登录作废当前这一个；改密码作废别的设备的；
+  也可以在「登录设备」里单独让某一台退出（`/me/sessions`）。
+- 同一个来源 IP 对同一个用户名密码连错 5 次，这个来源锁 15 分钟（锁着的时候密码对也不行）。
+  只锁试密码的那个来源：按用户名锁的话，知道用户名的人随便输几次错密码就能把本人一直挡在
+  外面。另有一道兜底防换着 IP 试：一个用户名 15 分钟里不分来源总共错 50 次，所有来源都停到
+  这一窗结束（429），这期间本人可以走邮件找回 —— 重置成功会把这些计数清零。来源 IP 的认法
+  和限流一样（`MOBILE_TRUST_PROXY`）：服务在反向代理后面却没开它的话，所有人看起来是同一个
+  来源，就退回到按用户名锁。用户名不存在和密码不对回同一句话，邀请码不存在 / 用过 / 过期
+  也回同一句话。
 - token 闲置 90 天（`MOBILE_TOKEN_IDLE_DAYS`）没用过就作废，要重新登录；用一次就续上。
   「最近用过」一小时最多记一次。
 - **忘了密码**：管理员在 app 的设置 → 管理里给他生成一个重置码（8 位，去掉了 0/O/1/I/L 这类
@@ -116,7 +143,7 @@ app 用原生 Google 登录拿到 ID token 交给服务器，`app/mobile_google.
 过期、签发方，`aud` 必须在 `MOBILE_GOOGLE_CLIENT_IDS` 里。通过后认 `sub`（Google 账号编号）；
 `email` 只在 Google 说验证过时才用。对应到人的顺序：绑过这个 `sub` 的人 → 没绑过但邮箱和某人
 **验证过**的邮箱相同（两边都验证过，当成本人，顺手绑上）→ 都没有就要邀请码开号（不设密码，
-Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号时重新用 Google 确认一次代替密码；没设密码不能
+Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号 / 换绑时重新用 Google 确认一次代替密码；没设密码不能
 解绑 Google（不然再也登不进来）。
 
 ### 绑定邮箱和邮件找回
@@ -126,6 +153,59 @@ Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号时重新�
 15 分钟有效），之后照旧走 `/auth/reset`。找不到人、没绑邮箱、发信失败，回应都一样，不让人试出谁有
 账号。发信走 Resend（`app/mobile_mail.py`），没配 key 时这几个接口回 503，app 里显示未开通，
 管理员重置码照常能用。
+
+### 敏感操作要再确认一次
+
+改密码、删号一直要原密码。绑定 / 换绑 / 解绑邮箱和 Google 也一样：只拿着登录 token 不够。
+原因是这几样改了以后就能走「忘记密码」（把重置码发到自己绑上去的邮箱）或「用 Google 登录」
+把号整个拿走，等于绕过了改密码要原密码那道关 —— 手机没锁屏被人拿到、或者 token 泄露时就是这样。
+
+- 有密码的人带 `password`；没设过密码、绑了 Google 的人带刚重新登录拿到的 Google ID token
+  （`/me/email`、`/me/email/remove` 里叫 `id_token`；`/me/google` 里 `id_token` 已经是要绑上来的
+  那个账号，所以叫 `reauth_id_token`）。重绑同一个 Google 账号什么都没变，不用再确认。
+- 没带：400 + `code: "reauth_required"`；带了不对：400 + `code: "reauth_failed"`。app 按 `code`
+  决定是弹出输密码的框还是提示密码不对。
+- 既没密码也没绑 Google 的账号（命令行建的、只用 token 登录）没有东西可以验，不设这道关。
+  **管理员的号建议设个密码**（`set-password`），这道关才对它生效。
+- 带凭据来确认身份的请求（上面几个加上改密码、删号）按用户另数一份额度：10 分钟 10 次。
+  拿着偷来的 token 的人不能靠它们试密码。
+- 改动之后发通知邮件（开通了邮件、而且这个人绑着邮箱时）：邮箱被换掉 / 解绑 → 发到**原来的**
+  邮箱；绑定 / 换绑 / 解绑 Google、密码被重置码改掉 → 发到绑定的邮箱。回应发出去以后才发信，
+  发不出去只记日志，不影响这次操作。通知里提到别的邮箱时只写 `a***@example.com`。
+
+### 登录设备
+
+每登录一次发一个 token，一个 token 就是一台「登录着的设备」。`GET /me/sessions` 列出来，可以单独
+让某一台退出，或者一次把别的全退掉（手机丢了、在别人电脑上登过）。服务器不知道设备型号，只有
+登录时间和最近用的时间，app 按这两个时间让人认。
+
+推送登记跟着走：`PUT /me/devices` 现在会记下是哪个登录报上来的，那个登录被作废（单独退出、
+「别的全部退出」、改密码、重置密码、退出登录）时这条登记一起摘掉 —— 退出了的设备不该接着收这个
+账号的通知。升级之前登记的没记这一项，分不清是哪台的：单独退出一台时不动它们；「别的全部退出」
+时一起摘掉（和管理员「让他退出」一个口径），本机那条可能也在里面，所以回应里 `reregister` 为真时
+app 要把本机重新登记一次（再调一次 `PUT /me/devices`）。每台设备打开新版 app 重新登记一次以后，
+就都记上了。
+
+被退出的设备上，报价推送的 WebSocket 最多 5 分钟后断开（`STREAM_RECHECK`，和退出登录、改密码
+一样）；管理员让人退出、停用、删号是马上断（4401）。
+
+### 管理员的写操作要先确认
+
+管理员的 token 被人拿到（手机没锁屏、token 泄露）时，不能直接拿它发邀请码、给别人生成重置码、
+停用和删别人的号。这些接口要求**当前这个登录**在 10 分钟内确认过是本人：
+
+- `POST /me/reauth` 带密码（没设过密码、绑了 Google 的带刚重新登录拿到的 `id_token`），对了就记在
+  这个 token 上（`tokens.reauth_at`，存库：服务重启、多个 worker 都认）。错误和上一节一样：没带
+  400 `reauth_required`，不对 400 `reauth_failed`，额度也是那一份（10 分钟 10 次）。
+- 刚用密码 / Google / 重置码登录（或刚注册）换来的 token 直接算确认过，10 分钟内不用再输。
+  老版本 app 没有确认的界面：重新登录一次，10 分钟内照常能用管理页。
+- 没确认过或过期了：403 + `code: "reauth_required"`。app 弹输密码的框 → `/me/reauth` → 重试。
+- 只认确认的那一个 token，别的设备各确认各的。
+- 既没密码也没绑 Google 的管理员（命令行建的号）没有东西可以确认，放行。这种号只靠 token 保护，
+  **建议给管理员设个密码**（`python -m app.mobile_store set-password 名字`），这道关才生效。
+
+停用和恢复也可以在服务器上用命令行做：`python -m app.mobile_store disable-user 名字` /
+`enable-user 名字`（管理员互相停用不了，要停用管理员只能走这里）。
 
 备份：`python -m app.mobile_store backup 路径` 在线备份一份（服务照跑）并做完整性检查；droplet 上
 每天怎么跑见 README「部署到 droplet」。
@@ -142,6 +222,66 @@ Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号时重新�
   「收盘在 20 日线下、且不是右侧止损当天」时把 `PULLBACK` 改成 `LEFT_ZONE` / `NEAR_ZONE`，
   和 `scanner.next_state` 同一套判定。**改 scanner 的状态机或 `zone_position` 文案时要同步改
   `mobile_view.py`。**
+
+## 动态的历史
+
+`GET /api/m/feed` 不带参数时和以前一样：只看最近一份扫描，换一份扫描就换一批，回应里也没有新
+字段。带 `days=N` 时看最近 N 天各份扫描：
+
+```
+GET /api/m/feed?days=14
+{"scan": {…最近一份扫描，和不带 days 时一样…},
+ "items": [{"id", "kind", "ticker", "date", "title", "detail", "tier", "url",
+            "ts": 1795813200,                         // 这件事第一次出现的那份扫描的时间（Unix 秒）
+            "scan": "2026-11-27T16:00:00-05:00"}],    // 同一份扫描的时间文字（generated_et）
+ "history_days": 14,                                  // 实际用的窗口
+ "history_from": 1794840300,                          // 算进来的最早一份扫描的时间；一份都没有是 null
+ "history_truncated": false}                          // 超过 500 条时只回最新的 500 条，这里是 true
+```
+
+- `days` 1–14；大于 14 按 14 算，小于 1 回 422。老服务器不认识这个参数，回应里没有
+  `history_days` —— app 据此知道有没有历史。
+- **同一件事只留最早那次**：按 `id` 去重（`id` 对同一件事跨扫描不变，推送也靠它），`ts` / `scan`
+  是它第一次出现的那份扫描。财报提醒从进 7 天窗口那天起每份扫描都有，只算第一次；「低于价值区
+  下沿」的 `id` 带日期，一直在下沿以下的票每天一条。
+- 排序和不带 `days` 一样：按事情的日期（`date`）新到旧，同一天里要紧的在前。
+- 最近一份扫描不管多旧都算进来，所以带 `days` 的结果不会比不带的少。
+
+历史从哪来：scanner 每次扫描都覆盖 `reports/latest-open.json` / `latest-close.json`，带日期的只有
+给人看的 `.md`。所以服务器自己留：启动后每两分钟看一眼这两个文件的修改时间，变了就把算动态
+要用的那几个字段（状态、收盘价、申报摘要、内部人汇总、财报 / 除息日）存一份，一份扫描一个 JSON，
+放在 `MOBILE_FEED_HISTORY_DIR`（默认用户库旁边的 `jobs/mobile/feed-history/`，在持久卷里）。
+名单两百只票时一份约 100–300 KB，留 14 天最多二十几个文件、几 MB，过期的写新文件时顺手删。
+期权票、notes 这些本来就不往手机给的不存。`MOBILE_FEED_HISTORY=0` 关掉（不再留新的）。
+
+**按现在的名单和现在的价值区重算**：留下来的是扫描，不是每个人当时看到的动态。请求时拿这个人
+现在的名单、现在的价值区（自己填的 > 现在 `watchlist.toml` 里的默认）对着每一份重算。好处是
+刚加进名单的票马上能看到它前几天的申报和状态变化，删掉的票不再出现；代价是改过价值区以后，
+「低于下沿」和按价值区贴的状态变化按新区间重判，和当时推送里说的可能对不上。
+
+限制：
+
+- 只有部署这个功能以后的扫描才有历史，之前的补不回来；刚部署时 `history_from` 就是部署后的
+  第一份扫描。
+- 服务停着的时候 scanner 跑过两份同一时段的扫描，前一份就丢了。
+- 只有名单里的票、而且 scanner 当时扫了它，才有它的历史：今天才加的、scanner 以前没扫过的票
+  没有以前的事。
+
+## 按公司名找票
+
+`GET /api/m/company/search?q=…&limit=10`：不用先知道代码怎么写。`q` 去掉首尾空白后 1–40 个字符
+（不合回 400），`limit` 1–20（默认 10，超出回 422）。回 `{"results": [{"ticker", "name"}], "table_loaded"}`。
+
+- 查的是内存里已有的两张表：SEC 的公司代码表（约一万家）和 Nasdaq 的代码目录（补 ETF）。
+  **不为搜索联网** —— app 是边打字边查的。两张表在打开自选页（`/me/watchlist`）和查单个代码
+  （`/company/{ticker}`）时顺手加载、24 小时刷新一次；服务刚重启、还没人打开过自选页时两张都
+  没有，回 `table_loaded: false` 和空结果，app 退回直接填代码。
+- 排序：代码一模一样 → 代码以它开头 → 名字以它开头 → 名字里某个词以它开头 → 名字里包含。
+  同一档里按 SEC 那份表的顺序（大致是市值从大到小），所以搜 `a` 先出 AAPL、AMZN 而不是按字母。
+- 不分大小写；代码里的 `.` 和 `-` 当成一样（`brk.b` 找得到 `BRK-B`）。同一只票两张表都有时只回
+  一条，用 SEC 的写法和名字。名字是表里的原样（多数是英文全大写），不翻译。
+- 只是找代码用的：回来的票不保证扫描器能扫、有价值区或 PE，加进名单以后和手填代码一样处理。
+- 走普通额度（每人每分钟 240 次），app 这边要做输入防抖。
 
 ## 别的用户加的票
 
@@ -319,11 +459,12 @@ Dataroma 的，那边只给自己看；这里是多用户 app，不转发别人�
 | `filing` | 近 7 天 8-K 里要紧的两档 | 开 |
 | `insider` | 内部人买入汇总的笔数或人数变了 | 开 |
 | `calendar` | 财报 / 除息在 2 天内 | 关 |
+| `zone_live` | 盘中现价进入自己的价值区 / 跌破下沿（不等尾盘扫描；要服务器开 `MOBILE_ALERTS`，见「盘中提醒」） | 关 |
 
 几条规则：
 
 - 状态和价值区位置是拿这次尾盘和**上一次尾盘记下的快照**比出来的，按用户自己的价值区算。
-  所以自己填的区间也能报「进入价值区」（动态页不存历史，做不到）。开盘扫描不比状态。
+  所以自己填的区间也能报「进入价值区」（动态页每份扫描各算各的，不和上一份比，做不到）。开盘扫描不比状态。
 - 用户刚登记设备的第一轮只记账不推。
 - 用户关掉的类别照样记账，之后打开不补推旧事。
 - 用户改了某只票的价值区，快照里这只票当场对齐到新区间，不会把「改区间导致的标签变化」
@@ -338,6 +479,46 @@ Dataroma 的，那边只给自己看；这里是多用户 app，不转发别人�
 
 发送走 Expo 推送服务，不需要密钥（除非在 Expo 后台开了 enhanced push security，那时配
 `EXPO_ACCESS_TOKEN`）。**通知内容（代码和事件标题）会经过 Expo 的服务器。**
+
+### 盘中提醒：价格提醒和现价进价值区
+
+代码在 `app/mobile_alerts.py`。扫描一天只有开盘、尾盘两份，这两样等不了，所以服务器自己盘中取
+报价来比。**默认不启动**：`MOBILE_PUSH=1` 而且 `MOBILE_ALERTS=1` 才起（发送、回执都用上面那一套）。
+没开时接口照常能增删提醒，`GET /me/alerts` 回 `server_enabled: false`、`GET /me/notify` 回
+`alerts_enabled: false`，app 据此提示「服务器没开，不会响」。同样只支持单进程部署。
+
+**价格提醒**：`{"ticker", "kind": "above" | "below", "price"}`，每人最多 50 条（触发过的也算，
+删掉或重新打开）。`above` 是现价 ≥ 设的价，`below` 是现价 ≤ 设的价。触发一次就记下 `triggered_at`、
+不再推；要再等一次，`POST /me/alerts/{id}/rearm`。建的时候（或重新打开时）现价已经在那一边的，
+下一轮就触发。票不用在自己的名单里。价格 0 到一百万之间，存四位小数。
+
+**`zone_live`**（通知类别，默认关，`PUT /me/notify {"zone_live": true}`）：名单里有价值区的票，
+现价从上方进到区内推「进入价值区」，从区内或上方掉到下沿以下推「跌破价值区下沿」。同一只票同一个
+方向纽约时间一天最多一次（在边上来回穿不会连着响）。第一次看到这只票、或者价值区改过（自己改、
+默认区间改）只记位置不报。从下沿以下回到区内不算「进入」（和尾盘那条一个口径）。尾盘扫描的
+「进入价值区」照常另推一条 —— 那是收盘确认，归 `state`。老版本 app 只读写它认识的类别，
+`prefs` 里多一个键不影响它。
+
+检查循环：
+
+- **什么时候**：每分钟一轮（`MOBILE_ALERTS_INTERVAL`，最小 30 秒）；只在纽约时间工作日
+  4:00–20:00（盘前到盘后，按 `America/New_York` 算，夏令时自动跟）取报价。节假日不认：那天
+  没有新成交，拿到的价太旧，不会触发。
+- **看哪些票**：所有人还在等的价格提醒的票 ∪ 开了 `zone_live`（而且登记了设备）的人名单里有
+  价值区的票。一轮最多 150 只，超了先保价格提醒（先建的在前），其余这一轮不看，记一条日志。
+- **用哪个价**：和 app 报价同一个来源（`mobile_quotes`，共用 15 秒缓存）。盘前 / 盘后有成交就用
+  那一笔，否则用常规时段最新价；这一笔成交超过 15 分钟没更新就不用 —— 盘前还没成交时拿到的是
+  昨天的收盘价，不能当现价去触发。通知里写明是「盘前 / 盘中 / 盘后」。
+- **Yahoo 的轮询量**：一只没缓存的票一轮一次请求，另加每 10 分钟一次日线（昨收）。只有自己
+  一个人、三十只票时约每分钟 33 次、一天（16 小时）约 3 万次；顶到 150 只上限是每分钟约 165 次、
+  一天约 16 万次，占全局额度（每分钟 600 次，和 app 的报价共用）的四分之一多。这是 Yahoo 的
+  非正式接口，量大了可能被限流或封 IP：人多了以后要么调大间隔，要么换有授权的行情源。
+- **怎么发**：一个用户一轮合成一条。只有一只票的事，标题是代码、点开是那只票（`/ticker/XXX`）；
+  好几只票，标题是「N 条盘中提醒」、点开是动态页（`/feed`）—— app 只认这两种跳转。一律高优先级。
+- **静音时段里触发的**：价格提醒照样当场记成已触发（价格是那时候到的），通知先留着，静音结束后的
+  那一轮把攒下的合成一条补推，文字说的是触发那一刻的价和时段。补推不依赖开盘：静音在收盘后才
+  结束也照常发。`zone_live` 同样处理。推送服务暂时不通也是留着下一轮再发。留了超过 24 小时还没
+  发出去的丢掉；触发时这个人一台设备都没有的不留。
 
 ### 安卓直发（Firebase）
 
@@ -374,12 +555,14 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 |---|---|---|---|
 | 注册 / 登录 | 来源 IP | 每分钟 20 次 | `/auth/register`（含 `/start`、`/verify`）、`/auth/login`、`/auth/google`、`/auth/reset`、`/auth/forgot` |
 | 邮件 | 用户（找回、注册按来源 IP） | 每小时 5 封 | `/me/email`、`/auth/forgot`、`/auth/register/start` |
+| 再确认身份 | 用户 | 10 分钟 10 次 | 带了密码 / Google 凭据的 `/me/password`、`/me/delete`、`/me/email`、`/me/email/remove`、`/me/google`、`/me/google/unlink` |
 | 普通 | 用户 | 每分钟 240 次 | 登录后的所有请求 |
 | 取数 | 用户 | 每分钟 30 次 | 财务、分部、内部人、增发（要去 SEC 的那几个） |
 | 图标 | 来源 IP | 每分钟 600 次 | `/logo/{ticker}` |
 
 取数那一档单独数、上限低：服务器对 SEC 用的是同一个联系邮箱、同一份 10 次 / 秒的额度，
-一个人刷不能连累所有人。密码登录另有按用户名的连错锁定，和按 IP 的这道各管各的。
+一个人刷不能连累所有人。密码登录另有按「用户名 + 来源 IP」的连错锁定和按用户名的总上限（见上面「规则」），
+和按 IP 的这道各管各的。
 
 ## 环境变量
 
@@ -389,15 +572,19 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `MOBILE_TOKEN_IDLE_DAYS` | `90` | token 闲置这么多天没用就作废；`0` = 永不过期 |
 | `MOBILE_DEFAULT_TICKERS` | 空（跟 watchlist.toml） | 逗号分隔，没改过自己名单的用户看到的默认名单（按这个顺序，最多 50 个，多的截掉）。实时跟随，不在注册时复制；里面 scanner 没有的票会经 `/scan-tickers` 交给 scanner 一起扫 |
 | `MOBILE_PUBLIC_DEFAULT_ZONES` | `1` | 设成 `0` 后，非 owner 用户看不到默认价值区，只剩自己填的 |
-| `MOBILE_TRUST_PROXY` | 空 | 设成 `1` 后限流按 `X-Forwarded-For` 认来源 IP。只有服务只能经反向代理访问时才能开（compose 里已开） |
+| `MOBILE_TRUST_PROXY` | 空 | 设成 `1` 后限流和密码连错锁定按 `X-Forwarded-For` 认来源 IP。只有服务只能经反向代理访问时才能开（compose 里已开） |
 | `MOBILE_CORS_ORIGINS` | 空 | 逗号分隔的来源。只有用浏览器调试 app 的网页版时才需要 |
 | `MOBILE_SCANNER_KEY` | 空（不启用） | watchlist-scanner 来取「别的用户加的票」用的密钥 |
 | `MOBILE_LOGO_URL` | 一个公开的免费地址 | 图标上游的地址模板，`{ticker}` 换成代码。设成空 = 不给图标 |
 | `MOBILE_STREAM` | `1` | 设成 `0` 关掉推送报价（`/api/m/stream` 一连上就以 4403 断开，app 退回轮询） |
 | `MOBILE_STREAM_SOURCE` | `yahoo` | 推送报价的上游：`yahoo` 或 `finnhub` |
 | `FINNHUB_TOKEN` | 空 | `MOBILE_STREAM_SOURCE=finnhub` 时必填；放 `.env`，不进仓库 |
+| `MOBILE_FEED_HISTORY` | 空（开） | 设成 `0` 不再留动态的历史快照（已留的照常能查） |
+| `MOBILE_FEED_HISTORY_DIR` | 用户库旁边的 `feed-history/` | 动态历史快照放哪 |
 | `MOBILE_PUSH` | 空（不推） | 设成 `1` 才起推送轮询 |
 | `MOBILE_PUSH_INTERVAL` | `60` | 轮询间隔（秒），最小 10 |
+| `MOBILE_ALERTS` | 空（不开） | 设成 `1`（而且 `MOBILE_PUSH=1`）才起盘中提醒的检查循环：价格提醒和 `zone_live` |
+| `MOBILE_ALERTS_INTERVAL` | `60` | 盘中提醒多久取一轮报价（秒），最小 30 |
 | `EXPO_ACCESS_TOKEN` | 空 | 只有在 Expo 后台开了 enhanced push security 才需要 |
 | `FCM_SERVICE_ACCOUNT` | compose 里是 `/secrets/fcm.json` | Firebase 服务账号密钥的路径。文件不存在 = 不直发，全走 Expo |
 | `MOBILE_GOOGLE_CLIENT_IDS` | 空（不开 Google 登录） | 逗号分隔的 OAuth 客户端 ID，第一个是 Web 客户端（app 用它当 webClientId，ID token 的 aud 就是它） |
@@ -426,9 +613,12 @@ handle {
 
 ## 已知限制
 
-- 动态不存历史，换一份扫描就换一批。
+- 动态的历史最多 14 天，而且是按现在的名单和价值区重算的（见「动态的历史」）；不带 `days` 时
+  仍然只有最近一份扫描。
 - 用户自己填的价值区没有「上一次的位置」可比，所以「进入价值区」这类事件只有默认区间能报。
 - 没有邮箱验证和自助找回密码（忘了要找管理员生成重置码）。
+- 盘中提醒靠每分钟取一次报价：两轮之间一闪而过的价（冲到又回来）看不到；报价源是 Yahoo 的
+  非正式接口。
 - 限流的计数在进程内存里：单进程部署没问题，多进程要换成共享存储。
 - 实时报价用的 Yahoo 接口只限个人使用，也没有服务保证；被限流时那一轮显示扫描里的价。
 - 图标的默认上游没有授权条款，图的质量也参差（个别 ETF 给的是发行商的标志）。

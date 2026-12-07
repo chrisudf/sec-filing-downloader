@@ -54,3 +54,43 @@ def reset_text(name: str, code: str, minutes: int) -> tuple[str, str]:
             f"有人（希望是你）在 TickerWing 里给用户 {name} 申请了重置密码。重置码是：\n\n"
             f"    {code}\n\n{minutes} 分钟内有效，回到 app 里填上它、再设一个新密码。\n"
             "不是你本人操作的话，忽略这封邮件，密码不会变。\n")
+
+
+# 下面几封是「你的账号刚被改了」的通知：发到改动之前的邮箱。不是本人操作的话，这是他唯一
+# 能知道的机会（改的人拿着登录 token 和密码，app 里不会有任何提示）。
+
+_NOT_ME = ("不是你本人操作的话，说明有人拿到了你的密码或登录着的手机：马上在登录页点「忘记密码」"
+           "重设密码（别的设备会全部退出），或者找管理员。\n")
+
+
+def email_changed_text(name: str, new_email: str) -> tuple[str, str]:
+    return ("TickerWing：绑定的邮箱被换掉了",
+            f"用户 {name} 绑定的邮箱刚刚从这个地址换成了 {mask(new_email)}，"
+            f"以后找回密码的邮件会发到新地址。\n\n" + _NOT_ME)
+
+
+def email_removed_text(name: str) -> tuple[str, str]:
+    return ("TickerWing：绑定的邮箱被解绑了",
+            f"用户 {name} 刚刚解绑了这个邮箱，以后不能再用它找回密码。\n\n" + _NOT_ME)
+
+
+def google_linked_text(name: str, google_email: str | None) -> tuple[str, str]:
+    who = mask(google_email) if google_email else "一个 Google 账号"
+    return ("TickerWing：绑定了 Google 登录",
+            f"用户 {name} 刚刚绑定了 {who}，以后用它点一下就能登录这个账号。\n\n" + _NOT_ME)
+
+
+def google_unlinked_text(name: str) -> tuple[str, str]:
+    return ("TickerWing：解绑了 Google 登录",
+            f"用户 {name} 刚刚解绑了 Google 登录，以后只能用用户名和密码登录。\n\n" + _NOT_ME)
+
+
+def password_reset_text(name: str) -> tuple[str, str]:
+    return ("TickerWing：密码被重置了",
+            f"用户 {name} 的密码刚刚用重置码改掉了，别的设备已经全部退出登录。\n\n" + _NOT_ME)
+
+
+def mask(email: str) -> str:
+    """a***@example.com：通知里提到另一个邮箱时不把它整个写出来。"""
+    local, _, domain = email.partition("@")
+    return f"{local[:1]}***@{domain}" if domain else "***"

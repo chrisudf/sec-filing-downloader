@@ -10,15 +10,23 @@
     DELETE /api/m/me/zones/{ticker}     清掉自己填的，回到默认区间
     GET    /api/m/ticker/{ticker}       个股卡片
     GET    /api/m/feed                  动态页（最近一份开盘 / 尾盘扫描里和我名单有关的事）
+    GET    /api/m/feed?days=14          同上，但看最近 N 天各份扫描（服务器自己留的精简快照，见 mobile_history）
     GET    /api/m/quotes?tickers=A,B    实时报价（经服务器向 Yahoo 取，缓存 15 秒；见 mobile_quotes）
     GET    /api/m/chart/{ticker}?range=1Y  价格走势：日线收盘 + 20/200 日线（3M/6M/1Y/5Y；见 mobile_chart）
     WS     /api/m/stream                推送报价：有成交就推，每秒最多一次（协议见 mobile_stream）
     GET    /api/m/company/{ticker}      加票前查一下：SEC 的代码表里有没有、公司叫什么
+    GET    /api/m/company/search?q=..   按公司名或代码找票 -> {"results": [{"ticker", "name"}], "table_loaded"}
     GET    /api/m/scan-tickers          给 watchlist-scanner 用：用户们加的、默认名单以外的票
                                         （不是用户 token，是 MOBILE_SCANNER_KEY）
     GET    /api/m/me/notify             推送：服务器开没开、我登记了几台设备、各类别的开关
-    PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..}
+    PUT    /api/m/me/notify             改类别开关 {"state": bool, "filing": .., "insider": .., "calendar": ..,
+                                        "zone_live": ..}
                                         和静音时段 {"quiet": {"start": "22:00", "end": "07:30", "tz": ".."} | null}
+    GET    /api/m/me/alerts             价格提醒 -> {"alerts": [{"id", "ticker", "kind", "price", "created",
+                                        "triggered_at"}], "max", "server_enabled"}
+    POST   /api/m/me/alerts             加一条 {"ticker", "kind": "above" | "below", "price"}
+    DELETE /api/m/me/alerts/{id}        删一条
+    POST   /api/m/me/alerts/{id}/rearm  触发过的重新打开
     PUT    /api/m/me/devices            登记这台设备 {"token": "ExponentPushToken[..]", "platform": "ios"}
                                         安卓可多带 "fcm": Firebase 设备号（有就直发，见 mobile_fcm）
     DELETE /api/m/me/devices/{token}    注销这台设备（退出登录时调）
@@ -34,6 +42,10 @@
     POST   /api/m/auth/register         老的直接注册（不验邮箱）：服务器开了邮件时回 400 code=need_email
     POST   /api/m/auth/login            密码登录 {"username", "password"} -> {"token", "user"}
     POST   /api/m/auth/logout           作废当前这个 token
+    GET    /api/m/me/sessions           我在哪些设备上登录着 -> {"sessions": [{"id", "created", "last_used", "current"}]}
+    DELETE /api/m/me/sessions/{id}      让那一台退出（当前这台用 logout）
+    POST   /api/m/me/sessions/revoke-others  除了这一台全部退出 -> {"ok", "revoked", "reregister"}
+    POST   /api/m/me/reauth             再确认一次是本人 {"password" | "id_token"} -> {"ok", "minutes"}
     POST   /api/m/me/password           改密码 {"old", "new"}，别的设备要重新登录
     POST   /api/m/me/delete             删除账号 {"password"}：这个人的所有数据一并删掉
     POST   /api/m/auth/reset            凭重置码（管理员给的或邮件收到的）设新密码 {"username", "code", "password"}
@@ -43,9 +55,14 @@
     POST   /api/m/auth/google           Google 登录 {"id_token"} -> {"token", "user"}；还没账号时
                                         回 409 code=need_invite，再带 {"invite", "username"} 开号
     POST   /api/m/auth/forgot           忘记密码 {"login": 用户名或邮箱}：发重置码到绑定的邮箱
-    POST   /api/m/me/google             绑定 Google {"id_token"}；DELETE 解绑（要先有密码）
-    POST   /api/m/me/email              绑定邮箱 {"email"}：发验证码；DELETE 解绑
+    POST   /api/m/me/google             绑定 / 换绑 Google {"id_token", "password" | "reauth_id_token"}
+    POST   /api/m/me/google/unlink      解绑 Google {"password"}（要先有密码）
+    POST   /api/m/me/email              绑定邮箱 {"email", "password" | "id_token"}：发验证码
     POST   /api/m/me/email/verify       填验证码 {"code"}
+    POST   /api/m/me/email/remove       解绑邮箱 {"password" | "id_token"}
+                                        （这几个都要再确认一次是本人，见 docs「敏感操作要再确认一次」；
+                                        老 app 用的 DELETE /me/google、DELETE /me/email 只对没有
+                                        密码也没绑 Google 的账号放行）
   管理员（is_owner）才能用的：
     GET    /api/m/admin/invites         邀请码列表（编号、备注、到期、谁用了）
     POST   /api/m/admin/invites         发一个邀请码 {"note"} -> {"code", ...}（明文只给这一次）
@@ -53,6 +70,10 @@
     GET    /api/m/admin/users           用户列表（最后活跃、登录设备数）
     POST   /api/m/admin/users/{id}/reset-code   给这个人生成重置码 -> {"code", "name", "minutes"}
     POST   /api/m/admin/users/{id}/sign-out     让这个人所有设备退出登录
+    POST   /api/m/admin/users/{id}/disable      停用 / 恢复 {"disabled": bool}
+    POST   /api/m/admin/users/{id}/delete       删号
+                                        （会改东西的几个要求当前登录 10 分钟内确认过是本人：
+                                        POST /me/reauth，否则 403 code=reauth_required）
 
 登录：请求头 Authorization: Bearer <token>。token 要么用 `python -m app.mobile_store` 发，
 要么来自上面的注册 / 密码登录（auth 开头的两个不用带 token）。
@@ -73,19 +94,24 @@ watchlist.toml 的名单。是实时跟随的，不在注册时复制；用户�
 from __future__ import annotations
 
 import asyncio
+import copy
 import hmac
 import logging
 import os
+import re
+import time
 import tomllib
 from datetime import date, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import (APIRouter, BackgroundTasks, Depends, Header, Query, Request, WebSocket,
+                     WebSocketDisconnect)
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from . import edgar, financials_service, insider_service, mobile_store as store
-from . import mobile_13f, mobile_chart, mobile_google, mobile_limit, mobile_logo, mobile_mail
+from . import mobile_13f, mobile_chart, mobile_google, mobile_history, mobile_limit, mobile_logo
+from . import mobile_mail
 from . import mobile_quotes
 from . import mobile_stream, offering_service
 from . import pe_ondemand, pe_rank_service
@@ -121,6 +147,20 @@ def current_user(authorization: str | None = Header(default=None)) -> dict:
 def owner_user(user: dict = Depends(current_user)) -> dict:
     if not user["is_owner"]:
         raise edgar.EdgarError(403, "只有管理员能用")
+    return user
+
+
+REAUTH_NEEDED = "这一步要先确认是你本人（再输一次密码）。看不到输入框的话，把 app 更新到最新版"
+
+
+def owner_confirmed(user: dict = Depends(owner_user)) -> dict:
+    """管理员的写操作用这个：当前这个登录要在 REAUTH_MINUTES 分钟内确认过是本人
+    （POST /me/reauth，或者刚用密码 / Google 登录）。管理员的 token 被人拿到时，
+    不能直接拿它发邀请码、给人生成重置码、停用和删别人的号。
+    既没密码也没绑 Google 的管理员（命令行建的号）没有可以拿来确认的东西，放行 ——
+    这种号等于只靠 token 保护，最好给它设个密码。"""
+    if not store.reauth_exempt(user["id"]) and not store.reauth_fresh(user["token"]):
+        raise edgar.EdgarError(403, REAUTH_NEEDED, code="reauth_required")
     return user
 
 
@@ -239,6 +279,59 @@ def company_name(ticker: str) -> str | None:
     if entry and entry.get("title"):
         return entry["title"]
     return (symbol_dir.lookup(ticker) or {}).get("name") or None
+
+
+SEARCH_Q_MAX = 40
+SEARCH_LIMIT_MAX = 20
+_search_index: dict = {"sec": None, "dir": None, "rows": []}
+_WORD_RE = re.compile(r"[^0-9a-z]+")
+
+
+def _search_rows() -> list[tuple[str, str, str, list[str]]]:
+    """搜索用的一张平表：(代码, 名字, 小写名字, 名字里的词)，SEC 表在前、Nasdaq 目录里多出来的
+    （ETF 之类）在后。SEC 那份文件本身大致按市值从大到小排，这个顺序留着当「谁更可能是你要找的」。
+    两张源表整张换掉时（24 小时刷新一次）才重建。"""
+    sec = edgar._ticker_cache.get("map") or {}
+    extra = symbol_dir._cache.get("map") or {}
+    if _search_index["sec"] is sec and _search_index["dir"] is extra:
+        return _search_index["rows"]
+    rows, seen = [], set()
+    for ticker, name in ([(t, (v or {}).get("title")) for t, v in sec.items()]
+                         + [(t, (v or {}).get("name")) for t, v in extra.items()]):
+        key = ticker.replace(".", "-")      # BRK-B（SEC 的写法）和 BRK.B（Nasdaq 的写法）是同一只
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        low = str(name).lower()
+        rows.append((ticker, str(name), low, [w for w in _WORD_RE.split(low) if w]))
+    _search_index.update(sec=sec, dir=extra, rows=rows)
+    return rows
+
+
+def search_companies(q: str, limit: int = 10) -> list[dict]:
+    """按代码或公司名找票。不联网，只查内存里已有的两张表。排序：
+    代码一模一样 > 代码以它开头 > 名字以它开头 > 名字里某个词以它开头 > 名字里包含；
+    同一档里按表里的顺序（大公司在前）。"""
+    low = q.strip().lower()
+    as_ticker = low.upper().replace(".", "-")
+    tiers: list[list[dict]] = [[], [], [], [], []]
+    for ticker, name, name_low, words in _search_rows():
+        key = ticker.replace(".", "-")
+        if key == as_ticker:
+            tier = 0
+        elif key.startswith(as_ticker):
+            tier = 1
+        elif name_low.startswith(low):
+            tier = 2
+        elif any(w.startswith(low) for w in words):
+            tier = 3
+        elif low in name_low:
+            tier = 4
+        else:
+            continue
+        if len(tiers[tier]) < limit:
+            tiers[tier].append({"ticker": ticker, "name": name})
+    return [r for tier in tiers for r in tier][:limit]
 
 
 def merge_pe(main: dict | None, extra: dict | None) -> dict | None:
@@ -380,6 +473,15 @@ class _Ctx:
             "risk": risk_lights(res),
         }
 
+    def at(self, scan: dict) -> "_Ctx":
+        """同一个人、同样的名单和价值区，对着另一份（留下来的）扫描看。算动态的历史用；
+        PE 表不带（动态用不到，逐票查表又慢）。"""
+        c = copy.copy(self)
+        c.scan = scan
+        c.results = {r.get("symbol"): r for r in scan.get("results") or []}
+        c.pe = None
+        return c
+
     def watchlist(self) -> dict:
         return {"scan": _scan_meta(self.scan), "custom": self.custom,
                 "rows": [self.row(t) for t in self.tickers]}
@@ -486,6 +588,39 @@ def feed_items(ctx: _Ctx) -> list[dict]:
     return items
 
 
+FEED_HISTORY_MAX_ITEMS = 500    # 带历史的动态最多回这么多条（最新的），再多手机也翻不完
+
+
+def feed_history(ctx: _Ctx, days: int, *, now: float | None = None) -> tuple[list[dict], int | None]:
+    """最近 days 天各份扫描里和这个用户名单有关的事，返回 (条目, 最早那份扫描的 Unix 秒)。
+    条目不截断，截到 FEED_HISTORY_MAX_ITEMS 由接口做。
+
+    每一份都拿这个人**现在**的名单和**现在**的价值区重算（留下来的扫描里没有用户的东西）：
+    刚加进名单的票马上能看到它前几天的事，删掉的票不再出现；改过价值区的话，「低于下沿」和
+    状态变化按新区间重判，和当时推送里说的可能不一样。
+    同一件事（id 一样）在好几份扫描里都有时只留最早那次：ts / scan 就是它第一次出现的那份。
+    最近一份扫描不管多旧都算进来（长假里窗口内可能一份都没有），所以结果不会比不带 days 时少。"""
+    now = time.time() if now is None else now
+    mobile_history.record(ctx.sdir, now=now)
+    scans = mobile_history.load(now - days * 86400)
+    latest_ts = mobile_history.scan_ts(ctx.scan)
+    if ctx.scan and latest_ts is not None and not any(
+            s["ts"] == int(latest_ts) and s.get("mode") == ctx.scan.get("mode") for s in scans):
+        # 最近一份没留下来（比窗口旧、关了留历史、目录写不了）：直接用内存里这份
+        scans.append({**mobile_history.slim(ctx.scan), "ts": int(latest_ts)})
+        scans.sort(key=lambda s: s["ts"])
+    seen: dict[str, dict] = {}
+    for snap in scans:
+        for item in feed_items(ctx.at(snap)):
+            seen.setdefault(item["id"], {**item, "ts": snap["ts"], "scan": snap.get("generated_et")})
+    items = list(seen.values())
+    # 和 feed_items 一个排法：日期新到旧，同一天里要紧的在前；再相同的，后出现的在前
+    items.sort(key=lambda i: i["ts"], reverse=True)
+    items.sort(key=lambda i: TIER_ORDER.get(i["tier"], 3))
+    items.sort(key=lambda i: i["date"] or "", reverse=True)
+    return items, (scans[0]["ts"] if scans else None)
+
+
 # --------------------------------------------------------------------------
 # 个股卡片
 # --------------------------------------------------------------------------
@@ -539,6 +674,7 @@ class NotifyBody(BaseModel):
     filing: bool | None = None
     insider: bool | None = None
     calendar: bool | None = None
+    zone_live: bool | None = None       # 盘中现价进入价值区 / 跌破下沿（默认关，见 mobile_alerts）
     # 不带这个字段 = 不动；带 null = 取消静音时段
     quiet: QuietBody | None = None
 
@@ -616,7 +752,8 @@ class InvitePatch(BaseModel):
 
 
 def _account_error(e: store.AccountError) -> edgar.EdgarError:
-    return edgar.EdgarError(429 if e.locked else 400, str(e))
+    status = 429 if e.locked else 403 if e.code == "account_disabled" else 400
+    return edgar.EdgarError(status, str(e), code=e.code)
 
 
 @router.post("/auth/register", dependencies=[Depends(auth_gate)])
@@ -635,20 +772,25 @@ def register(body: RegisterBody):
 
 
 @router.post("/auth/login", dependencies=[Depends(auth_gate)])
-def login(body: LoginBody):
+def login(body: LoginBody, request: Request):
     try:
-        user, token = store.login(body.username, body.password)
+        # 连错锁定按「用户名 + 来源 IP」：只锁试密码的那个来源，本人在别处照常能登录
+        user, token = store.login(body.username, body.password,
+                                  ip=mobile_limit.client_ip(request))
     except store.AccountError as e:
         raise _account_error(e) from None
     return {"token": token, "user": _public_user(user)}
 
 
 @router.post("/auth/reset", dependencies=[Depends(auth_gate)])
-def reset_password(body: ResetBody):
+def reset_password(body: ResetBody, background: BackgroundTasks):
     try:
         user, token = store.reset_password(body.username, body.code, body.password)
     except store.AccountError as e:
         raise _account_error(e) from None
+    # 重置码可能是管理员给的、也可能是别人拿到了他的邮箱：告诉本人一声
+    _notify_mail(background, store.get_email(user["id"]),
+                 mobile_mail.password_reset_text(user["name"]))
     return {"token": token, "user": _public_user(user)}
 
 
@@ -658,23 +800,97 @@ def logout(user: dict = Depends(current_user)):
     return {"ok": True}
 
 
+# ---- 登录设备：看自己在哪些设备上登录着，让别的退出 ----
+
+@router.get("/me/sessions")
+def my_sessions(user: dict = Depends(current_user)):
+    return {"sessions": store.list_sessions(user["id"], user["token"])}
+
+
+@router.delete("/me/sessions/{sid}")
+def revoke_session(sid: str, user: dict = Depends(current_user)):
+    done = store.revoke_session(user["id"], sid.strip().lower(), current=user["token"])
+    if done == "current":
+        raise edgar.EdgarError(400, "这是你现在用的这台：要退出就用「退出登录」",
+                               code="current_session")
+    if done != "ok":
+        raise edgar.EdgarError(404, "没有这个登录，可能已经退出了")
+    return {"ok": True}
+
+
+@router.post("/me/sessions/revoke-others")
+def revoke_other_sessions(user: dict = Depends(current_user)):
+    revoked, reregister = store.revoke_other_sessions(user["id"], user["token"])
+    # reregister：摘掉了分不清是哪台的老推送登记，本机的可能也在里面 —— app 把本机重新登记一次
+    return {"ok": True, "revoked": revoked, "reregister": reregister}
+
+
 def _google_sub(id_token: str | None) -> str | None:
     return mobile_google.verify(id_token)["sub"] if id_token else None
 
 
-@router.post("/me/password")
-def change_password(body: PasswordBody, user: dict = Depends(current_user)):
+def _reauth_throttle(user: dict, *given) -> None:
+    """带了密码 / Google 凭据来再确认身份的请求，按用户另数一份很紧的额度：
+    拿着偷来的 token 的人不能靠这些接口一分钟试两百多次密码。"""
+    if any(g is not None for g in given):
+        _throttle(mobile_limit.REAUTH, str(user["id"]))
+
+
+def _require_reauth(user: dict, password: str | None, id_token: str | None) -> None:
+    """换绑 / 解绑邮箱和 Google 之前：再确认一次是本人（store.require_reauth）。"""
+    _reauth_throttle(user, password, id_token)
+    store.require_reauth(user["id"], password, _google_sub(id_token))
+
+
+class ReauthBody(BaseModel):
+    """再确认一次是本人：有密码的给 password；没设过密码、绑了 Google 的给刚重新登录拿到的 id_token。"""
+    password: str | None = Field(default=None, max_length=200)
+    id_token: str | None = Field(default=None, max_length=8192)
+
+
+@router.post("/me/reauth")
+def reauth(body: ReauthBody, user: dict = Depends(current_user)):
+    """把当前这个登录记成「刚确认过是本人」，REAUTH_MINUTES 分钟内管理员的写操作不用再问。
+    只认当前这一个 token，别的设备各确认各的。"""
     try:
-        store.change_password(user["id"], body.old, body.new, keep_token=user["token"],
-                              google_sub=_google_sub(body.id_token))
+        _require_reauth(user, body.password, body.id_token)
     except store.AccountError as e:
         raise _account_error(e) from None
-    return {"ok": True}
+    store.mark_reauth(user["token"])
+    return {"ok": True, "minutes": store.REAUTH_MINUTES}
+
+
+def _notify_mail(background: BackgroundTasks, to: str | None, subject_text: tuple[str, str]) -> None:
+    """「你的账号刚被改了」的通知：回应发出去以后再发信，发不出去只记日志，不影响这次操作。
+    没开通邮件、这个人没绑邮箱就不发。"""
+    if not to or not mobile_mail.enabled():
+        return
+
+    def send():
+        try:
+            mobile_mail.send(to, *subject_text)
+        except mobile_mail.MailError as e:
+            log.warning("mobile mail (notice): %s", e)
+    background.add_task(send)
+
+
+@router.post("/me/password")
+def change_password(body: PasswordBody, user: dict = Depends(current_user)):
+    _reauth_throttle(user, body.old, body.id_token)
+    try:
+        reregister = store.change_password(user["id"], body.old, body.new,
+                                           keep_token=user["token"],
+                                           google_sub=_google_sub(body.id_token))
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    # reregister：同 /me/sessions/revoke-others，本机的老推送登记可能也被摘了
+    return {"ok": True, "reregister": reregister}
 
 
 @router.post("/me/delete")
 def delete_account(body: DeleteBody, user: dict = Depends(current_user)):
     """POST 而不是 DELETE：要带密码，DELETE 带请求体有的代理会丢。"""
+    _reauth_throttle(user, body.password, body.id_token)
     try:
         store.delete_account(user["id"], body.password, google_sub=_google_sub(body.id_token))
     except store.AccountError as e:
@@ -691,9 +907,13 @@ class GoogleBody(BaseModel):
     # 第一次用 Google 登录、还没有账号时才带：凭邀请码开号
     invite: str | None = None
     username: str | None = None
+    # 只有 POST /me/google（绑定 / 换绑）用：再确认一次是本人。有密码的带 password；
+    # 没密码的带 reauth_id_token —— 现在绑着的那个 Google 账号刚重新登录拿到的 ID token
+    password: str | None = Field(default=None, max_length=200)
+    reauth_id_token: str | None = Field(default=None, max_length=8192)
 
 
-class EmailBody(BaseModel):
+class EmailBody(ReauthBody):
     email: str = Field(..., max_length=254)
 
 
@@ -734,22 +954,56 @@ def google_auth(body: GoogleBody):
 
 
 @router.post("/me/google")
-def link_google(body: GoogleBody, user: dict = Depends(current_user)):
+def link_google(body: GoogleBody, background: BackgroundTasks,
+                user: dict = Depends(current_user)):
+    """绑定 Google；已经绑着一个时是换绑。绑上以后用那个 Google 账号点一下就能登录，
+    所以要再确认一次是本人：只拿着登录 token 的人不能给账号加一条自己的进门路。"""
     try:
         g = mobile_google.verify(body.id_token)
+        if g["sub"] != store.google_subject(user["id"]):     # 重绑同一个账号什么都没变，不用再确认
+            _require_reauth(user, body.password, body.reauth_id_token)
+        before = store.get_email(user["id"])
         store.link_google(user["id"], g["sub"], g["email"])
     except store.AccountError as e:
         raise _account_error(e) from None
+    _notify_mail(background, before, mobile_mail.google_linked_text(user["name"], g["email"]))
     return {"user": _public_user(user)}
 
 
-@router.delete("/me/google")
-def unlink_google(user: dict = Depends(current_user)):
+def _unlink_google(user: dict, body: ReauthBody | None, background: BackgroundTasks) -> dict:
     try:
+        # 先说「还没设密码」：这种人解绑了就再也登不进来，让他再确认一次身份没有意义
+        if not store.has_password(user["id"]) and store.google_subject(user["id"]):
+            raise store.AccountError("你还没设密码，解绑后就登录不了：先在「改密码」里设一个")
+        if body is None:
+            if not store.reauth_exempt(user["id"]):
+                raise store.AccountError(OLD_APP_REAUTH, code="reauth_required")
+        else:
+            _require_reauth(user, body.password, body.id_token)
         store.unlink_google(user["id"])
     except store.AccountError as e:
         raise _account_error(e) from None
+    _notify_mail(background, store.get_email(user["id"]),
+                 mobile_mail.google_unlinked_text(user["name"]))
     return {"user": _public_user(user)}
+
+
+# 老版本 app 用 DELETE 解绑，带不了密码：对有密码 / 绑了 Google 的账号一律拒绝
+OLD_APP_REAUTH = "解绑前要再确认一次是你本人，这个版本的 app 做不了：更新 app 后再试"
+
+
+@router.post("/me/google/unlink")
+def unlink_google_confirmed(body: ReauthBody, background: BackgroundTasks,
+                            user: dict = Depends(current_user)):
+    """解绑 Google（要先有密码），带密码再确认一次。"""
+    return _unlink_google(user, body, background)
+
+
+@router.delete("/me/google")
+def unlink_google(background: BackgroundTasks, user: dict = Depends(current_user)):
+    """老版本 app 的解绑。只对既没密码也没绑 Google 的账号（没有可解绑的）放行，其余要走
+    POST /me/google/unlink。"""
+    return _unlink_google(user, None, background)
 
 
 def _send(to: str, subject_text: tuple[str, str]) -> None:
@@ -792,6 +1046,11 @@ def start_email(body: EmailBody, user: dict = Depends(current_user)):
     """要绑这个邮箱：发 6 位验证码过去，填对了才生效。"""
     if not mobile_mail.enabled():
         raise edgar.EdgarError(503, "服务器还没开通邮件")
+    try:
+        # 绑上新邮箱就能走「忘记密码」把号拿走：发验证码之前先确认是本人
+        _require_reauth(user, body.password, body.id_token)
+    except store.AccountError as e:
+        raise _account_error(e) from None
     _throttle(mobile_limit.MAIL, str(user["id"]))
     try:
         email, code = store.start_email_verify(user["id"], body.email)
@@ -802,18 +1061,44 @@ def start_email(body: EmailBody, user: dict = Depends(current_user)):
 
 
 @router.post("/me/email/verify")
-def verify_email(body: CodeBody, user: dict = Depends(current_user)):
+def verify_email(body: CodeBody, background: BackgroundTasks,
+                 user: dict = Depends(current_user)):
+    before = store.get_email(user["id"])
     try:
-        store.confirm_email(user["id"], body.code)
+        email = store.confirm_email(user["id"], body.code)
     except store.AccountError as e:
         raise _account_error(e) from None
+    if before and before != email:
+        _notify_mail(background, before, mobile_mail.email_changed_text(user["name"], email))
     return {"user": _public_user(user)}
+
+
+def _remove_email(user: dict, body: ReauthBody | None, background: BackgroundTasks) -> dict:
+    try:
+        if body is None:
+            if not store.reauth_exempt(user["id"]):
+                raise store.AccountError(OLD_APP_REAUTH, code="reauth_required")
+        else:
+            _require_reauth(user, body.password, body.id_token)
+    except store.AccountError as e:
+        raise _account_error(e) from None
+    before = store.get_email(user["id"])
+    store.remove_email(user["id"])
+    _notify_mail(background, before, mobile_mail.email_removed_text(user["name"]))
+    return {"user": _public_user(user)}
+
+
+@router.post("/me/email/remove")
+def remove_email_confirmed(body: ReauthBody, background: BackgroundTasks,
+                           user: dict = Depends(current_user)):
+    """解绑邮箱，带密码（没密码的带 Google 的 id_token）再确认一次。"""
+    return _remove_email(user, body, background)
 
 
 @router.delete("/me/email")
-def remove_email(user: dict = Depends(current_user)):
-    store.remove_email(user["id"])
-    return {"user": _public_user(user)}
+def remove_email(background: BackgroundTasks, user: dict = Depends(current_user)):
+    """老版本 app 的解绑。只对既没密码也没绑 Google 的账号放行，其余要走 POST /me/email/remove。"""
+    return _remove_email(user, None, background)
 
 
 @router.post("/auth/forgot", dependencies=[Depends(auth_gate)])
@@ -847,7 +1132,7 @@ def admin_invites(user: dict = Depends(owner_user)):
 
 
 @router.post("/admin/invites")
-def admin_new_invite(body: InviteBody, user: dict = Depends(owner_user)):
+def admin_new_invite(body: InviteBody, user: dict = Depends(owner_confirmed)):
     note = body.note.strip()
     if len(note) > NOTE_MAX:
         raise edgar.EdgarError(400, f"备注最多 {NOTE_MAX} 个字")
@@ -857,7 +1142,7 @@ def admin_new_invite(body: InviteBody, user: dict = Depends(owner_user)):
 
 
 @router.patch("/admin/invites/{iid}")
-def admin_patch_invite(iid: str, body: InvitePatch, user: dict = Depends(owner_user)):
+def admin_patch_invite(iid: str, body: InvitePatch, user: dict = Depends(owner_confirmed)):
     """没用过的码改成永久 / 改回按天过期（改回时仍从生成那天算，超过了就立刻失效）。"""
     if not store.set_invite_permanent(iid, body.permanent):
         raise edgar.EdgarError(404, "没有这个邀请码，或者已经用过了")
@@ -865,7 +1150,7 @@ def admin_patch_invite(iid: str, body: InvitePatch, user: dict = Depends(owner_u
 
 
 @router.delete("/admin/invites/{iid}")
-def admin_revoke_invite(iid: str, user: dict = Depends(owner_user)):
+def admin_revoke_invite(iid: str, user: dict = Depends(owner_confirmed)):
     if not store.revoke_invite(iid):
         raise edgar.EdgarError(404, "没有这个邀请码，或者已经用过了")
     return {"ok": True}
@@ -876,7 +1161,8 @@ def admin_users(user: dict = Depends(owner_user)):
     return {"users": [{"id": u["id"], "name": u["name"], "is_owner": bool(u["is_owner"]),
                        "created": u["created"], "last_seen": u["last_seen"],
                        "sessions": u["tokens"], "devices": u["devices"],
-                       "has_password": bool(u["has_password"]), "me": u["id"] == user["id"]}
+                       "has_password": bool(u["has_password"]), "disabled": bool(u["disabled"]),
+                       "me": u["id"] == user["id"]}
                       for u in store.list_users()],
             "token_idle_days": store.token_idle_days()}
 
@@ -889,18 +1175,64 @@ def _target(uid: int) -> dict:
 
 
 @router.post("/admin/users/{uid}/reset-code")
-def admin_reset_code(uid: int, user: dict = Depends(owner_user)):
+def admin_reset_code(uid: int, user: dict = Depends(owner_confirmed)):
     target = _target(uid)
+    if target["disabled"]:
+        raise edgar.EdgarError(400, "这个账号已停用：先恢复，再给重置码")
     code = store.new_reset_code(uid)
     return {"code": code, "name": target["name"], "minutes": store.RESET_MINUTES}
 
 
+async def _kick_streams(uid: int) -> None:
+    """登录全被作废的人：连着的报价推送马上断开（不然要等 STREAM_RECHECK 才发现）。"""
+    try:
+        await mobile_stream.hub.kick_user(uid)
+    except Exception as e:      # noqa: BLE001 —— 断不掉也不影响这次操作，最多晚几分钟
+        log.warning("mobile stream kick: %s", e)
+
+
+def _other_member(uid: int, me: dict, verb: str) -> dict:
+    """停用 / 删除的对象：不能是自己，不能是别的管理员（管理员之间互相动不了，要动用命令行）。"""
+    target = _target(uid)
+    if uid == me["id"]:
+        raise edgar.EdgarError(400, f"不能{verb}自己")
+    if target["is_owner"]:
+        raise edgar.EdgarError(400, f"不能{verb}别的管理员")
+    return target
+
+
 @router.post("/admin/users/{uid}/sign-out")
-def admin_sign_out(uid: int, user: dict = Depends(owner_user)):
+async def admin_sign_out(uid: int, user: dict = Depends(owner_confirmed)):
     _target(uid)
     if uid == user["id"]:
         raise edgar.EdgarError(400, "不能让自己退出：在设置里退出登录，或改密码")
-    return {"ok": True, "revoked": store.sign_out_user(uid)}
+    revoked = store.sign_out_user(uid)
+    await _kick_streams(uid)
+    return {"ok": True, "revoked": revoked}
+
+
+class DisableBody(BaseModel):
+    disabled: bool
+
+
+@router.post("/admin/users/{uid}/disable")
+async def admin_disable(uid: int, body: DisableBody, user: dict = Depends(owner_confirmed)):
+    """停用 / 恢复。停用 = 全部登录作废、推送设备摘掉、之后什么方式都登录不了；
+    名单、价值区、设置留着。恢复后对方要重新登录。"""
+    _other_member(uid, user, "停用")
+    revoked = store.set_disabled(uid, body.disabled)
+    if body.disabled:
+        await _kick_streams(uid)
+    return {"ok": True, "disabled": body.disabled, "revoked": revoked}
+
+
+@router.post("/admin/users/{uid}/delete")
+async def admin_delete(uid: int, user: dict = Depends(owner_confirmed)):
+    """删号：和本人在 app 里删号删的是同一批东西，删了找不回来。"""
+    _other_member(uid, user, "删除")
+    name = store.admin_delete_user(uid)
+    await _kick_streams(uid)
+    return {"ok": True, "name": name}
 
 
 @router.get("/me/watchlist")
@@ -912,6 +1244,20 @@ async def get_watchlist(user: dict = Depends(current_user)):
 def _watchlist_computing(ctx: _Ctx) -> dict:
     ctx.compute_missing_pe()
     return ctx.watchlist()
+
+
+@router.get("/company/search")
+def company_search(q: str = Query(..., max_length=200), limit: int = Query(10, ge=1, le=SEARCH_LIMIT_MAX),
+                   user: dict = Depends(current_user)):
+    """加票时按公司名或代码找：不用先知道代码怎么写。只查内存里已有的 SEC 公司表和 Nasdaq 代码目录，
+    不为这个去联网（打字时每停一下就查一次）—— 表是打开 Watchlist 页时顺手加载的，还没加载就回
+    table_loaded=false 和空结果，app 退回「直接填代码」。
+    （这条路由要写在 /company/{ticker} 前面，不然 search 会被当成一个代码。）"""
+    q = q.strip()
+    if not 1 <= len(q) <= SEARCH_Q_MAX:
+        raise edgar.EdgarError(400, f"要找的词 1–{SEARCH_Q_MAX} 个字")
+    loaded = bool(edgar._ticker_cache.get("map")) or symbol_dir.loaded()
+    return {"results": search_companies(q, limit) if loaded else [], "table_loaded": loaded}
 
 
 @router.get("/company/{ticker}")
@@ -971,9 +1317,17 @@ def ticker_card(ticker: str, user: dict = Depends(current_user)):
 
 
 @router.get("/feed")
-def feed(user: dict = Depends(current_user)):
+def feed(days: int | None = Query(None, ge=1), user: dict = Depends(current_user)):
+    """不带 days：只看最近一份扫描（一直以来的行为，回应里也没有新字段）。
+    带 days（1–14，再大按 14 算）：最近这么多天各份扫描里的事，见 feed_history。"""
     ctx = _Ctx(user)
-    return {"scan": _scan_meta(ctx.scan), "items": feed_items(ctx)}
+    if days is None:
+        return {"scan": _scan_meta(ctx.scan), "items": feed_items(ctx)}
+    days = min(days, mobile_history.MAX_DAYS)
+    items, since = feed_history(ctx, days)
+    return {"scan": _scan_meta(ctx.scan), "items": items[:FEED_HISTORY_MAX_ITEMS],
+            "history_days": days, "history_from": since,
+            "history_truncated": len(items) > FEED_HISTORY_MAX_ITEMS}
 
 
 # --------------------------------------------------------------------------
@@ -981,8 +1335,10 @@ def feed(user: dict = Depends(current_user)):
 # --------------------------------------------------------------------------
 
 def _notify(user: dict) -> dict:
-    from . import mobile_push       # 轮询模块反过来依赖本模块，这里用到时再引
+    from . import mobile_alerts, mobile_push    # 轮询模块反过来依赖本模块，这里用到时再引
     return {"server_enabled": mobile_push.enabled(),
+            # 盘中提醒（价格提醒、zone_live）服务器开没开：没开时 zone_live 这一项开了也不会推
+            "alerts_enabled": mobile_alerts.enabled(),
             "devices": len(store.get_devices(user["id"])),
             "prefs": store.get_prefs(user["id"]),
             "quiet": store.get_quiet(user["id"])}
@@ -1007,6 +1363,51 @@ def put_notify(body: NotifyBody, user: dict = Depends(current_user)):
     return _notify(user)
 
 
+# ---- 价格提醒：现价涨到 / 跌到某个数推一条（检查和发送在 mobile_alerts.py）----
+
+class AlertBody(BaseModel):
+    ticker: str = Field(..., max_length=20)
+    kind: str = Field(..., max_length=10)
+    price: float
+
+
+def _alerts(user: dict) -> dict:
+    from . import mobile_alerts
+    return {"alerts": store.list_alerts(user["id"]), "max": store.MAX_ALERTS,
+            "server_enabled": mobile_alerts.enabled()}
+
+
+@router.get("/me/alerts")
+def get_alerts(user: dict = Depends(current_user)):
+    return _alerts(user)
+
+
+@router.post("/me/alerts")
+def add_alert(body: AlertBody, user: dict = Depends(current_user)):
+    """加一条。服务器没开盘中提醒（server_enabled=false）时照常能加，只是不会触发。"""
+    ticker = validate_ticker(body.ticker)
+    try:
+        store.add_alert(user["id"], ticker, body.kind.strip().lower(), body.price)
+    except store.AlertError as e:
+        raise edgar.EdgarError(400, str(e), code=e.code) from None
+    return _alerts(user)
+
+
+@router.delete("/me/alerts/{aid}")
+def delete_alert(aid: int, user: dict = Depends(current_user)):
+    if not store.delete_alert(user["id"], aid):
+        raise edgar.EdgarError(404, "没有这条提醒")
+    return _alerts(user)
+
+
+@router.post("/me/alerts/{aid}/rearm")
+def rearm_alert(aid: int, user: dict = Depends(current_user)):
+    """触发过的重新打开，接着等下一次。"""
+    if not store.rearm_alert(user["id"], aid):
+        raise edgar.EdgarError(404, "没有这条提醒")
+    return _alerts(user)
+
+
 @router.put("/me/devices")
 def put_device(body: DeviceBody, user: dict = Depends(current_user)):
     from . import mobile_push
@@ -1018,7 +1419,8 @@ def put_device(body: DeviceBody, user: dict = Depends(current_user)):
     fcm = (body.fcm or "").strip() or None
     if fcm is not None and (body.platform != "android" or not mobile_push.valid_fcm(fcm)):
         raise edgar.EdgarError(400, "Firebase 设备号格式不对")
-    store.add_device(user["id"], token, body.platform, fcm)
+    # 记下是哪个登录报上来的：这个登录被单独作废时，这条登记一起摘掉
+    store.add_device(user["id"], token, body.platform, fcm, session=user["token"])
     return _notify(user)
 
 
@@ -1372,7 +1774,8 @@ async def stream(ws: WebSocket):
     if user is None:
         await ws.close(4401)
         return
-    client = mobile_stream.Client(ws.send_json, user, close=lambda: ws.close(4429))
+    client = mobile_stream.Client(ws.send_json, user, close=lambda: ws.close(4429),
+                                  kick=lambda: ws.close(4401))
     try:
         mobile_stream.hub.join(client)
     except mobile_stream.Full:
