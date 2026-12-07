@@ -517,21 +517,24 @@ OP_DD_TAGS = ("OperatingIncomeLoss", "ProfitLossFromOperatingActivities")   # US
 def op_annual_for_dd(inputs):
     """回撤用的年度营业利润 {期末: {"val"}}。
 
-    先用 pe_band.op_income_rows（只认美元，会补推导年份）；不足两年时（20-F 外国发行人：
-    TSM 新台币、ASML 欧元，或 IFRS 标签）退到按单一币种直接取年度行——回撤是比值，与币种
-    无关，但同一序列里不能混币种：取年度行最多的那个币种。facts 与 facts_alt（另一套
-    taxonomy）都试。取不到 -> {}。"""
-    rows = pb.op_income_rows(inputs["facts"])[0]
-    if len(rows) >= 2:
-        return rows
-    best = {}
+    候选 1：pe_band.op_income_rows（只认美元，会补推导年份；整体 ×(1−21%)，比值不受影响）。
+    候选 2：按币种直接取年度行（20-F 外国发行人：TSM 新台币、ASML 欧元、IFRS 标签）——
+    facts 与 facts_alt（另一套 taxonomy，换过准则的发行人历史分在两边）同币种合并、
+    同一期末取 filed 较新的那条；不同币种不混成一条序列。
+    回撤是比值、与币种无关：取年度行最多的候选，并列时美元优先、再按币种代码，结果稳定。
+    取不到 -> {}。"""
+    cands = [(pb.op_income_rows(inputs["facts"])[0], "USD")]
+    by_unit = {}
     for f in (inputs.get("facts") or {}, inputs.get("facts_alt") or {}):
         units = {u for t in OP_DD_TAGS for u in ((f.get(t) or {}).get("units") or {})}
         for u in units:
-            r = pb.pick(f, list(OP_DD_TAGS), "annual", {u})
-            if len(r) > len(best):
-                best = r
-    return best
+            merged = by_unit.setdefault(u, {})
+            for end, r in pb.pick(f, list(OP_DD_TAGS), "annual", {u}).items():
+                if end not in merged or r["filed"] > merged[end]["filed"]:
+                    merged[end] = r
+    cands += [(dict(sorted(r.items())), u) for u, r in by_unit.items()]
+    rows, _ = max(cands, key=lambda c: (len(c[0]), c[1] == "USD", c[1]))
+    return rows
 
 
 def bear_reading(row):

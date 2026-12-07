@@ -843,3 +843,18 @@ def test_op_dd_foreign_issuer_any_currency():
 def test_bear_cell_shows_magnitude_with_loss_mark():
     deep = {"bear": None, "op_dd": {"dd": -1.2, "peak": "2007-12-31", "trough": "2009-12-31"}}
     assert pr._bear_cells(deep)[2] == "−120% 转亏(2007→2009)"
+
+
+def test_op_dd_merges_taxonomies_and_breaks_ties_stably():
+    """#80 评审：换过准则的发行人历史分在 facts / facts_alt 两边，同币种要合并；
+    行数并列时选择要稳定（美元优先、再按币种代码），不随 set 遍历顺序变。"""
+    early = _fy([(2007, 800.0), (2008, 100.0)], "JPY", tag="OperatingIncomeLoss")
+    late = _fy([(2009, -50.0), (2010, 900.0)], "JPY")
+    rows = pr.op_annual_for_dd({"facts": late, "facts_alt": early})
+    assert len(rows) == 4
+    assert pr.op_max_drawdown(rows)["dd"] == pytest.approx(-50 / 800 - 1)
+    tie = _fy([(2007, 1.0), (2008, 2.0)], "EUR")
+    tie["ProfitLossFromOperatingActivities"]["units"]["CHF"] = (
+        _fy([(2007, 5.0), (2008, 1.0)], "CHF")["ProfitLossFromOperatingActivities"]["units"]["CHF"])
+    picks = {pr.op_annual_for_dd({"facts": tie})["2008-12-31"]["val"] for _ in range(5)}
+    assert picks == {2.0}                      # EUR > CHF（按币种代码），每次都一样
