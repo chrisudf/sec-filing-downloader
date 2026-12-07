@@ -11,7 +11,8 @@
 
 数据源只用 SEC（公有领域）和 OpenFIGI（免费的代码映射，不带行情）。ibkr-portfolio 的
 13F 面板是爬 Dataroma 的；那边只给自己看，这里是多用户 app，不能转发别人网站的数据。
-管理人名单（app/f13_managers.json）照 Dataroma 跟踪的那批人整理，CIK 逐个在 EDGAR 核对过。
+管理人名单（app/f13_managers.json）照 Dataroma 跟踪的那批人整理，另补了 5 家成长 / 科技向的
+（Duquesne、Coatue、Altimeter、D1、Whale Rock），CIK 逐个在 EDGAR 核对过。
 
 口径（app 上要一直说清楚）：
   * 13F 是季末持仓快照，不是交易流水；季内买了又卖的看不到。

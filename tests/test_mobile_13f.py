@@ -552,3 +552,11 @@ def test_endpoint_early_checks_splits_for_the_early_quarter(env, tmp_path, monke
     assert seen == [("XYZ", "2026-06-30", "2026-09-30"), ("XYZ", "2026-09-30", "2026-12-31")]
     assert r["early"]["split"] == {"factor": 2.0, "checked": True}
     assert r["split"] == {"factor": 1.0, "checked": True}
+
+
+def test_managers_file_ids_and_ciks_are_unique():
+    managers = f13.load_managers()
+    assert len(managers) == 87
+    assert len({m["id"] for m in managers}) == len(managers)
+    assert len({int(m["cik"]) for m in managers}) == len(managers)
+    assert all(m["name"] and m["firm"] for m in managers)

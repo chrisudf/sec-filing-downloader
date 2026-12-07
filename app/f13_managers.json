@@ -80,5 +80,10 @@
  {"id": "WIM", "name": "Wallace Weitz", "firm": "Weitz Investment Management", "cik": 883965},
  {"id": "BRK", "name": "Warren Buffett", "firm": "Berkshire Hathaway", "cik": 1067983},
  {"id": "CC", "name": "William Von Mueffling", "firm": "Cantillon Capital Management", "cik": 1279936},
- {"id": "YAM", "name": "Yacktman Asset Management", "firm": "Yacktman Asset Management", "cik": 905567}
+ {"id": "YAM", "name": "Yacktman Asset Management", "firm": "Yacktman Asset Management", "cik": 905567},
+ {"id": "SD", "name": "Stanley Druckenmiller", "firm": "Duquesne Family Office", "cik": 1536411},
+ {"id": "COAT", "name": "Philippe Laffont", "firm": "Coatue Management", "cik": 1135730},
+ {"id": "ALT", "name": "Brad Gerstner", "firm": "Altimeter Capital Management", "cik": 1541617},
+ {"id": "D1", "name": "Dan Sundheim", "firm": "D1 Capital Partners", "cik": 1747057},
+ {"id": "WR", "name": "Alex Sacerdote", "firm": "Whale Rock Capital Management", "cik": 1387322}
 ]
