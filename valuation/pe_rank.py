@@ -511,6 +511,29 @@ def op_max_drawdown(annual):
     return best if best and best["dd"] < 0 else None
 
 
+OP_DD_TAGS = ("OperatingIncomeLoss", "ProfitLossFromOperatingActivities")   # US GAAP / IFRS
+
+
+def op_annual_for_dd(inputs):
+    """回撤用的年度营业利润 {期末: {"val"}}。
+
+    先用 pe_band.op_income_rows（只认美元，会补推导年份）；不足两年时（20-F 外国发行人：
+    TSM 新台币、ASML 欧元，或 IFRS 标签）退到按单一币种直接取年度行——回撤是比值，与币种
+    无关，但同一序列里不能混币种：取年度行最多的那个币种。facts 与 facts_alt（另一套
+    taxonomy）都试。取不到 -> {}。"""
+    rows = pb.op_income_rows(inputs["facts"])[0]
+    if len(rows) >= 2:
+        return rows
+    best = {}
+    for f in (inputs.get("facts") or {}, inputs.get("facts_alt") or {}):
+        units = {u for t in OP_DD_TAGS for u in ((f.get(t) or {}).get("units") or {})}
+        for u in units:
+            r = pb.pick(f, list(OP_DD_TAGS), "annual", {u})
+            if len(r) > len(best):
+                best = r
+    return best
+
+
 def bear_reading(row):
     """EPS 下修压力测试 -> dict 或 None。纯函数。
 
@@ -566,7 +589,8 @@ def _bear_cells(row):
     if not d:
         cells.append("—")
     else:
-        cells.append(("转亏" if d["dd"] < -1 else f"−{-d['dd'] * 100:.0f}%")
+        # 幅度始终显示：−112% 转亏 与 −300% 转亏 含义不同（跌穿零 = 谷底是营业亏损）
+        cells.append(f"−{-d['dd'] * 100:.0f}%" + (" 转亏" if d["dd"] < -1 else "")
                      + f"({d['peak'][:4]}→{d['trough'][:4]})")
     return cells
 
@@ -687,7 +711,7 @@ def collect(t, kind, email):
                for k, v in rev.items()}
     apply_revisions(row, rev)
     try:
-        row["op_dd"] = op_max_drawdown(pb.op_income_rows(inputs["facts"])[0])
+        row["op_dd"] = op_max_drawdown(op_annual_for_dd(inputs))
     except Exception:                       # 压力测试是附加列，取不到不拖累整行
         row["op_dd"] = None
     row["bear"] = bear_reading(row)
@@ -822,7 +846,8 @@ def render(rows, asof, intraday=False):
           "Yahoo tPE = Yahoo 的 GAAP TTM PE，只做对账（和 TTM 原值差很多 = 有一次性项）；"
           f"隐含下修 = 1 − 收盘 ÷ (TTM EPS × 近 3 年 P{BEAR_IMPLIED_Q})，现价相当于 EPS 已下修多少"
           f"（无 = 现价高于 EPS 不变 × P{BEAR_IMPLIED_Q}）；EPS−30/−50% 价 = TTM EPS × (1−30%/50%) × 近 3 年 "
-          f"P{BEAR_PRICE_Q}；营业利润最大回撤 = SEC 年报营业利润从峰值的最大跌幅（转亏 = 跌穿零；SEC 没有年度营业利润序列时为 —），"
+          f"P{BEAR_PRICE_Q}；营业利润最大回撤 = SEC 年报营业利润从峰值的最大跌幅（超过 −100% = 转亏，谷底是营业亏损；"
+          "外国发行人按申报币种算，比值与币种无关），"
           "用来判断 30–50% 的下修对这只票现不现实；"
           "ʸ = 外国发行人（20-F 无季度 XBRL），TTM 分子为 Yahoo 季度 EPS（币种逐年判定）、经 20-F 年度数核对。"
           "口径细节见 valuation/pe_rank.py 文件头。", ""]
