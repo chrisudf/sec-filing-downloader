@@ -139,6 +139,9 @@ def test_status_never_contains_a_key(monkeypatch):
          LLM_FALLBACK_PROVIDER="anthropic", LLM_FALLBACK_API_KEY="sk-also-secret")
     text = json.dumps(llm.status())
     assert "secret" not in text and "token=abc" not in text
+    assert "user" not in text and "pw" not in text                # 地址里的登录信息也不露
+    assert llm.status()["primary"]["base_url"] == "api.example.com"
+    assert llm._host("http://localhost:11434/v1") == "localhost:11434"
     assert llm.status()["primary"]["has_key"] is True
 
 

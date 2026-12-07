@@ -175,7 +175,14 @@ def enabled() -> bool:
 
 
 def _host(url: str) -> str:
-    return urlparse(url).netloc or url
+    """只给主机名和端口：地址里可能带着 user:password@，不能出现在管理页上。"""
+    u = urlparse(url if "//" in url else f"//{url}")
+    try:
+        port = u.port
+    except ValueError:
+        port = None
+    host = u.hostname or ""
+    return f"{host}:{port}" if host and port else host
 
 
 def status() -> dict:

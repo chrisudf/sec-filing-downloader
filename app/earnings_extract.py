@@ -59,7 +59,9 @@ def html_to_text(html: bytes | str) -> str:
     for tag in soup(["script", "style", "head"]):
         tag.decompose()
     # 看不见的文字不给模型读：页面上藏一段话是往模型嘴里塞指令最省事的办法
-    for tag in soup.find_all(style=re.compile(r"display:\s*none", re.I)):
+    for tag in soup.find_all(style=re.compile(r"display:\s*none|visibility:\s*hidden", re.I)):
+        tag.decompose()
+    for tag in soup.find_all(attrs={"hidden": True}):
         tag.decompose()
     for table in soup.find_all("table"):
         if table.find_parent("table"):
@@ -265,12 +267,26 @@ def _has_number(digits: str, quote: str) -> bool:
     return False
 
 
+_WORD_SCALE = {"thousand": "thousands", "million": "millions", "mn": "millions", "mm": "millions",
+               "billion": "billions", "bn": "billions"}
+
+
+def _stated_scale(digits: str, quote: str) -> str | None:
+    """原文片段里紧跟着这个数写了单位（「$57.0 billion」「12 million」）就返回它；没写返回 None
+    （表格里的数单位在表头，片段里看不到）。"""
+    text = re.sub(r"\s+", " ", quote.translate(_LOOSE)).lower()
+    m = re.search(re.escape(digits.translate(_LOOSE).lower()) + r"\s*(thousand|million|billion|mn|mm|bn)\b",
+                  text)
+    return _WORD_SCALE[m.group(1)] if m else None
+
+
 _REPORT_TYPES = ("quarterly_results", "preliminary_results", "operating_update", "other")
 MAX_POINTS = 5
 MAX_POINT_CHARS = 120
 
 
-def check_figure(fig: object, source_loose: str) -> tuple[dict | None, str | None]:
+def check_figure(fig: object, source_loose: str, *, check_scale: bool = True
+                 ) -> tuple[dict | None, str | None]:
     """一个数字过不过关。过关返回 (带 value 的干净副本, None)，不过关返回 (None, 原因)。"""
     if fig is None:
         return None, None
@@ -290,6 +306,10 @@ def check_figure(fig: object, source_loose: str) -> tuple[dict | None, str | Non
         return None, f"原文片段里没有 {raw}"
     if _loose(quote) not in source_loose:
         return None, "原文片段在新闻稿里找不到"
+    stated = _stated_scale(digits, quote) if check_scale else None
+    if stated and stated != scale:
+        # 「$57.0 billion」填成 units 会把 570 亿写成 57 块：原文自己写了单位就必须对得上
+        return None, f"单位填的是 {scale}，原文写的是 {stated}"
     return {"raw": raw.strip(), "scale": scale, "quote": quote.strip(),
             "value": num * _SCALE_MULT[scale]}, None
 
@@ -330,10 +350,15 @@ def verify(extraction: dict, source_text: str) -> tuple[dict, list[dict]]:
 
     clean["highlights"] = []
     for h in items("highlights"):
-        fig, why = check_figure({"raw": h.get("raw"), "scale": "units", "quote": h.get("quote")}, src)
+        # 亮点的量级写在 unit 里（下面单独核对），raw 一律按原样，不核 scale
+        fig, why = check_figure({"raw": h.get("raw"), "scale": "units", "quote": h.get("quote")}, src,
+                                check_scale=False)
         if fig:
+            unit = _text(h.get("unit")).strip()[:12]
+            if unit and _loose(unit) not in _loose(fig["quote"]):
+                unit = ""           # 单位也是模型写的：原文片段里没有就不显示，免得编出量级
             clean["highlights"].append({"label": _text(h.get("label"))[:60], "raw": fig["raw"],
-                                        "unit": _text(h.get("unit"))[:12], "quote": fig["quote"]})
+                                        "unit": unit, "quote": fig["quote"]})
         elif why:
             dropped.append({"field": f"数字·{_text(h.get('label'))}", "reason": why})
 
@@ -381,6 +406,16 @@ def _verdict(surprise: float | None, band: float) -> str | None:
     return INLINE if abs(surprise) < band else (BEAT if surprise > 0 else MISS)
 
 
+def _eps_verdict(actual: float, expected: float, surprise: float | None, band: float) -> str:
+    """EPS 的判定。预期只有一两分钱时百分比没意义：差不到一分钱算持平；
+    预期正好是 0 时百分比算不出来，直接看实际数在 0 的哪一边。"""
+    if abs(actual - expected) < 0.005:
+        return INLINE
+    if surprise is None:
+        return BEAT if actual > expected else MISS
+    return _verdict(surprise, band)
+
+
 def pick_eps_basis(clean: dict, year_ago_eps: float | None,
                    reported_eps: float | None = None) -> tuple[str | None, str]:
     """华尔街的 EPS 预期多数是 non-GAAP，但不是每家都是。拿新闻稿里的数去对预期来源
@@ -415,7 +450,8 @@ def pick_eps_basis(clean: dict, year_ago_eps: float | None,
         _a, _g, ref, what = checks[0]
         return None, f"新闻稿是 {ours}，预期来源那边的{what}是 {ref:.2f}，口径对不上，不比"
     if adj is None:
-        return "gaap", "新闻稿只给了 GAAP，口径没法另外核对"
+        # 预期多半是 non-GAAP：没有参照确认之前不拿 GAAP 去比，实际数照样列出来
+        return None, "新闻稿只给了 GAAP，没有参照能确认预期也是 GAAP，不比"
     return None, "没有可以核对口径的参照，不比"
 
 
@@ -451,9 +487,7 @@ def judge(clean: dict, consensus: dict | None) -> dict:
     exp = q.get("eps_avg")
     if eps is not None and exp is not None:
         row.update(expected=exp, surprise_pct=_pct(eps, exp))
-        # 预期只有一两分钱时百分比没意义：差不到一分钱算持平
-        row["verdict"] = INLINE if abs(eps - exp) < 0.005 else _verdict(row["surprise_pct"],
-                                                                         EPS_INLINE_PCT)
+        row["verdict"] = _eps_verdict(eps, exp, row["surprise_pct"], EPS_INLINE_PCT)
     out["eps"] = row      # 下面比 EPS 指引时还要用 row 和 basis
 
     out["guidance"] = []
@@ -475,8 +509,7 @@ def judge(clean: dict, consensus: dict | None) -> dict:
                   and nq.get("eps_avg") is not None):
                 exp = nq["eps_avg"]
                 item.update(expected=exp, surprise_pct=_pct(mid, exp))
-                item["verdict"] = INLINE if abs(mid - exp) < 0.005 else _verdict(
-                    item["surprise_pct"], GUIDE_INLINE_PCT)
+                item["verdict"] = _eps_verdict(mid, exp, item["surprise_pct"], GUIDE_INLINE_PCT)
         out["guidance"].append(item)
     return out
 

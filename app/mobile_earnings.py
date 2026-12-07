@@ -134,6 +134,32 @@ def _write_json(path: Path, data) -> None:
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------- 去 SEC 的请求一起排队
+
+_pace = {"loop": None, "lock": None, "last": 0.0}
+
+
+async def _sec_gap(_request) -> None:
+    """这个模块所有去 SEC 的请求（轮询、取索引、取新闻稿，几份同时在处理时也算）共用一个间隔，
+    合起来不超过 SEC 的每秒 10 次。"""
+    loop = asyncio.get_running_loop()
+    if _pace["loop"] is not loop:           # 测试里每次 asyncio.run 是新的循环，锁不能跨循环用
+        _pace.update(loop=loop, lock=asyncio.Lock(), last=0.0)
+    async with _pace["lock"]:
+        wait = _pace["last"] + edgar.REQUEST_GAP - loop.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _pace["last"] = loop.time()
+
+
+def _sec_client():
+    client = edgar._client(edgar.contact_email())
+    if isinstance(client, httpx.AsyncClient):      # 测试里换成的假客户端不排队
+        client.event_hooks = {"request": [_sec_gap],
+                              "response": client.event_hooks.get("response", [])}
+    return client
+
+
 # ---------------------------------------------------------------- 盯哪些公司、什么时候盯得紧
 
 def roster(shared: Shared | None = None) -> list[str]:
@@ -409,12 +435,15 @@ async def poll_ticker(client, ticker: str, now: float | None = None) -> list[dic
     """读一家公司的申报列表，新的业绩 8-K 各起一个后台任务去处理。返回这次发现的。"""
     now = time.time() if now is None else now
     cik, subs = await edgar._submissions(client, ticker)
+    seen = _read_json(_seen_file(), {})
+    # 第一次见到这家公司时拿出来的那份是补录（MOBILE_EARNINGS_BACKFILL），不管多新都不推
+    first_sight = not isinstance(seen, dict) or ticker not in seen
     todo = new_filings(ticker, earnings_filings(subs))
     for filing in todo:
         age = now - datetime.fromisoformat(filing["accepted_at"]).timestamp()
         task = asyncio.get_running_loop().create_task(
             process(ticker, cik, str(subs.get("name") or ticker), filing,
-                    push=age < FRESH_SECONDS))
+                    push=not first_sight and age < FRESH_SECONDS))
         _tasks.add(task)
         task.add_done_callback(_tasks.discard)
     return todo
@@ -455,7 +484,7 @@ async def process(ticker: str, cik: int, company: str, filing: dict, *, push: bo
     consensus = consensus_for(ticker, filing["accepted_at"])
     async with _sem[0]:
         try:
-            async with edgar._client(edgar.contact_email()) as client:
+            async with _sec_client() as client:
                 doc = await edgar._8k_press_release(client, cik, nodash, filing["primary"])
                 if not doc:
                     rec["status"] = "no_exhibit"
@@ -525,7 +554,7 @@ def recover_stuck(now: float | None = None) -> int:
 
 async def run_latest(ticker: str) -> dict:
     """现在就把这只票最近一份业绩 8-K 跑一遍（不推送）。管理页和命令行用。"""
-    async with edgar._client(edgar.contact_email()) as client:
+    async with _sec_client() as client:
         cik, subs = await edgar._submissions(client, ticker)
     filings = earnings_filings(subs)
     if not filings:
@@ -722,7 +751,7 @@ async def tick(now: float | None = None) -> list[str]:
     polled = []
     failed = 0
     if due:
-        async with edgar._client(edgar.contact_email()) as client:
+        async with _sec_client() as client:
             for t, interval in due:
                 _next_poll[t] = now + interval
                 try:
@@ -737,7 +766,6 @@ async def tick(now: float | None = None) -> list[str]:
                 except Exception as e:  # noqa: BLE001 —— 一家出错不耽误下一家
                     failed += 1
                     log.warning("财报速看 %s 读申报列表失败 %s: %s", t, type(e).__name__, e)
-                await asyncio.sleep(edgar.REQUEST_GAP)
     # 这一轮该读的全都没读成（SEC 封了我们、网络断了）：记一笔。偶尔一轮不算，连着几轮才算出事
     if failed and not polled:
         _poll_failures[0] += 1
