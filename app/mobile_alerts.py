@@ -157,32 +157,42 @@ def _evaluate(alerts, watchers, quotes: dict, now: datetime) -> int:
     ts = now.timestamp()
     day = now.astimezone(mobile_stream.NY).date().isoformat()
     live = {t: p for t, q in quotes.items() if (p := live_price(q, ts))}
-    out: list[tuple[int, str, str]] = []
+    n = 0
     for a in alerts:
         hit = live.get(a["ticker"])
-        if hit and alert_hit(a, hit[0]) and store.trigger_alert(a["id"], ts):
-            out.append((a["user_id"], a["ticker"], alert_text(a, *hit)))
+        # 记成已触发和写进 outbox 是一个事务
+        if hit and alert_hit(a, hit[0]) and store.trigger_alert(a["id"], ts, alert_text(a, *hit)):
+            n += 1
     for user, zones in watchers:
         try:
             was = store.get_zone_live(user["id"])
-            rows = {}
+            rows, texts = {}, []
             for t, zone in zones.items():
                 if t not in live:
                     continue
                 rows[t], text = zone_step(was.get(t), zone, live[t][0], live[t][1], day)
                 if text:
-                    out.append((user["id"], t, text))
-            store.save_zone_live(user["id"], rows)
+                    texts.append((t, text))
+            store.save_zone_live(user["id"], rows, texts, ts)      # 位置和 outbox 一个事务
+            n += len(texts)
         except Exception:  # noqa: BLE001 —— 一个用户出错不能拖住别的用户
             log.exception("盘中提醒处理用户 %s 失败", user["name"])
-    store.add_outbox(out, ts)
-    return len(out)
+    return n
+
+
+# 用户 id -> (那一份 outbox 的行号, 已经直发成功的 (Expo token, Firebase 设备号))。Expo 临时失败、
+# 整份留到下一轮时，已经直发收到的安卓不再发一次（和 mobile_push._direct_sent 一个做法）。
+# 下一轮多了新的行就算新的一份，照发给所有设备：新的那条要送到，旧的几条跟着重复一次可以接受。
+# 只在内存里：进程重启最多重复一条。
+_direct_sent: dict[int, tuple[tuple[int, ...], set[tuple[str, str | None]]]] = {}
 
 
 async def _flush(now: datetime, post, fcm_post) -> int:
     """把 outbox 里能发的发出去，返回发出去的通知条数（一台设备算一条）。"""
     ts = now.timestamp()
     pending = await asyncio.to_thread(lambda: store.get_outbox(before=ts - store.OUTBOX_KEEP))
+    for uid in set(_direct_sent) - set(pending):
+        del _direct_sent[uid]               # 那一份已经发完 / 过期了
     sent = 0
     for uid, rows in pending.items():
         try:
@@ -193,7 +203,10 @@ async def _flush(now: datetime, post, fcm_post) -> int:
                 continue
             if mobile_push.in_quiet(await asyncio.to_thread(store.get_quiet, uid), now):
                 continue                    # 静音中：留着，静音结束后的那一轮合成一条发
-            result = await mobile_push.deliver(digest(rows), devices, post, fcm_post)
+            prev = _direct_sent.get(uid)
+            already = prev[1] if prev and prev[0] == tuple(ids) else set()
+            todo = [d for d in devices if mobile_push._reg(d) not in already]
+            result = await mobile_push.deliver(digest(rows), todo, post, fcm_post)
             for token in result["dead"]:
                 await asyncio.to_thread(store.remove_device, token)
             for err in result["errors"]:
@@ -201,7 +214,12 @@ async def _flush(now: datetime, post, fcm_post) -> int:
             if result["tickets"]:
                 await asyncio.to_thread(store.add_tickets, result["tickets"], ts)
             if result["retry"]:
-                continue                    # 推送服务暂时不通：留着下一轮再发
+                # 推送服务暂时不通：留着下一轮再发；已经直发到的记下，下一轮跳过
+                done = set(result["direct"])
+                _direct_sent[uid] = (tuple(ids), already | {mobile_push._reg(d) for d in todo
+                                                            if d["token"] in done})
+                continue
+            _direct_sent.pop(uid, None)
             await asyncio.to_thread(store.drop_outbox, ids)
             sent += len(devices) - len(result["dead"])
         except Exception:  # noqa: BLE001

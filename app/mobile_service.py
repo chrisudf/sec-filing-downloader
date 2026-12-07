@@ -878,11 +878,13 @@ def _notify_mail(background: BackgroundTasks, to: str | None, subject_text: tupl
 def change_password(body: PasswordBody, user: dict = Depends(current_user)):
     _reauth_throttle(user, body.old, body.id_token)
     try:
-        store.change_password(user["id"], body.old, body.new, keep_token=user["token"],
-                              google_sub=_google_sub(body.id_token))
+        reregister = store.change_password(user["id"], body.old, body.new,
+                                           keep_token=user["token"],
+                                           google_sub=_google_sub(body.id_token))
     except store.AccountError as e:
         raise _account_error(e) from None
-    return {"ok": True}
+    # reregister：同 /me/sessions/revoke-others，本机的老推送登记可能也被摘了
+    return {"ok": True, "reregister": reregister}
 
 
 @router.post("/me/delete")

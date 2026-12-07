@@ -350,6 +350,65 @@ def test_push_outage_keeps_the_message_for_the_next_round(user):
     assert _tick(q, expo) == 0
 
 
+def test_expo_retry_does_not_resend_to_devices_already_reached_directly(user, monkeypatch, tmp_path):
+    """安卓直发成功、iOS 那边 Expo 临时失败：整份留到下一轮，已经直发到的安卓不再收一次。"""
+    from tests.test_mobile_fcm import FCM_A, FakeFcm
+    from app import mobile_fcm as fcm
+    key = tmp_path / "fcm.json"
+    key.write_text("{}")
+    monkeypatch.setenv("FCM_SERVICE_ACCOUNT", str(key))
+    monkeypatch.setattr(fcm, "access", lambda: ("proj", "tok"))
+    monkeypatch.setattr(alerts, "_direct_sent", {})
+    client, h, _ = user
+    client.put("/api/m/me/devices", json={"token": TOKEN_B, "platform": "android", "fcm": FCM_A},
+               headers=h)
+    _add(client, h, "AAA", "above", 10)
+    q, expo, fake = Quotes(AAA=11), FakeExpo(), FakeFcm()
+    expo.status = 503
+
+    def tick():
+        q.now = OPEN
+        return asyncio.run(alerts.tick(now=OPEN, quotes=q, post=expo, fcm_post=fake))
+
+    assert tick() == 0 and len(fake.sent) == 1                  # 安卓直发到了，iOS 没发出去
+    expo.status = 200
+    assert tick() == 2
+    assert len(fake.sent) == 1                                  # 安卓没再收一次
+    assert [m["to"] for m in expo.sent] == [TOKEN_A, TOKEN_A]   # iOS 第二轮补上
+    assert store.get_outbox() == {} and alerts._direct_sent == {}
+
+
+def test_trigger_and_outbox_are_one_transaction(user, monkeypatch):
+    """记成已触发和写进 outbox 是一个事务：写 outbox 失败的话提醒也不算触发，下一轮还能推。"""
+    client, h, _ = user
+    _add(client, h, "AAA", "above", 10)
+    q, expo = Quotes(AAA=11), FakeExpo()
+    real = store.connect
+
+    class Boom:
+        def __init__(self, con):
+            self.con = con
+
+        def __enter__(self):
+            self.inner = self.con.__enter__()
+            return self
+
+        def __exit__(self, *a):
+            return self.con.__exit__(*a)
+
+        def execute(self, sql, *args):
+            if sql.startswith("INSERT INTO alert_outbox"):
+                raise sqlite3.OperationalError("disk I/O error")
+            return self.inner.execute(sql, *args)
+
+    monkeypatch.setattr(store, "connect", lambda path=None: Boom(real(path)))
+    with pytest.raises(sqlite3.OperationalError):
+        store.trigger_alert(store.pending_alerts()[0]["id"], OPEN.timestamp(), "x")
+    monkeypatch.setattr(store, "connect", real)
+    assert client.get("/api/m/me/alerts", headers=h).json()["alerts"][0]["triggered_at"] is None
+    assert _tick(q, expo) == 1
+
+
 def test_unsent_messages_expire_and_are_dropped_without_devices(user):
     client, h, _ = user
     _add(client, h, "AAA", "above", 10)

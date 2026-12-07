@@ -123,9 +123,26 @@ def test_change_password_and_logout_drop_linked_registrations(env):   # noqa: F8
     client.put("/api/m/me/devices", json={"token": PUSH_A, "platform": "ios"}, headers=phone)
     client.put("/api/m/me/devices", json={"token": PUSH_B, "platform": "ios"}, headers=tablet)
     r = client.post("/api/m/me/password", json={"old": PW, "new": PW + "!"}, headers=phone)
-    assert r.status_code == 200
+    assert r.json() == {"ok": True, "reregister": False}
     assert [d["token"] for d in store.get_devices(uid)] == [PUSH_A]         # 被踢掉的平板不再收通知
     client.post("/api/m/auth/logout", headers=phone)
+    assert store.get_devices(uid) == []
+
+
+def test_change_and_reset_password_drop_unlinked_legacy_registrations(env):   # noqa: F811
+    """改密码、重置密码也踢掉别的设备：升级前的老登记分不清是哪台的，和「退出其他设备」一样摘掉。"""
+    client, _, _ = env
+    uid = _member("alice")
+    phone = _login(client, "alice")
+    store.add_device(uid, PUSH_C, "ios")                                    # 老登记：session 为空
+    client.put("/api/m/me/devices", json={"token": PUSH_A, "platform": "ios"}, headers=phone)
+    r = client.post("/api/m/me/password", json={"old": PW, "new": PW + "!"}, headers=phone)
+    assert r.json() == {"ok": True, "reregister": True}                     # 本机要重新登记
+    assert [d["token"] for d in store.get_devices(uid)] == [PUSH_A]
+
+    store.add_device(uid, PUSH_C, "ios")
+    code = store.new_reset_code(uid)
+    store.reset_password("alice", code, PW + "!!")                          # 所有登录作废
     assert store.get_devices(uid) == []
 
 

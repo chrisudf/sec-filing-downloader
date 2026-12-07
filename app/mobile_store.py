@@ -175,7 +175,8 @@ CREATE TABLE IF NOT EXISTS signups (
     hash        BLOB NOT NULL,
     code_hash   TEXT NOT NULL,
     created     REAL NOT NULL,
-    failures    INTEGER NOT NULL DEFAULT 0
+    failures    INTEGER NOT NULL DEFAULT 0,
+    kdf         TEXT NOT NULL DEFAULT 'scrypt:14:8:1'   -- hash 是用什么参数算的，开号时照抄
 );
 -- 价格提醒：现价涨到 / 跌到某个数就推一条。触发一次记下时间、不再推，重新打开（rearm）才再等
 CREATE TABLE IF NOT EXISTS price_alerts (
@@ -284,6 +285,8 @@ def _migrate(con) -> None:
     _add_column(con, "invites", "permanent", "INTEGER NOT NULL DEFAULT 0")
     # 密码摘要的参数：老库里的都是加这一列之前那组参数算的
     _add_column(con, "credentials", "kdf", f"TEXT NOT NULL DEFAULT '{KDF_LEGACY}'")
+    # 注册到一半的人的密码摘要同理：升级前存进来的是老参数算的，开号时要照抄过去
+    _add_column(con, "signups", "kdf", f"TEXT NOT NULL DEFAULT '{KDF_LEGACY}'")
     # 连错锁定原来按用户名记（login_failures），现在按「用户名 + 来源」记在 login_fails。
     # 老表里只有还没过期的锁，丢掉最多是让被锁的人提前解锁
     con.execute("DROP TABLE IF EXISTS login_failures")
@@ -427,6 +430,16 @@ def _drop_orphan_devices(con, uid: int) -> None:
                 "(SELECT token_hash FROM tokens WHERE user_id = ?)", (uid, uid))
 
 
+def _drop_devices_after_revoke(con, uid: int) -> bool:
+    """批量作废了别的登录（退出其他设备、改密码、重置密码）之后摘推送登记：作废的登录报上来的，
+    加上分不清是哪台的老登记（升级前报上来的，session 为空）—— 退出的设备不能接着收这个账号的
+    通知。返回有没有摘掉老登记：本机的那条可能也在里面，调用方让 app 重新登记一次。"""
+    legacy = con.execute("DELETE FROM devices WHERE user_id = ? AND session IS NULL",
+                         (uid,)).rowcount
+    _drop_orphan_devices(con, uid)
+    return legacy > 0
+
+
 # --------------------------------------------------------------------------
 # 登录设备：一个 token 一台。对外的编号是 token 摘要的前 12 位（摘要本身不往外给）
 # --------------------------------------------------------------------------
@@ -482,10 +495,7 @@ def revoke_other_sessions(uid: int, keep: str, *, path: Path | None = None) -> t
     with connect(path) as con:
         n = con.execute("DELETE FROM tokens WHERE user_id = ? AND token_hash != ?",
                         (uid, kept)).rowcount
-        legacy = con.execute("DELETE FROM devices WHERE user_id = ? AND session IS NULL",
-                             (uid,)).rowcount
-        _drop_orphan_devices(con, uid)
-        return n, legacy > 0
+        return n, _drop_devices_after_revoke(con, uid)
 
 
 # --------------------------------------------------------------------------
@@ -770,8 +780,10 @@ def has_password(uid: int, *, path: Path | None = None) -> bool:
 
 
 def change_password(uid: int, old: str | None, new: str, *, keep_token: str | None = None,
-                    google_sub: str | None = None, path: Path | None = None) -> None:
+                    google_sub: str | None = None, path: Path | None = None) -> bool:
     """改密码，并作废这个用户别的 token（别的设备要重新登录）；keep_token 是当前这台的。
+    返回有没有摘掉分不清是哪台的老推送登记（和 revoke_other_sessions 一样，为真时 app 把
+    本机重新登记一次）。
 
     用 Google 注册、从没设过密码的人没有原密码：改成刚刚重新验证过的 Google 账号
     （google_sub，接口层验过 ID token）当凭据，设第一个密码。"""
@@ -782,7 +794,7 @@ def change_password(uid: int, old: str | None, new: str, *, keep_token: str | No
         _set_password(con, uid, new)
         con.execute("DELETE FROM tokens WHERE user_id = ? AND token_hash != ?",
                     (uid, _hash(keep_token) if keep_token else ""))
-        _drop_orphan_devices(con, uid)
+        return _drop_devices_after_revoke(con, uid)
 
 
 def set_password(name: str, password: str, *, path: Path | None = None) -> None:
@@ -856,7 +868,8 @@ def reset_password(name: str, code: str, password: str, *, now: float | None = N
         _set_password(con, uid, password)
         con.execute("DELETE FROM reset_codes WHERE user_id = ?", (uid,))
         con.execute("DELETE FROM tokens WHERE user_id = ?", (uid,))
-        _drop_orphan_devices(con, uid)
+        # 本机换了新 token，app 登录后会自己重新登记推送
+        _drop_devices_after_revoke(con, uid)
         _clear_failures(con, user["name"])
         return ({"id": uid, "name": user["name"], "is_owner": bool(user["is_owner"])},
                 _issue(con, uid, confirmed=True))
@@ -1112,7 +1125,7 @@ def start_signup(invite: str, name: str, password: str, email: str, *, now: floa
     email = normalize_email(email)
     code = _email_code()
     salt = secrets.token_bytes(16)
-    pw_hash = _scrypt(password, salt, KDF)      # 慢，放在拿写锁之前算；开号时 kdf 记成 KDF
+    pw_hash = _scrypt(password, salt, KDF)      # 慢，放在拿写锁之前算
     invite_hash = _hash(invite.strip())
     with connect(path) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -1129,12 +1142,12 @@ def start_signup(invite: str, name: str, password: str, email: str, *, now: floa
         if prev and now - prev["created"] < RESEND_SECONDS:
             raise AccountError(f"刚发过，{int(RESEND_SECONDS - (now - prev['created'])) + 1} 秒后再试")
         con.execute(
-            "INSERT INTO signups (email, name, invite_hash, salt, hash, code_hash, created, failures) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (email) DO UPDATE SET "
+            "INSERT INTO signups (email, name, invite_hash, salt, hash, code_hash, created, failures, "
+            "kdf) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT (email) DO UPDATE SET "
             "name = excluded.name, invite_hash = excluded.invite_hash, salt = excluded.salt, "
             "hash = excluded.hash, code_hash = excluded.code_hash, created = excluded.created, "
-            "failures = 0",
-            (email, name, invite_hash, salt, pw_hash, _hash(code), now))
+            "failures = 0, kdf = excluded.kdf",
+            (email, name, invite_hash, salt, pw_hash, _hash(code), now, KDF))
     return email, code
 
 
@@ -1184,9 +1197,10 @@ def confirm_signup(email: str, code: str, *, now: float | None = None,
             raise give_up("这个邮箱已经注册过了：直接登录，忘了密码可以用邮箱找回")
         uid = con.execute("INSERT INTO users (name, is_owner, created, email) VALUES (?, 0, ?, ?)",
                           (row["name"], now, email)).lastrowid
-        # kdf 要写明：不写就落成列默认的 KDF_LEGACY，按旧参数验新参数算的摘要，登录永远不对
+        # kdf 照抄 signups 里记的：不写就落成列默认的 KDF_LEGACY，新参数算的摘要永远验不对；
+        # 升级前开始注册的那几条是老参数算的，也不能一律写 KDF
         con.execute("INSERT INTO credentials (user_id, salt, hash, updated, kdf) "
-                    "VALUES (?, ?, ?, ?, ?)", (uid, row["salt"], row["hash"], now, KDF))
+                    "VALUES (?, ?, ?, ?, ?)", (uid, row["salt"], row["hash"], now, row["kdf"]))
         con.execute("UPDATE invites SET used_by = ?, used_at = ? WHERE code_hash = ?",
                     (row["name"], now, row["invite_hash"]))
         con.execute("DELETE FROM signups WHERE email = ?", (email,))
@@ -1520,11 +1534,17 @@ def pending_alerts(*, path: Path | None = None) -> list[dict]:
             "ORDER BY a.created, a.id")]
 
 
-def trigger_alert(aid: int, ts: float, *, path: Path | None = None) -> bool:
-    """记成已触发。已经触发过 / 刚被删掉返回 False（不重复推）。"""
+def trigger_alert(aid: int, ts: float, text: str, *, path: Path | None = None) -> bool:
+    """记成已触发，同一个事务里把要推的那句写进 outbox。已经触发过 / 刚被删掉返回 False
+    （不重复推）。两步分开提交的话，中间进程停了，提醒算触发了却永远没推。"""
     with connect(path) as con:
-        return con.execute("UPDATE price_alerts SET triggered_at = ? WHERE id = ? "
-                           "AND triggered_at IS NULL", (ts, aid)).rowcount > 0
+        if not con.execute("UPDATE price_alerts SET triggered_at = ? WHERE id = ? "
+                           "AND triggered_at IS NULL", (ts, aid)).rowcount:
+            return False
+        row = con.execute("SELECT user_id, ticker FROM price_alerts WHERE id = ?", (aid,)).fetchone()
+        con.execute("INSERT INTO alert_outbox (user_id, ticker, text, created) VALUES (?, ?, ?, ?)",
+                    (row["user_id"], row["ticker"], text, ts))
+        return True
 
 
 def zone_live_users(*, path: Path | None = None) -> list[dict]:
@@ -1543,9 +1563,14 @@ def get_zone_live(uid: int, *, path: Path | None = None) -> dict[str, dict]:
             "SELECT ticker, pos, lo, hi, in_day, below_day FROM zone_live WHERE user_id = ?", (uid,))}
 
 
-def save_zone_live(uid: int, rows: dict[str, dict], *, path: Path | None = None) -> None:
-    """rows: {代码: {"pos", "lo", "hi", "in_day", "below_day"}}，只写给了的这些票。"""
+def save_zone_live(uid: int, rows: dict[str, dict], texts: list[tuple[str, str]], ts: float, *,
+                   path: Path | None = None) -> None:
+    """rows: {代码: {"pos", "lo", "hi", "in_day", "below_day"}}，只写给了的这些票；
+    texts: [(代码, 一句话)] 这一轮要推的，和位置在同一个事务里写进 outbox（理由同 trigger_alert：
+    位置记下了、要推的没写进去的话，下一轮看位置没变，这条就丢了）。"""
     with connect(path) as con:
+        con.executemany("INSERT INTO alert_outbox (user_id, ticker, text, created) "
+                        "VALUES (?, ?, ?, ?)", [(uid, t, x, ts) for t, x in texts])
         con.executemany(
             "INSERT INTO zone_live (user_id, ticker, pos, lo, hi, in_day, below_day) "
             "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, ticker) DO UPDATE SET "
@@ -1553,15 +1578,6 @@ def save_zone_live(uid: int, rows: dict[str, dict], *, path: Path | None = None)
             "below_day = excluded.below_day",
             [(uid, t, r["pos"], r["lo"], r["hi"], r.get("in_day"), r.get("below_day"))
              for t, r in rows.items()])
-
-
-def add_outbox(rows: list[tuple[int, str, str]], ts: float, *, path: Path | None = None) -> None:
-    """rows: [(用户 id, 代码, 一句话)]。"""
-    if not rows:
-        return
-    with connect(path) as con:
-        con.executemany("INSERT INTO alert_outbox (user_id, ticker, text, created) "
-                        "VALUES (?, ?, ?, ?)", [(u, t, x, ts) for u, t, x in rows])
 
 
 def get_outbox(*, before: float | None = None, path: Path | None = None) -> dict[int, list[dict]]:

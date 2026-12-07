@@ -57,7 +57,7 @@
 | DELETE | `/api/m/me/sessions/{id}` | 让那一台退出 → `{"ok": true}`；是当前这台回 400 `code=current_session`（用 `/auth/logout`）；没有这个编号回 404 |
 | POST | `/api/m/me/sessions/revoke-others` | 除了这一台全部退出 → `{"ok", "revoked", "reregister"}`；`reregister` 为真时 app 要把本机的推送重新登记一次（见下面「登录设备」） |
 | POST | `/api/m/me/reauth` | 再确认一次是本人 `{"password"}`（没密码、绑了 Google 的带 `{"id_token"}`）→ `{"ok", "minutes"}`：当前这个登录在 `minutes`（10）分钟内算「刚确认过」，管理员的写操作要它 |
-| POST | `/api/m/me/password` | 改密码 `{"old", "new"}`；别的设备的 token 一并作废 |
+| POST | `/api/m/me/password` | 改密码 `{"old", "new"}` → `{"ok", "reregister"}`；别的设备的 token 一并作废，推送登记一起摘（含升级前分不清是哪台的老登记；`reregister` 为真时 app 把本机重新登记一次，同 `revoke-others`） |
 | POST | `/api/m/me/delete` | 删除账号 `{"password"}`（没设过密码的 Google 用户改带 `{"id_token"}`）；这个人的所有数据一并删掉 |
 | POST | `/api/m/auth/reset` | 凭重置码（管理员给的或邮件收到的）设新密码 `{"username", "code", "password"}`（`username` 的值可以是用户名，也可以是绑定的邮箱） → `{"token", "user"}`；别的设备全部退出 |
 | GET | `/api/m/auth/config` | 登录页开哪些按钮 → `{"google_client_id", "mail", "signup_email"}`，不用登录。`signup_email` 为真时注册走上面两步（老服务器没有这个字段） |

@@ -193,3 +193,35 @@ def test_signup_mail_quota_per_ip(env, outbox):
             "invite": inv, "username": f"user{i}", "password": PW, "email": f"u{i}@example.com"})
         codes.append(r.status_code)
     assert codes == [200] * 5 + [429]
+
+
+def test_signup_started_before_kdf_upgrade_still_logs_in(db):
+    """升级前开始注册的：signups 里的摘要是老参数算的，开号时 kdf 要照抄，不能写成现行的。"""
+    inv = store.add_invite(path=db)
+    email, code = store.start_signup(inv, "Alice", PW, "alice@example.com", now=1000, path=db)
+    salt = b"s" * 16
+    with store.connect(db) as con:                                  # 摆成升级前存进来的样子
+        con.execute("UPDATE signups SET salt = ?, hash = ?, kdf = ?",
+                    (salt, store._scrypt(PW, salt, store.KDF_LEGACY), store.KDF_LEGACY))
+    store.confirm_signup(email, code, now=1001, path=db)
+    assert store.login("alice", PW, path=db)[0]["name"] == "alice"
+    with store.connect(db) as con:                                  # 登录时顺手换成现行参数
+        assert con.execute("SELECT kdf FROM credentials").fetchone()["kdf"] == store.KDF
+
+
+def test_old_signups_table_gets_kdf_column(db):
+    """#74 建的 signups 表没有 kdf 列：补上，已有的行按老参数算。"""
+    import sqlite3
+    store.add_invite(path=db)                                       # 先建一个完整的新库
+    con = sqlite3.connect(db)
+    con.executescript("""
+        DROP TABLE signups;
+        CREATE TABLE signups (email TEXT PRIMARY KEY, name TEXT NOT NULL, invite_hash TEXT NOT NULL,
+                              salt BLOB NOT NULL, hash BLOB NOT NULL, code_hash TEXT NOT NULL,
+                              created REAL NOT NULL, failures INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO signups VALUES ('a@example.com', 'a', 'x', x'00', x'00', 'y', 1, 0);
+    """)
+    con.commit()
+    con.close()
+    with store.connect(db) as con:
+        assert con.execute("SELECT kdf FROM signups").fetchone()["kdf"] == store.KDF_LEGACY
