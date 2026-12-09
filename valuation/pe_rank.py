@@ -640,7 +640,7 @@ def yahoo_info(t):
     except Exception:
         return {}
     fye = i.get("lastFiscalYearEnd")
-    # tPE 只做对账（Yahoo 的 GAAP TTM，一次性项全在里面）。PEG 已删，见 LESSONS.md 2026-10-12
+    # tPE 只做对账（Yahoo 的 GAAP TTM，一次性项全在里面）。PEG 已删，见 docs/lessons/valuation.md 2026-10-12
     return {"tpe": i.get("trailingPE"),
             "last_fy_end": date.fromtimestamp(fye).isoformat() if fye else None}
 

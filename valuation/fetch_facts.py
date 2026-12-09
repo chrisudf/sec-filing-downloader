@@ -627,7 +627,7 @@ def assemble_series(facts: dict, name: str, spec=None, units=USD_UNITS,
 def _share_scale_exp(val, implied, tol=1.5) -> int:
     """申报股数相对隐含股数的量纲偏差 -> 10 的幂次 e（0 = 同量纲或判不了）。
 
-    与 pe_band.share_scale_exp 逐字同判据（tests/test_share_scale.py 钉住两处一致）：
+    与 pe_band.share_scale_exp 逐字同判据（tests/valuation/test_share_scale.py 钉住两处一致）：
     r = val/implied 落在 10^e×(1/tol, tol)、e 为非零的 3 的倍数。拆股口径差
     （≤40 倍）落不进任何 10^±3 的 ±50% 带，不会被误当量纲错。"""
     if not val or not implied or val <= 0 or implied <= 0:

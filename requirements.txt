@@ -12,6 +12,3 @@ pillow>=10.0
 # OpenAI 兼容服务也走 openai 这个包
 anthropic>=2.17
 openai>=3.65
-
-# 测试专用（护栏用例 pytest tests/，运行时不需要）
-pytest>=8.0

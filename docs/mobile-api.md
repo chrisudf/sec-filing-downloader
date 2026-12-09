@@ -737,7 +737,7 @@ Note 15 实测；开了自启动、省电不限制、在最近任务里锁住都
 
 scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `optflow`、市场状态里的
 `gate_lines` / `halt_csp`，以及持仓快照，都不出现在任何一个手机接口的返回里
-（`tests/test_mobile_service.py::test_option_tickets_and_holdings_never_leave` 钉住这一条）。
+（`tests/mobile/test_mobile_service.py::test_option_tickets_and_holdings_never_leave` 钉住这一条）。
 
 ## 限流
 

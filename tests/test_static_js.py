@@ -3,7 +3,7 @@
 
 dashboard.js 是多张卡片共用的一个大文件，顶层函数同处一个作用域。2026-10-19 增发 patch
 新加的 `function fmtShares` 撞上内部人卡片的 `const fmtShares`，浏览器报 SyntaxError、
-整份脚本一行不执行，而 pytest 1028 条全绿——Python 测试碰不到 JS（见 LESSONS.md）。
+整份脚本一行不执行，而 pytest 1028 条全绿——Python 测试碰不到 JS（见 docs/lessons/engineering.md 2026-10-19）。
 本机没有 node 时跳过。
 """
 import shutil

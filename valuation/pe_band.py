@@ -87,7 +87,7 @@ SH_TAGS = ["WeightedAverageNumberOfDilutedSharesOutstanding",
            "AdjustedWeightedAverageShares", "WeightedAverageShares"]
 # 营业线口径带（metric="opeps"，0031）的原料：营业利润申报优先，发行人停报/从未
 # 申报的期按 rev − cogs − rnd − sga 推导——三个组件的候选列表与 fetch_facts.SPEC
-# 逐字一致（tests/test_op_band.py 钉住），否则带子与引擎 op1 不是同一个营业利润
+# 逐字一致（tests/valuation/test_op_band.py 钉住），否则带子与引擎 op1 不是同一个营业利润
 OP_TAGS = ["OperatingIncomeLoss"]
 COGS_TAGS = ["CostOfGoodsAndServicesSold", "CostOfRevenue", "CostOfGoodsSold"]
 RND_TAGS = ["ResearchAndDevelopmentExpense"]
@@ -439,9 +439,9 @@ def _consecutive(ends) -> bool:
     120 仍远小于缺一季的间隔（≥160 天），连续性校验的本意不变。
 
     pick() 的季度**时长**过滤仍是 80-100 天，对 COST 不碍事：第四季没有 10-Q，
-    是 derive_q4 用「年报 − 前三季」补出来的，不经那道过滤（tests/test_q_gap.py
+    是 derive_q4 用「年报 − 前三季」补出来的，不经那道过滤（tests/valuation/test_q_gap.py
     从原始 facts 走 compute_band 钉住）。16 周季度直接申报在 10-Q 里的发行人
-    （KR/ACI/JACK 的第一季）仍会在 pick 被丢，见 TODO.md。"""
+    （KR/ACI/JACK 的第一季）仍会在 pick 被丢，见 docs/todo/valuation.md。"""
     return all(Q_GAP_MIN <= (b - a).days <= Q_GAP_MAX for a, b in zip(ends, ends[1:]))
 
 

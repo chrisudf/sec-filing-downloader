@@ -244,7 +244,7 @@ def parse_summary(js: dict) -> dict:
     ks, pr = (r.get("defaultKeyStatistics") or {}), (r.get("price") or {})
     fye = _raw(ks.get("lastFiscalYearEnd"))
     # 预期的币种看 earningsEstimate.earningsCurrency（PDD 是 CNY、ASML 是 EUR），不看 financialCurrency：
-    # 两者不一定相同（LESSONS.md 里 TSM 的例子）。两期币种不一致就判不了，记 None，合成时不计入。
+    # 两者不一定相同（docs/lessons/valuation.md 里 TSM 的例子）。两期币种不一致就判不了，记 None，合成时不计入。
     # trailingEps 是报价币种（美元）：实测 PDD 85.33 / 8.91 = 9.58 = Yahoo 的 trailingPE，ASML、CCEP 同
     ccys.discard(None)
     ccy = ccys.pop() if len(ccys) == 1 else ("USD" if not ccys else None)

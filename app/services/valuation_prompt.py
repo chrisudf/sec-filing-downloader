@@ -20,7 +20,7 @@ def _add_months(d: date, n: int) -> date:
     Dec-FY 公司 Q3 前滚后被判 aligned=False，窗口写成 2026-12-31~2027-12-30）。
     非月末输入（AAPL 这类 52/53 周财历的 6-27）不受影响，行为逐位不变。
 
-    只用 date/timedelta（不引 calendar）：tests/test_pure.py 按 AST 抽取本函数源码后
+    只用 date/timedelta（不引 calendar）：tests/valuation/test_pure.py 按 AST 抽取本函数源码后
     在只注入这两个名字的命名空间里 exec，多一个模块级依赖就会 NameError。
     """
     def _eom(yy: int, mm: int) -> date:      # 该年月的最后一天
