@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from app.services.valuation_service import _validate_judgment
+from app.services.valuation_checks import _validate_judgment
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "valuation" / "engine.py"

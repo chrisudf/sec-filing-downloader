@@ -881,7 +881,7 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
 
     # ntm 口径：某期末之后 12 个月**实际实现**的 EPS = 4 个季度后那一点的 TTM EPS。
     # 这是与 engine 严格同源的口径——engine 算 rev1 = TTM×(1+g)，前瞻期恒为 NTM
-    # 而非财年（见 valuation_service.fwd_window 的 docstring）。forward 口径按财年
+    # 而非财年（见 valuation_prompt.fwd_window 的 docstring）。forward 口径按财年
     # 切，只在 report_end = 财年末时才与 engine 重合（MSFT 是，AMZN 的 Q2 报告期
     # 不是）。要让 engine 的目标 PE 与历史分位严格可比，就得用这一档。
     by_end = sorted(pts, key=lambda p: p["period_end"])

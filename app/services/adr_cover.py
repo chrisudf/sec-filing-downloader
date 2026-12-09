@@ -2,11 +2,11 @@
 「American Depositary Shares, each representing N shares」。纯函数，不联网。
 
 ADR 标定的第二个证人（第一个是 市值÷XBRL 股数 反推的 raw，见
-valuation_service._adr_calibration）。raw 只有数字：(0.5, 2) 带内的简单分数窗口
+valuation_adr._adr_calibration）。raw 只有数字：(0.5, 2) 带内的简单分数窗口
 连成片、比例 >= 7 时相邻整数的间距小于口径噪声，光看数字分不出 CANF（封面 2、
 raw 0.768）、JOYY（封面 20、raw 21.75 被就近取整成 22）这类。封面是一手原文——
 但也不是真相：MFG 的 20-F 封面写 1 ADS = 2 股，东京股价折算实为 0.2。所以它只是
-第二个证人，定案靠两者对拍（valuation_service._adr_cover_check）。
+第二个证人，定案靠两者对拍（valuation_adr._adr_cover_check）。
 
 2026-09-30 实测 51 份 10-K/20-F（50 只 ADR + AAPL/TSLA）全部解析正确，写法都在
 12(b) 一栏（HMC 在封面末尾的脚注，离 12(b) 约 5.2k 字；TAK 标题没写数字 → None）：

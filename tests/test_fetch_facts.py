@@ -101,7 +101,7 @@ def test_ttm_via_ytd():
 
 def test_baseline_contract_frozen():
     """基线 key 的候选列表喂估值判断层，不许静默改动。改这里 = 有意
-    变更契约，必须同步确认 valuation_service/_compact_facts 的消费方。"""
+    变更契约，必须同步确认 valuation_prompt._compact_facts 的消费方。"""
     frozen = {
         "revenue": ["RevenueFromContractWithCustomerExcludingAssessedTax",
                     "Revenues", "SalesRevenueNet",

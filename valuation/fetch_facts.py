@@ -1273,7 +1273,7 @@ def _add_bands(out: dict, ticker: str, email: str) -> None:
         return
     try:
         # basis="ntm"：必须与 engine 的前瞻期同源。engine 算 rev1 = TTM×(1+g)，
-        # 前瞻期恒为 NTM 而非财年（见 valuation_service.fwd_window）。用 forward
+        # 前瞻期恒为 NTM 而非财年（见 valuation_prompt.fwd_window）。用 forward
         # （按财年切）只在 report_end = 财年末时才对，AMZN/META 这类 12 月财年公司
         # 在 Q1/Q2/Q3 报告期会系统性错位，pe_vs_history 的分位数就不可信。
         band = compute_band(ticker, email, years=5, basis="ntm", inputs=inputs)

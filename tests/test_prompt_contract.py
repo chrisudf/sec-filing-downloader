@@ -16,7 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from app.services.valuation_service import _band_meta, _validate_judgment
+from app.services.valuation_prompt import _band_meta
+from app.services.valuation_checks import _validate_judgment
 
 ROOT = Path(__file__).resolve().parent.parent
 STD_PROMPT = (ROOT / "valuation" / "judgment_prompt.md").read_text(encoding="utf-8")
@@ -294,7 +295,7 @@ def test_double_count_m2_within_linkage_passes():
 
 def test_ppce_age_clause_uses_injected_dates_not_phantom_field():
     """检查清单 #3 曾说触发值在「元数据里的『距报告期天数』」——prompt 组装
-    （valuation_service:~1408）从未注入过这个字段；照字面找不到的模型可能整条
+    （valuation_prompt / valuation_service 的 prompt 组装）从未注入过这个字段；照字面找不到的模型可能整条
     跳过 ppce 核对。改为指示按注入的 date= 与 filing 索引标题里的报告期自行推算。"""
     assert "元数据里的「距报告期天数」" not in STD_PROMPT
     assert "『距报告期天数』" not in STD_PROMPT

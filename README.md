@@ -79,7 +79,10 @@ sec-filing-downloader/
 │   │   ├── symbol_dir.py      # Nasdaq 代码目录（SEC 表里没有的 ETF 名字）
 │   │   └── zh_labels.py       # 分部 / 客户名的中文标签
 │   ├── services/              # SEC 取数和解析的功能，网页路由也在这里；手机接口复用它们
-│   │   ├── valuation_service.py   # 估值任务管道：/api/valuation 提交/轮询/下载
+│   │   ├── valuation_service.py   # 估值任务管道：/api/valuation 提交/轮询/下载，调判断层、跑 valuation/ 脚本
+│   │   ├── valuation_checks.py    # 判断层 config 的校验规则（纯函数）
+│   │   ├── valuation_prompt.py    # 判断层 prompt 的事实块和 PE 带元信息（纯函数）
+│   │   ├── valuation_adr.py       # ADR 比例和股数口径校准（纯函数）
 │   │   ├── financials_service.py  # 财务图表：/api/financials
 │   │   ├── segments_service.py    # 分部营收 / 客户集中度：/api/segments
 │   │   ├── insider_service.py     # 内部人交易：/api/insider

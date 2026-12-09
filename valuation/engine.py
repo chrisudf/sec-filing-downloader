@@ -77,7 +77,7 @@ BLEND_W = {"pe": _env_w("VALUATION_BLEND_W_PE"), "dcf": _env_w("VALUATION_BLEND_
            "sotp": _env_w("VALUATION_BLEND_W_SOTP"), "ptbv": _env_w("VALUATION_BLEND_W_PTBV")}
 
 # PE 锚口径声明（0029）：band=沿用历史 NTM 带中枢 / recent=按最近一年定价 / blend=折中。
-# 必须与 app/services/valuation_service.PE_REGIMES 逐字一致（tests/test_regime_gate.py 钉住）
+# 必须与 app/services/valuation_checks.PE_REGIMES 逐字一致（tests/test_regime_gate.py 钉住）
 PE_REGIMES = ("band", "recent", "blend")
 
 # 营业线口径带的展示用常数税率（0031）：必须与 pe_band.OP_TAX 一致——同一常数用于
@@ -594,7 +594,7 @@ def seg_share_crosscheck(seg1_share, seg_rev_share, n_seg, sotp_in_blend,
                          gate=0.25):
     """seg1_share（判断层的利润集中度）vs 发行人 XBRL 分部营收集中度 -> [[lv, msg]]。
 
-    呈现层的对照（0023）。校验层（valuation_service._check_seg1_share）只拦
+    呈现层的对照（0023）。校验层（valuation_checks._check_seg1_share）只拦
     「关掉 SOTP 腿又不给理由」这一种形态，其余偏离一律放行——利润集中度本来就
     可以显著高于/低于营收集中度。但放行不等于不说：两个口径差多少、SOTP 腿因此
     在不在综合里，读者必须能在报表上看见，否则「这票为什么只有两条腿」无处可查。
@@ -768,7 +768,7 @@ def pe_band_check(scenario_name, pe, band, ddiag, label="PE", diag_key="pe_vs_hi
 
     口径对齐：band 由 fetch_facts 以 basis="ntm" 写入——分母是「该日已知的最新
     TTM 期末之后 12 个月实现的稀释 EPS」（按 filed 切换，比日历日起算最多滞后一季）；引擎的 s["pe"] 乘的是 eps1 = TTM×(1+g)，前瞻期同样是
-    NTM（见 valuation_service.fwd_window）。两者严格同源，可直接比分位。
+    NTM（见 valuation_prompt.fwd_window）。两者严格同源，可直接比分位。
     band["basis"] 字段可核对；若哪天改回 forward（按财年切），只在 report_end =
     财年末时才对得上，AMZN/META 这类 12 月财年公司在 Q1~Q3 报告期会系统性错位。
 
@@ -801,7 +801,7 @@ def pe_band_check(scenario_name, pe, band, ddiag, label="PE", diag_key="pe_vs_hi
         return []
     pcts = band["pctiles"]
     rank = _pctile_rank(pcts, pe)
-    # base 中枢检查用与判断层 PE 锚同一个窗（近 3 年子窗，见 valuation_service 的
+    # base 中枢检查用与判断层 PE 锚同一个窗（近 3 年子窗，见 valuation_prompt 的
     # band_meta 注入）：锚了子窗 P50 却按全窗 [P10,P90] 打旗会自相矛盾——全窗含
     # 2021 regime，子窗中位低于全窗 P10 的票（倍数已下台阶）恰好每次被冤枉。
     # min/max 的「从未出现过」检查仍看全窗（问题本来就是全历史范围的）。
@@ -816,7 +816,7 @@ def pe_band_check(scenario_name, pe, band, ddiag, label="PE", diag_key="pe_vs_hi
         "anchor_window": cwin,
         "anchor_p50": (round(cpcts["50"], 1) if "50" in cpcts else None),
         "years": band["years"], "days": band["days"], "basis": band["basis"]}
-    # 封顶豁免（0013，与 valuation_service._band_meta 的封顶预告同门槛）：倍数被
+    # 封顶豁免（0013，与 valuation_prompt._band_meta 的封顶预告同门槛）：倍数被
     # 校验上界封顶且锚窗 P50 高于上界时，带下沿/从未出现旗都是上界的伪影——不打，
     # 换成 base 上一条说明性黄旗留痕。pe != 上界（判断层自己给了更低值）不豁免。
     _a50 = cpcts.get("50")

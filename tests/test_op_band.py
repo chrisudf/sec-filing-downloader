@@ -303,7 +303,7 @@ def test_report_renders_op_band_row():
 # ---------------------------------------------------------------- prompt
 
 def test_prompt_op_band_line():
-    from app.services.valuation_service import _band_meta, _op_band_meta
+    from app.services.valuation_prompt import _band_meta, _op_band_meta
     txt = _op_band_meta(_band(IBM_RECENT), 576)
     assert "参考（不是锚）" in txt and "P50 26.7x" in txt
     assert "少滞后 240 天" in txt and "不能**与 GAAP PE 直接比" in txt
