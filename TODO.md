@@ -20,7 +20,7 @@
 | 🕵️ 内部人交易卡片（2026-10-05，`feat/insider-card`） | [web](docs/todo/web.md) | 12 |
 | 🏗️ FCF 扣融资租赁本金（2026-10-23，`feat/fcf-finance-lease`） | [valuation](docs/todo/valuation.md) | 2 |
 | ⏸️ 暂缓：财报速报 + 持仓风险提醒（2026-12-04 定，PR #47 不合并） | [mobile](docs/todo/mobile.md) | 4 |
-| 📈 财报速看：评测集 + 对比上季指引（2026-12-07 定，先 5 后 4） | [mobile](docs/todo/mobile.md) | 2 |
+| 📈 财报速看：评测集 + 对比上季指引（2026-12-07 记，建议先 5 后 4，顺序未定） | [mobile](docs/todo/mobile.md) | 2 |
 | 📵 TickerWing 公开上架前：去掉实时行情（2026-12-05 定） | [mobile](docs/todo/mobile.md) | 1 |
 
 ## ✅ v0.1 — 搜索 · 下载 · 重命名（已完成）
