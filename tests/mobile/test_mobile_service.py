@@ -84,8 +84,8 @@ def env(tmp_path, monkeypatch):
 
     async def no_network():
         return None
-    from app.mobile import api as mobile_service
-    monkeypatch.setattr(mobile_service, "ensure_names", no_network)
+    from app.mobile.routes import watchlist as mobile_watchlist
+    monkeypatch.setattr(mobile_watchlist, "ensure_names", no_network)
     monkeypatch.setitem(edgar._ticker_cache, "map", {
         "AAA": {"cik_str": 1, "ticker": "AAA", "title": "Triple A Corp"},
         "BRK-B": {"cik_str": 2, "ticker": "BRK-B", "title": "BERKSHIRE HATHAWAY INC"}})
@@ -550,7 +550,7 @@ def test_mobile_default_list_replaces_toml_for_default_followers(env, monkeypatc
 
 
 def test_mobile_default_list_is_capped(env, monkeypatch, caplog):
-    from app.mobile import api as ms
+    from app.mobile.routes import data as ms
     from app.mobile import context as ctx
     monkeypatch.setenv("MOBILE_DEFAULT_TICKERS", ",".join(f"Q{chr(65 + i // 26)}{chr(65 + i % 26)}"
                                                    for i in range(ctx.MOBILE_DEFAULT_MAX + 5)))

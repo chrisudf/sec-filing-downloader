@@ -1,7 +1,7 @@
 # 手机接口（`/api/m/*`）
 
 给手机 app 用的一组接口：每屏一个请求，全部按登录用户取数。代码在
-`app/mobile/api.py`（路由）、`app/mobile/view.py`（按用户的价值区重贴状态，纯函数）、
+`app/mobile/routes/`（路由，按账号 / 管理员 / 自选 / 个股数据分文件，`app/mobile/api.py` 合成一个）、`app/mobile/view.py`（按用户的价值区重贴状态，纯函数）、
 `app/mobile/store.py`（用户、token、各自的名单和价值区，SQLite）。
 
 除最后两个财务接口外，只读 scanner 和 PE 批量表已经落盘的文件，不联网。
