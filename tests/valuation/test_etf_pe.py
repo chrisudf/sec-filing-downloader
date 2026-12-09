@@ -270,7 +270,6 @@ def test_overlay_replaces_skip_row_and_recomputes_skipped_line():
 
 def test_api_pe_rank_and_mobile_see_synthetic_row(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
-    from app.mobile import api as ms
     from app.mobile import context as ctx
     from app.services import pe_rank_service
     (tmp_path / "pe_rank_2026-12-03.json").write_text(json.dumps({"asof": "2026-12-03", "rows": [

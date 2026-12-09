@@ -4,7 +4,7 @@ import pytest
 
 from app.core import edgar
 from app.core import symbol_dir
-from app.mobile import api as mobile_service
+from app.mobile.routes import watchlist as mobile_watchlist
 from tests.mobile.test_mobile_service import env  # noqa: F401 —— fixture
 
 # SEC 那份表大致按市值从大到小排：这里的顺序就是「同一档里谁在前」
@@ -105,7 +105,7 @@ def test_tables_not_loaded_returns_empty_without_fetching(env, monkeypatch):   #
 
     async def boom():
         raise AssertionError("搜索不该去取代码表")
-    monkeypatch.setattr(mobile_service, "ensure_names", boom)
+    monkeypatch.setattr(mobile_watchlist, "ensure_names", boom)
     r = client.get("/api/m/company/search", params={"q": "apple"}, headers=h).json()
     assert r == {"results": [], "table_loaded": False}
     # 只有 Nasdaq 目录在：照样能找

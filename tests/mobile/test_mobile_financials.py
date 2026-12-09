@@ -3,7 +3,7 @@
 import pytest
 
 from app.core import edgar
-from app.mobile import api as ms
+from app.mobile.routes import data as ms
 from app.services import financials_service
 from app.services import segments_service
 from tests.mobile.test_mobile_service import env  # noqa: F401 —— fixture

@@ -8,7 +8,6 @@ import threading
 
 import pytest
 
-from app.mobile import api as ms
 from app.mobile import context as ctx
 from app.services import pe_ondemand
 from valuation import pe_rank

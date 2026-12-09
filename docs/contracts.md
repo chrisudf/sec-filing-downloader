@@ -77,7 +77,7 @@ scanner 每次扫描发完邮件后来取手机用户们加的、默认名单以
 | 返回 | `{"tickers": ["XYZ", ...]}`，只有代码，不带是谁加的 |
 | 顺序 | 手机默认名单里 scanner 没有的在最前；其余按加的人数从多到少 |
 | 不含 | `watchlist.toml` 里已有的票 |
-| 上限 | `SCAN_TICKERS_MAX = 200`（`app/mobile/api.py`），必须和 scanner `extras.py` 的 `MAX_EXTRA` 一致 |
+| 上限 | `SCAN_TICKERS_MAX = 200`（`app/mobile/routes/data.py`），必须和 scanner `extras.py` 的 `MAX_EXTRA` 一致 |
 
 scanner 那边取不到名单时沿用上一份的 `extra_results`；细节见 scanner README「手机 app 用户自己加的票」。
 
@@ -127,4 +127,4 @@ basic auth 后面，和 IBKR 面板同一层。
 |---|---|---|
 | `app/services/offering_cover.py` | `offering_cover.py` | 原样拷贝；scanner 文件头记着拷贝时的提交 |
 | `valuation/ref_table.py` 的 `one_time_warning` | `revisions.py` 的一次性项判据 | 阈值照抄 |
-| `app/mobile/api.py` 的 `SCAN_TICKERS_MAX` | `extras.py` 的 `MAX_EXTRA` | 数值必须相等 |
+| `app/mobile/routes/data.py` 的 `SCAN_TICKERS_MAX` | `extras.py` 的 `MAX_EXTRA` | 数值必须相等 |

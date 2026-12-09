@@ -2,7 +2,6 @@
 """手机用户自己加的、默认名单以外的票：PE 单独算一份、卡片上也有申报和内部人买入。"""
 import json
 
-from app.mobile import api as ms
 from app.mobile import context as ctx
 from app.mobile import store
 from app.services import pe_rank_service as ps

@@ -95,7 +95,8 @@ sec-filing-downloader/
 │   │   ├── ticker_card_service.py # 单票概况卡：/api/ticker_card
 │   │   └── earnings_extract.py    # 业绩新闻稿转文字、校验模型回答（财报速看）
 │   └── mobile/                # 手机 app（TickerWing）的后端，接口前缀 /api/m，见 docs/mobile-api.md
-│       ├── api.py             # 路由
+│       ├── api.py             # 把 routes/ 下的四个文件按顺序合成一个 /api/m 路由；文件头是接口一览
+│       ├── routes/            # auth（账号）/ admin（管理员）/ watchlist（自选、提醒、设备）/ data（个股数据、实时报价）
 │       ├── deps.py            # 登录 / 管理员 / 限流依赖
 │       ├── context.py         # Shared + Ctx：扫描结果 × 用户名单和价值区 -> 每行、动态、个股卡片
 │       ├── store.py           # SQLite：账号、名单、推送、提醒（python -m app.mobile.store 管理命令）

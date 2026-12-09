@@ -6,7 +6,7 @@ from datetime import datetime
 
 import pytest
 
-from app.mobile import api as mobile_service
+from app.mobile.routes import watchlist as mobile_watchlist
 from app.mobile import context
 from app.mobile import history as mh
 from tests.mobile.test_mobile_service import SECRET, _res, _write_scan, env  # noqa: F401 —— fixture
@@ -233,7 +233,7 @@ def test_history_dir_env(hist, monkeypatch, tmp_path):
 def test_history_is_capped_to_the_newest_items(hist, monkeypatch):
     client, login, sdir = hist
     h = login("alice")
-    monkeypatch.setattr(mobile_service, "FEED_HISTORY_MAX_ITEMS", 2)
+    monkeypatch.setattr(mobile_watchlist, "FEED_HISTORY_MAX_ITEMS", 2)
     _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None,
                       **_filing("https://www.sec.gov/old.htm", "2026-11-27")),
                  _res("BBB", "UPTREND", 60.0, earnings=None,

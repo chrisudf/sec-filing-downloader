@@ -343,11 +343,11 @@ def test_stream_misconfigured_source_is_4403_not_1003(env, fake_hub, monkeypatch
 
 
 def test_stream_drops_revoked_token(env, fake_hub, monkeypatch):  # noqa: F811
-    from app.mobile import api as mobile_service
+    from app.mobile.routes import data as mobile_data
     from app.mobile import store as mobile_store
     client, login, _ = env
     h = login("u")
-    monkeypatch.setattr(mobile_service, "STREAM_RECHECK", 0.05)
+    monkeypatch.setattr(mobile_data, "STREAM_RECHECK", 0.05)
     with client.websocket_connect("/api/m/stream") as ws:
         ws.send_json({"token": _token(h)})
         ws.send_json({"tickers": ["AAA"]})
