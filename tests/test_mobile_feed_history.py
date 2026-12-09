@@ -6,8 +6,9 @@ from datetime import datetime
 
 import pytest
 
-from app import mobile_history as mh
-from app import mobile_service
+from app.mobile import api as mobile_service
+from app.mobile import context
+from app.mobile import history as mh
 from tests.test_mobile_service import SECRET, _res, _write_scan, env  # noqa: F401 —— fixture
 
 D27_CLOSE = "2026-11-27T16:00:00-05:00"
@@ -28,7 +29,7 @@ def _filing(url, filed, label="重述"):
 @pytest.fixture
 def hist(env, monkeypatch):   # noqa: F811
     client, login, sdir = env
-    monkeypatch.setattr(mobile_service.time, "time", lambda: NOW)
+    monkeypatch.setattr(context.time, "time", lambda: NOW)
     monkeypatch.setattr(mh.time, "time", lambda: NOW)
     mh._seen.clear()
     return client, login, sdir

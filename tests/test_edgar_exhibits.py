@@ -12,7 +12,7 @@ import zipfile
 
 import httpx
 
-from app import edgar
+from app.core import edgar
 
 ACC = "0000051143-26-000010"
 ACC_ND = ACC.replace("-", "")

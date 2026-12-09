@@ -6,7 +6,7 @@ from datetime import date
 
 import pytest
 
-from app import mobile_13f as f13
+from app.mobile import f13
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 NS = "http://www.sec.gov/edgar/document/thirteenf/informationtable"

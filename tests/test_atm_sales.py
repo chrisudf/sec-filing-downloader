@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""10-Q/10-K 附注 ATM 实际成交解析（app/atm_sales.py）。
+"""10-Q/10-K 附注 ATM 实际成交解析（app/services/atm_sales.py）。
 
 样本是 2026-10-17 实拉的五家最近一份 10-Q 附注片段（含 ATM 句子前后各约 1,500 字），
 钉住五种句式：毛收入（金额单位随报表 in thousands）、加权均价、million/billion 写法、
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from app.atm_sales import parse_atm_sales
+from app.services.atm_sales import parse_atm_sales
 
 FIX = Path(__file__).parent / "fixtures" / "atm_sales"
 

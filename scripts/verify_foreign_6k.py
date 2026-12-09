@@ -31,7 +31,7 @@ import httpx  # noqa: E402
 
 import foreign_band as fb  # noqa: E402
 import pe_band as pb  # noqa: E402
-from app.edgar import contact_email  # noqa: E402
+from app.core.edgar import contact_email  # noqa: E402
 
 CACHE = ROOT / "reports" / "verify_cache"
 EPS_RE = re.compile(r"(?i)diluted net (?:income|loss|\(loss\) income|income \(loss\)) per "

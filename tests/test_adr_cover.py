@@ -1,4 +1,4 @@
-"""年报封面 ADS 比例解析（app/adr_cover.py）。
+"""年报封面 ADS 比例解析（app/services/adr_cover.py）。
 
 样本是 2026-09-30 实拉的 51 份 10-K/20-F 封面 Section 12(b) 一栏的原文片段——
 写法各家不同（five-ninths / every three representing two / 0.2 / one -fourth /
@@ -9,7 +9,7 @@ from fractions import Fraction as F
 
 import pytest
 
-from app.adr_cover import COVER_WINDOW, cover_text, parse_ads_ratio
+from app.services.adr_cover import COVER_WINDOW, cover_text, parse_ads_ratio
 
 HEAD = ("Securities registered or to be registered pursuant to Section 12(b) of the Act: "
         "Title of each class Trading Symbol(s) Name of each exchange on which registered ")

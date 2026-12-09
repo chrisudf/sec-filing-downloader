@@ -2,8 +2,9 @@
 """手机接口限流：三档各数各的，超了回 429，过了时间窗恢复。"""
 import pytest
 
-from app import financials_service, mobile_limit as ml
-from app import mobile_store as store
+from app.mobile import limit as ml
+from app.mobile import store
+from app.services import financials_service
 from tests.test_mobile_financials import WEB
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 

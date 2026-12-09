@@ -9,9 +9,9 @@ import sqlite3
 import httpx
 import pytest
 
-from app import mobile_fcm as fcm
-from app import mobile_push as push
-from app import mobile_store as store
+from app.mobile import fcm
+from app.mobile import push
+from app.mobile import store
 from tests.test_mobile_push import DAY1, DAY2, TOKEN_A, TOKEN_B, FakeExpo, _quiet, _row, _tick
 from tests.test_mobile_service import env  # noqa: F401 —— env 是 fixture
 

@@ -9,8 +9,8 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from app import mobile_push as push
-from app import mobile_store as store
+from app.mobile import push
+from app.mobile import store
 from tests.test_mobile_service import SECRET, _res, _write_scan, env  # noqa: F401 —— env 是 fixture
 
 TOKEN_A = "ExponentPushToken[aaaaaaaaaaaaaaaaaaaaaa]"

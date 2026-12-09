@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app import mobile_alerts as alerts
-from app import mobile_store as store
+from app.mobile import alerts
+from app.mobile import store
 from tests.test_mobile_push import TOKEN_A, TOKEN_B, FakeExpo
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
@@ -353,7 +353,7 @@ def test_push_outage_keeps_the_message_for_the_next_round(user):
 def test_expo_retry_does_not_resend_to_devices_already_reached_directly(user, monkeypatch, tmp_path):
     """安卓直发成功、iOS 那边 Expo 临时失败：整份留到下一轮，已经直发到的安卓不再收一次。"""
     from tests.test_mobile_fcm import FCM_A, FakeFcm
-    from app import mobile_fcm as fcm
+    from app.mobile import fcm
     key = tmp_path / "fcm.json"
     key.write_text("{}")
     monkeypatch.setenv("FCM_SERVICE_ACCOUNT", str(key))

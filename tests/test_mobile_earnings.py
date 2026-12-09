@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""财报速看的后台（app/mobile_earnings.py）：盯谁、怎么发现新文件、一份文件从头到尾怎么走、
+"""财报速看的后台（app/mobile/earnings.py）：盯谁、怎么发现新文件、一份文件从头到尾怎么走、
 给 app 的接口、推送。
 
 EDGAR、yfinance、模型全部顶替掉，不联网。模型那一步只验证「送去的是什么」和「回来的各种情况
@@ -17,10 +17,11 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
-from app import earnings_extract as fx
-from app import edgar, llm
-from app import mobile_earnings as me
-from app import mobile_store as store
+from app.core import edgar
+from app.core import llm
+from app.mobile import earnings as me
+from app.mobile import store
+from app.services import earnings_extract as fx
 from tests.test_llm import LLM_VARS
 from tests.test_mobile_push import TOKEN_A, TOKEN_B, FakeExpo
 from tests.test_mobile_service import _res, _write_scan, env  # noqa: F401 —— env 是 fixture
@@ -758,7 +759,7 @@ def test_admin_endpoints_are_owner_only_and_throttled(earn, monkeypatch):
     recent = client.get("/api/m/admin/earnings", headers=owner).json()["recent"]
     assert [x["accession"] for x in recent] == [ACC]                 # 同一份重跑是覆盖，不是多一份
 
-    from app import mobile_limit
+    from app.mobile import limit as mobile_limit
     limit = mobile_limit.LLM[1]
     codes = [client.post("/api/m/admin/earnings/run", json={"ticker": "AAA"},
                          headers=owner).status_code for _ in range(limit)]

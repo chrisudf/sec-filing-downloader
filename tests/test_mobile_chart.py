@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app import mobile_chart as mc
+from app.mobile import chart as mc
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 DAY = 86400

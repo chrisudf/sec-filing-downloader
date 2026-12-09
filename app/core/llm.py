@@ -35,7 +35,7 @@ openai。都没有 = 没配，enabled() 是 False，调用的地方自己决定�
 模型的回答只保证是一个 JSON 对象。anthropic 和 schema 模式下服务端保证它符合那张表；
 object / none 模式下不保证，调用的地方要自己当成不可信的输入来读。
 
-    python -m app.llm        打印当前配置，并真的问模型一句，确认 key 和模型名是通的
+    python -m app.core.llm        打印当前配置，并真的问模型一句，确认 key 和模型名是通的
 """
 from __future__ import annotations
 

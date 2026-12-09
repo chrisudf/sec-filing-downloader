@@ -194,7 +194,7 @@ def test_enic_build_facts_rescales_and_passes_adr_guard(monkeypatch):
     真实 ADR 比例（1 ADS = 50 股）。"""
     import yfinance
     from types import SimpleNamespace
-    from app.valuation_service import _adr_calibration
+    from app.services.valuation_service import _adr_calibration
     syms = []
     monkeypatch.setattr(ff, "_companyfacts", lambda *a, **k: ENIC)
     monkeypatch.setattr(yfinance, "Ticker", lambda s: syms.append(s) or

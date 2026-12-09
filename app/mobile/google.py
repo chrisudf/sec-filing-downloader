@@ -17,7 +17,7 @@ import requests
 from google.auth.transport.requests import Request
 from google.oauth2 import id_token
 
-from .mobile_store import AccountError
+from app.mobile.store import AccountError
 
 _session = requests.Session()     # 复用连接；公钥每次都按 Google 给的缓存头取，量很小
 

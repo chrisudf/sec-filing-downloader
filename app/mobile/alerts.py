@@ -34,9 +34,11 @@ import os
 from contextlib import suppress
 from datetime import datetime, timezone
 
-from . import mobile_push, mobile_quotes, mobile_stream
-from . import mobile_store as store
-from .mobile_service import Shared, _Ctx
+from app.mobile import push as mobile_push
+from app.mobile import quotes as mobile_quotes
+from app.mobile import store
+from app.mobile import stream as mobile_stream
+from app.mobile.context import Ctx, Shared
 
 log = logging.getLogger("mobile_alerts")
 
@@ -138,7 +140,7 @@ def _collect() -> tuple[list[dict], list[tuple[dict, dict[str, dict]]], list[str
     if users:
         shared = Shared()
         for user in users:
-            ctx = _Ctx(user, shared)
+            ctx = Ctx(user, shared)
             zones = {t: z for t in ctx.tickers if (z := ctx.zone(t))}
             if zones:
                 watchers.append((user, zones))

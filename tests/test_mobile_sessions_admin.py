@@ -6,8 +6,8 @@ import time
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from app import mobile_store as store
-from app import mobile_stream as ms
+from app.mobile import store
+from app.mobile import stream as ms
 from tests.test_mobile_google_email import fake_google  # noqa: F401 —— fixture
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 from tests.test_mobile_stream import fake_hub  # noqa: F401 —— fixture

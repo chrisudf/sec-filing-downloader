@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""最近定价增发服务（app/offering_service.py）：选取、落盘缓存、逐份容错与告警上浮。
+"""最近定价增发服务（app/services/offering_service.py）：选取、落盘缓存、逐份容错与告警上浮。
 
 网络全部走 httpx.MockTransport；封面内容用 tests/fixtures/offering_covers 的真实样本。
 """
@@ -11,8 +11,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app import edgar
-from app import offering_service as svc
+from app.core import edgar
+from app.services import offering_service as svc
 
 FIX = Path(__file__).parent / "fixtures" / "offering_covers"
 CIK = 50863

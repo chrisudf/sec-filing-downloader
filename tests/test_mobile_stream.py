@@ -9,7 +9,7 @@ import json
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from app import mobile_stream as ms
+from app.mobile import stream as ms
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 PRE, OPEN, CLOSE = 1796288400, 1796308200, 1796331600     # 12/02 04:00 09:30 16:00 美东
@@ -343,7 +343,8 @@ def test_stream_misconfigured_source_is_4403_not_1003(env, fake_hub, monkeypatch
 
 
 def test_stream_drops_revoked_token(env, fake_hub, monkeypatch):  # noqa: F811
-    from app import mobile_service, mobile_store
+    from app.mobile import api as mobile_service
+    from app.mobile import store as mobile_store
     client, login, _ = env
     h = login("u")
     monkeypatch.setattr(mobile_service, "STREAM_RECHECK", 0.05)

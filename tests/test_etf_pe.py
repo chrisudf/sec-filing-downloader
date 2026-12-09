@@ -231,7 +231,7 @@ def test_build_row_shape_matches_pe_rank_rows():
     assert "沿用之前的" in r["notes"][0]
     json.dumps(r, allow_nan=False)
     # 和个股一样能进手机的估值块
-    from app import ticker_card_service as tc
+    from app.services import ticker_card_service as tc
     v = tc.valuation_from({"rows": [r]}, "QQQ")
     assert v["fy2_pe"] == fw["fy2_pe"] and v["ttm_pe"] == r["gaap"]["pe"]
 
@@ -270,7 +270,9 @@ def test_overlay_replaces_skip_row_and_recomputes_skipped_line():
 
 def test_api_pe_rank_and_mobile_see_synthetic_row(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
-    from app import pe_rank_service, mobile_service as ms
+    from app.mobile import api as ms
+    from app.mobile import context as ctx
+    from app.services import pe_rank_service
     (tmp_path / "pe_rank_2026-12-03.json").write_text(json.dumps({"asof": "2026-12-03", "rows": [
         {"ticker": "SPY", "kind": "etf", "skip": "ETF/指数：SEC 没有 EPS"}], "notes": []}), encoding="utf-8")
     units, data = _universe()
@@ -282,10 +284,10 @@ def test_api_pe_rank_and_mobile_see_synthetic_row(tmp_path, monkeypatch):
     got = TestClient(app).get("/api/pe_rank").json()
     spy = next(r for r in got["rows"] if r["ticker"] == "SPY")
     assert "skip" not in spy and spy["fwd"]["fy2_pe"] == row["fwd"]["fy2_pe"]
-    sh = ms.Shared(scanner_dir=tmp_path, pe_dir=tmp_path)
-    v = ms.valuation(sh.pe, "SPY")
+    sh = ctx.Shared(scanner_dir=tmp_path, pe_dir=tmp_path)
+    v = ctx.valuation(sh.pe, "SPY")
     assert v["fy2_pe"] == row["fwd"]["fy2_pe"] and not v.get("missing")
-    assert not ms.pe_missing(sh.pe, "SPY")
+    assert not ctx.pe_missing(sh.pe, "SPY")
 
 
 def test_daily_pe_rank_runs_etf_last_unless_switched_off(tmp_path, monkeypatch):

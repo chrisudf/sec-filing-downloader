@@ -32,8 +32,8 @@ from urllib.parse import quote
 
 import httpx
 
-from . import mobile_limit
-from .common import bounded_lock
+from app.core.common import bounded_lock
+from app.mobile import limit as mobile_limit
 
 URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 PARAMS = {"range": "1d", "interval": "1m", "includePrePost": "true"}

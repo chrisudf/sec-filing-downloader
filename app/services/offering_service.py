@@ -9,7 +9,7 @@ COVER_BYTES 字节，交给 offering_cover.parse_cover；第一份「固定价�
 「没有增发」，是误导。识别「续展」（只承接旧协议未卖完的额度，不算新额度）。
 
 ATM 按市价陆续卖出，申报日收盘只是参考价（yfinance 一次取齐，拆股调整口径；取不到
-退回封面前收盘）；实际成交股数与均价取自最近一份 10-Q/10-K 附注（app/atm_sales.py，
+退回封面前收盘）；实际成交股数与均价取自最近一份 10-Q/10-K 附注（app/services/atm_sales.py，
 尽力而为，解析不到只给链接）。RKLB 2026-08 的教训：申报日收盘 $80.10 被当成「增发价」，
 而那份是续展，最近实际成交是 2026Q2 均价 $135.62。单线程顺序请求、每份间隔 REQUEST_GAP（README 的 SEC 合规约定）；
 逐份解析结果按 accession 落盘（jobs/offering_cache/），同一份申报只下载一次。
@@ -36,14 +36,14 @@ from pathlib import Path
 import httpx
 from fastapi import APIRouter
 
-from . import edgar
-from .common import get_or_fetch, validate_ticker
-from . import atm_sales
-from .offering_cover import PARSE_VER, html_to_text, parse_cover
+from app.core import edgar
+from app.core.common import get_or_fetch, validate_ticker
+from app.services import atm_sales
+from app.services.offering_cover import PARSE_VER, html_to_text, parse_cover
 
 router = APIRouter()
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = ROOT / "jobs" / "offering_cache"
 
 FORMS = frozenset({"424B1", "424B2", "424B3", "424B4", "424B5", "424B7"})

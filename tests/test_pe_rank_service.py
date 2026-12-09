@@ -8,8 +8,8 @@ import sys
 
 import pytest
 
-from app import pe_rank_service as ps
-from app.edgar import EdgarError
+from app.core.edgar import EdgarError
+from app.services import pe_rank_service as ps
 
 
 def _fake(code):

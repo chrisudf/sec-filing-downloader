@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """手机用户加了 PE 表里还没有的票：立刻在后台现算，不等第二天的定时任务。
 
-mobile_service 在取名单 / 改名单 / 看自己名单里的个股卡片时调 request(缺 PE 的票)。
+手机接口（app/mobile） 在取名单 / 改名单 / 看自己名单里的个股卡片时调 request(缺 PE 的票)。
 这里排队，后台线程一次一批起子进程 `valuation/pe_rank.py --ondemand A,B`（和定时任务同一套
 collect，结果并进 reports/pe_rank/pe_rank_ondemand.json）。每只约 10 秒；app 看到 pe_pending
 就隔几秒重取一次，算完那一刻就拿到。
@@ -21,9 +21,9 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import edgar
+from app.core import edgar
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "valuation" / "pe_rank.py"
 ONDEMAND_FILE = "pe_rank_ondemand.json"   # 和 valuation/pe_rank.py 的同名常量一致
 BATCH = 5             # 一个子进程算几只：进程启动 + import 要几秒，攒一下；太多则头一只等得久

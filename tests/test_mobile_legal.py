@@ -4,7 +4,7 @@
 Google 同意屏幕要前两个链接；应用商店要隐私政策，Google Play 另要一个不装 app 也打得开的删号说明。"""
 import pytest
 
-from app import mobile_legal
+from app.mobile import legal as mobile_legal
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 

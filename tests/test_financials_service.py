@@ -2,10 +2,10 @@
 """financials 服务的口径组合规则与端到端重塑用例。"""
 import pytest
 
-from app import financials_service as fs
-from app import segments_service as ss
-from app.common import FREQ_PATTERN
-from app.edgar import EdgarError
+from app.core.common import FREQ_PATTERN
+from app.core.edgar import EdgarError
+from app.services import financials_service as fs
+from app.services import segments_service as ss
 
 
 def make_inst(data: dict, n: int):
@@ -540,7 +540,7 @@ def test_error_handler_passes_code_only_when_set():
 def test_ifrs_issuer_no_longer_rejected(monkeypatch):
     """原先 taxonomy != us-gaap 整页 404「财务图表暂不支持」；现在照常返回。"""
     import asyncio
-    from app import edgar
+    from app.core import edgar
 
     async def info(t, e):
         return {"cik": 1046179, "name": "TSMC"}

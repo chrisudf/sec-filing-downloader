@@ -12,7 +12,7 @@ import asyncio
 import re
 import time
 
-from . import edgar
+from app.core import edgar
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")

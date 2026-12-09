@@ -2,7 +2,7 @@
 """按键取锁的表有上限：满了先清没人拿着的锁，拿着的不动。"""
 import asyncio
 
-from app.common import bounded_lock
+from app.core.common import bounded_lock
 
 
 def test_reuses_lock_for_same_key():

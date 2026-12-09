@@ -589,7 +589,7 @@ IBM 估值（base $194 vs 现价 $231）复盘时查出三处**数据层**缺口
       （TSLA）不走这里。今天会 snap 的值一个不变
 - [x] 季度稀释股数序列停更（落后年度一年以上）时改用年度：HMC 停在 2021-12（拆股前）、
       TM 2020-12、IX 2023-12。股数落后财务数据一年以上（BIDU 2010）时 caliber 写明
-- [x] 年报封面作第二个证人（`app/adr_cover.py`）：从已下载的 10-K/20-F 主文档读 Section 12(b)
+- [x] 年报封面作第二个证人（`app/services/adr_cover.py`）：从已下载的 10-K/20-F 主文档读 Section 12(b)
       一栏载明的比例，51 份实测全部解析正确；与 raw 对拍（`_adr_cover_check`）——8% 内用封面；
       对不上而 XBRL 股数陈旧就信市值（先于漂移档，FENG 停在 2011）；1.5 倍内是股本漂移，封面
       比例 + XBRL 口径 + 黄旗；差拆股倍数 2/3/4/5/10 是口径断层，封面×倍数 + 断层黄旗；都不是就停。50 只 ADR 回放变 21 只：
@@ -641,7 +641,7 @@ SHEL/BP/UL/AZN/TTE/VALE 只有半年报 6-K 带 XBRL（最新季停在 Jun '25�
 
 ## 🕵️ 内部人交易卡片（2026-10-05，`feat/insider-card`）
 
-已上：`valuation/fetch_insider.py` + `app/insider_service.py` + 财务图表页卡片。剩余：
+已上：`valuation/fetch_insider.py` + `app/services/insider_service.py` + 财务图表页卡片。剩余：
 
 - [ ] **IFRS 外国发行人看不到这张卡**：TSM 这类 20-F 发行人主请求（财务图表）直接报不支持，
       内部人卡片跟着不加载——可 TSM 恰恰交 Form 4。要么主请求失败时单独显示内部人卡片，要么
@@ -734,7 +734,7 @@ TickerWing App 加上 `mobile_push`（Expo 推送）已经能做同样的事。
 
 ## 📈 财报速看：评测集 + 对比上季指引（2026-12-07 定，先 5 后 4）
 
-财报速看（`app/earnings_extract.py` + `app/mobile_earnings.py`）的 prompt v3 已在 #82 合并、**未部署**。
+财报速看（`app/services/earnings_extract.py` + `app/mobile/earnings.py`）的 prompt v3 已在 #82 合并、**未部署**。
 下面两项都能做，先做评测集，有了基线才说得清 v3 和对比指引是改好还是改坏。
 **预算**：OpenAI 月上限 $5，两项加回补约 $2–3，先请用户把月上限调到 $10–15（只能本人在 OpenAI 后台改）。
 v3 等评测基线跑完后一起部署。
@@ -764,12 +764,12 @@ v3 等评测基线跑完后一起部署。
         正规的「可以展示给终端用户」档位最低约每月 $250–350（Tiingo 只有 IEX、Twelve Data Venture
         加美股对外展示附加费），全市场要 $2,000 以上（2026-12-05 查的官网价）。而实时价不是卖点，
         券商 app 都免费给；卖点是价值区、PE 分位、右侧状态、SEC 事件，这些不靠实时价
-      - 要动的地方：后端 `/api/m/stream`（`app/mobile_stream.py`）和 `/api/m/quotes`
-        （`app/mobile_quotes.py`）在公开模式下关掉；app 自选页那行「实时推送 / 实时 · 15 秒 · 盘前」
+      - 要动的地方：后端 `/api/m/stream`（`app/mobile/stream.py`）和 `/api/m/quotes`
+        （`app/mobile/quotes.py`）在公开模式下关掉；app 自选页那行「实时推送 / 实时 · 15 秒 · 盘前」
         换成「收盘价 · 扫描时间」，盘前 / 盘后那一行也去掉
       - 用开关做（比如环境变量），自己和家人用的私有部署照旧有实时价
       - 「收盘价」只能是**最近一个已收盘交易日**的收盘：开盘扫描用的是盘中价，而自选页的 `close`
-        现在直接取最近一份扫描的 `tech.close`（`app/mobile_service.py` 的 `row()`），开盘扫描会把它
+        现在直接取最近一份扫描的 `tech.close`（`app/mobile/api.py` 的 `row()`），开盘扫描会把它
         换成盘中价。公开模式要固定取最近一份尾盘扫描（或日线已收盘那根）的价，不让开盘扫描覆盖；
         标签写明日期，比如「12-04 收盘价」
 

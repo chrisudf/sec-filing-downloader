@@ -17,8 +17,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from app.valuation_service import (_fcfm_for_validation, _hist_fcfm_median,  # noqa: E402
-                                   _validate_judgment)
+from app.services.valuation_service import (_fcfm_for_validation, _hist_fcfm_median,  # noqa: E402
+                                            _validate_judgment)
 
 
 def _facts_for(ticker, facts_dir):

@@ -240,7 +240,7 @@ def test_wired_into_build_facts():
 # --------------------------------------------------------------------------
 
 def test_chart_note_only_when_window_has_converted_periods():
-    from app.financials_service import _split_note
+    from app.services.financials_service import _split_note
     facts = {"splits": [{"filed": "2021-08-20", "ratio": 4.0, "support": 14, "source": "shares"},
                         {"filed": "2024-08-28", "ratio": 10.0, "support": 14, "source": "shares"}],
              "split_adjusted": {"eps_diluted_annual": ["2021-01-31", "2022-01-30"],

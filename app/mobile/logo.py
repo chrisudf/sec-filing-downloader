@@ -26,8 +26,9 @@ from urllib.parse import quote
 
 import httpx
 
-from . import mobile_limit, mobile_store as store
-from .common import bounded_lock
+from app.core.common import bounded_lock
+from app.mobile import limit as mobile_limit
+from app.mobile import store
 
 DEFAULT_URL = "https://financialmodelingprep.com/image-stock/{ticker}.png"
 SIZE = 128

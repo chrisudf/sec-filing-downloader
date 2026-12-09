@@ -27,10 +27,10 @@ from pathlib import Path
 
 from fastapi import APIRouter
 
-from . import pe_rank_service
-from .common import validate_ticker
+from app.core.common import validate_ticker
+from app.services import pe_rank_service
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 SCANNER_DIR = Path(os.environ.get("SCANNER_DIR") or ROOT.parent / "watchlist-scanner")
 _DEV_IBKR = ROOT.parent / "ibkr-portfolio" / "uploads"
 IBKR_DIR = os.environ.get("IBKR_DIR") or (str(_DEV_IBKR) if _DEV_IBKR.is_dir() else "")

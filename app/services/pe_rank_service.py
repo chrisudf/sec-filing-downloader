@@ -22,9 +22,9 @@ from pathlib import Path
 
 from fastapi import APIRouter
 
-from . import edgar
+from app.core import edgar
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "reports" / "pe_rank"
 SCRIPT = ROOT / "valuation" / "pe_rank.py"
 PY = sys.executable

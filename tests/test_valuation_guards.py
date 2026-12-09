@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from app.valuation_service import _validate_judgment
+from app.services.valuation_service import _validate_judgment
 
 # ---- 按 test_pure.py 的手法，从生产源码逐字抽出 vintage_warnings 再 exec。
 # engine.py 是模块级脚本（import 即执行、要 sys.argv），不能直接 import；
@@ -1128,7 +1128,7 @@ def test_std_seg1_share_type_guard():
 # =====================================================================
 
 def test_prev_core_includes_other_income_and_segments():
-    from app.valuation_service import _prev_core
+    from app.services.valuation_service import _prev_core
     prev = dict(_mk(), date="2026-09-01", ticker="AMZN", price=200.0,
                 semantics_version=4, manifest_latest="2026-06-30")
     core = _prev_core(prev)
@@ -1141,7 +1141,7 @@ def test_prev_core_includes_other_income_and_segments():
 
 def test_prev_core_filters_absent_keys():
     """financials 配置没有 other_income/seg*——null 不许冒充『上次的假设』。"""
-    from app.valuation_service import _prev_core
+    from app.services.valuation_service import _prev_core
     prev = {"date": "2026-09-01", "adj_ni": 100.0, "fwd_shares": 1000.0,
             "scenarios": {}, "rationale": {}}
     core = _prev_core(prev)
@@ -1159,7 +1159,7 @@ def test_prev_core_filters_absent_keys():
 
 def _adr(raw):
     """构造 price/mcap/shares 使 price÷(mcap÷股数) = raw。"""
-    from app.valuation_service import _adr_calibration
+    from app.services.valuation_service import _adr_calibration
     return _adr_calibration(price=1000.0 * raw, mcap=1e12, shares_ord_m=1000.0)
 
 
@@ -1195,7 +1195,7 @@ def test_adr_outside_tightened_range_unchanged():
 
 
 def test_adr_zero_mcap_defaults_to_one():
-    from app.valuation_service import _adr_calibration
+    from app.services.valuation_service import _adr_calibration
     assert _adr_calibration(100.0, 0.0, 1000.0) == (1.0, None)
 
 
@@ -1204,7 +1204,7 @@ def test_adr_zero_mcap_defaults_to_one():
 
 def test_adr_mcd_share_scale_error_raises():
     """原样复现修前 MCD 的输入：必须抛错，文案给出量级与病因。"""
-    from app.valuation_service import _adr_calibration
+    from app.services.valuation_service import _adr_calibration
     with pytest.raises(RuntimeError) as ei:
         _adr_calibration(233.60, 233.60 * 707.6e6, 711.1 / 1e6)
     msg = str(ei.value)
@@ -1245,7 +1245,7 @@ def test_adr_real_ifrs_scale_errors_raise():
     PAM 股数按百万入库（1360），ENIC 按千股入库（69,166,557，应为 691.7 亿）。
     两者都是 ADR 比例叠加量纲错（25×10^-6、50×10^-3），不在千进制格点上。
     ENIC 的 raw = 0.050003——下限若取 0.05 就压在它身上，结论随噪声翻。"""
-    from app.valuation_service import _adr_calibration
+    from app.services.valuation_service import _adr_calibration
     for price, mcap, shares in ((76.84, 4.119e9, 1360.0),
                                 (4.24, 5.865e9, 69_166_557.0)):
         with pytest.raises(RuntimeError, match="不在千进制格点上.*ADR 比例叠加量纲错"):
@@ -1268,7 +1268,7 @@ def test_adr_real_large_ratios_pass(raw):
 
 def test_adr_bounds_are_inclusive_and_tight():
     """边界两侧各一点：闸就在常量上，不多不少。"""
-    from app.valuation_service import _ADR_RATIO_MIN, _ADR_RATIO_MAX
+    from app.services.valuation_service import _ADR_RATIO_MIN, _ADR_RATIO_MAX
     assert _adr(_ADR_RATIO_MIN)[0] == pytest.approx(_ADR_RATIO_MIN)
     assert _adr(_ADR_RATIO_MAX)[0] == pytest.approx(_ADR_RATIO_MAX)
     with pytest.raises(RuntimeError):
@@ -1281,7 +1281,7 @@ def test_adr_bounds_sit_between_scale_grid_points():
     """边界压在千进制格点上等于抛硬币（口径噪声几个百分点就翻结论）。两个边界
     离最近格点都要 >= 10^0.5 倍：比例 1 的票乘 10^±3 的量纲错，±30% 噪声内结论不变。"""
     import math
-    from app.valuation_service import _ADR_RATIO_MIN, _ADR_RATIO_MAX
+    from app.services.valuation_service import _ADR_RATIO_MIN, _ADR_RATIO_MAX
     for b in (_ADR_RATIO_MIN, _ADR_RATIO_MAX):
         lg = math.log10(b)
         assert abs(lg - 3 * round(lg / 3)) >= 0.5, b
@@ -1299,7 +1299,7 @@ def test_adr_off_grid_out_of_range_names_other_causes():
 @pytest.mark.parametrize("price", [float("nan"), 0.0, -5.0])
 def test_adr_nonfinite_or_nonpositive_price_raises_runtime_error(price):
     """NaN/0/负价：修前 NaN 在 round() 里炸 ValueError，文案无从下手。"""
-    from app.valuation_service import _adr_calibration
+    from app.services.valuation_service import _adr_calibration
     with pytest.raises(RuntimeError, match="不是正的有限数"):
         _adr_calibration(price, 1e12, 1000.0)
 
@@ -1308,7 +1308,7 @@ def test_adr_guard_runs_before_filings_and_judgment():
     """接线哨兵：标定紧跟取价，在下载 filings 与判断层之前——量级错时不白跑
     几分钟下载、更不花 LLM 调用；只留一处调用（挪位时旧位置不许残留）。"""
     import inspect
-    from app import valuation_service as vs
+    from app.services import valuation_service as vs
     src = inspect.getsource(vs._pipeline)
     assert src.count("_adr_calibration(") == 1
     call = src.index("_adr_calibration(")
@@ -1326,7 +1326,7 @@ def test_adr_guard_runs_before_filings_and_judgment():
 
 def _adr20(raw, **kw):
     """_adr 的 20-F 版：最新年报是 20-F，股数与财务数据同期（除非 kw 覆盖）。"""
-    from app.valuation_service import _adr_calibration
+    from app.services.valuation_service import _adr_calibration
     kw = {"files_20f": True, **kw}
     return _adr_calibration(price=1000.0 * raw, mcap=1e12, shares_ord_m=1000.0, **kw)
 
@@ -1339,14 +1339,14 @@ def _adr20(raw, **kw):
 def test_adr_20f_real_fractions_snap(price, mcap, shares, want):
     """实测原数（生产 fetch_facts + yfinance，2026-09-30）：snap 到 20-F 封面载明的
     比例，不报失配。GOTU 是容差分档的理由：统一 5% 取最近会判成 5/7。"""
-    from app.valuation_service import _adr_calibration
+    from app.services.valuation_service import _adr_calibration
     m, mismatch = _adr_calibration(price, mcap, shares / 1e6, files_20f=True)
     assert m == pytest.approx(want[0] / want[1], rel=1e-12) and mismatch is None
 
 
 def test_adr_fraction_needs_20f_filer():
     """同样的 raw，10-K 发行人（默认）照旧回退 1.0 + 失配：分数只给 20-F。"""
-    from app.valuation_service import _adr_calibration
+    from app.services.valuation_service import _adr_calibration
     m, mismatch = _adr_calibration(35.91, 1.379e10, 213.429)
     assert m == 1.0 and mismatch == pytest.approx(0.444, abs=1e-3)
 
@@ -1380,7 +1380,7 @@ def test_adr_fraction_candidates_pinned():
     """候选集是设计决定，钉死：单位数分子分母、离 1:1 至少 1.35 倍；8/9、9/8、
     4/3、3/4、7/9 与噪声分不开，1/2、2 由原有分支处理。"""
     from fractions import Fraction as F
-    from app.valuation_service import _ADR_FRACTIONS
+    from app.services.valuation_service import _ADR_FRACTIONS
     assert _ADR_FRACTIONS == tuple(sorted({
         F(5, 9), F(4, 7), F(3, 5), F(5, 8), F(2, 3), F(5, 7),
         F(7, 5), F(3, 2), F(8, 5), F(5, 3), F(7, 4), F(9, 5)}))
@@ -1426,7 +1426,7 @@ def test_adr_fraction_only_takes_over_fallback_cases():
 ])
 def test_adr_ratio_label(m, label):
     """除不尽的分数写成 p/q，其余照 :g——0.555556 认不出是封面上的 five-ninths。"""
-    from app.valuation_service import _adr_ratio_label
+    from app.services.valuation_service import _adr_ratio_label
     assert _adr_ratio_label(m) == label
 
 
@@ -1440,14 +1440,14 @@ def test_adr_ratio_label(m, label):
     ({}, False),
 ])
 def test_files_20f(latest, want):
-    from app.valuation_service import _files_20f
+    from app.services.valuation_service import _files_20f
     assert _files_20f(latest) is want
 
 
 def test_share_series_prefers_quarterly_unless_stopped():
     """季度优先；季度停更（落后年度一年以上，HMC 实测 2021-12 vs 2025-03）才换年度。
     10-K 刚公布、季度只落后一个季度时不换——全年加权比最近一季更旧。"""
-    from app.valuation_service import _diluted_share_series
+    from app.services.valuation_service import _diluted_share_series
     q = {"2021-09-30": 1.72e9, "2021-12-31": 1.716e9}
     a = {"2024-03-31": 4.9e9, "2025-03-31": 4.671e9}
     assert _diluted_share_series({"shares_diluted_quarterly": q,
@@ -1463,20 +1463,20 @@ def test_share_series_prefers_quarterly_unless_stopped():
 
 def test_share_caliber_fraction_names_ratio_and_source():
     """分数比例印成 p/q，并说明是反推的（判断层读 SECTIONS 时能对照 20-F 原文）。"""
-    from app.valuation_service import _share_caliber
+    from app.services.valuation_service import _share_caliber
     c = _share_caliber(5 / 9, None, "2024-12-31", 0, "2024-12-31")
     assert "1 ADR = 5/9 普通股" in c and "由市值隐含股数反推" in c
     assert "未落在可认定" not in c and "XBRL 稀释股数最新一期" not in c
 
 
 def test_share_caliber_integer_ratio_no_inference_note():
-    from app.valuation_service import _share_caliber
+    from app.services.valuation_service import _share_caliber
     c = _share_caliber(3.0, None, "2025-12-31", 0, "2025-12-31")
     assert "1 ADR = 3 普通股" in c and "反推" not in c
 
 
 def test_share_caliber_mismatch_fallback():
-    from app.valuation_service import _share_caliber
+    from app.services.valuation_service import _share_caliber
     c = _share_caliber(1.0, 0.1037, "2026-06-30", 0, "2026-06-30")
     assert "1 ADR =" not in c
     assert "差 10.4%" in c and "未落在可认定的 ADR 比例上" in c
@@ -1484,7 +1484,7 @@ def test_share_caliber_mismatch_fallback():
 
 def test_share_caliber_stale_shares_note():
     """股数落后财务数据一年以上才出陈旧说明（BIDU 实测：2010-12-31 vs 2025-12-31）。"""
-    from app.valuation_service import _share_caliber
+    from app.services.valuation_service import _share_caliber
     c = _share_caliber(0.10253, None, "2010-12-31", 5479, "2025-12-31")
     assert "2010-12-31" in c and "2025-12-31" in c and "早 5479 天" in c
     assert "XBRL 稀释股数最新一期" not in _share_caliber(
@@ -1494,7 +1494,7 @@ def test_share_caliber_stale_shares_note():
 def test_adr_fraction_evidence_wired_into_pipeline():
     """接线哨兵：company_info 挪到标定之前、两道门都传进去，股数序列走新的挑选。"""
     import inspect
-    from app import valuation_service as vs
+    from app.services import valuation_service as vs
     src = inspect.getsource(vs._pipeline)
     call = src.index("_adr_calibration(")
     assert src.index("edgar.company_info(") < call
@@ -1512,7 +1512,7 @@ def test_adr_fraction_evidence_wired_into_pipeline():
 
 def _cover(raw, cover, lag=0):
     from fractions import Fraction as F
-    from app.valuation_service import _adr_cover_check
+    from app.services.valuation_service import _adr_cover_check
     return _adr_cover_check(raw, F(cover), shares_asof="2025-12-31", shares_lag=lag,
                             data_latest="2025-12-31")
 
@@ -1560,7 +1560,7 @@ def test_cover_split_factor_is_basis_break(raw, cover, want, word):
 def test_cover_stale_shares_trusts_market():
     """BIDU：XBRL 股数停在 2010，封面 8、raw 0.1025（差 78 倍，不是拆股倍数）——信市值。"""
     from fractions import Fraction as F
-    from app.valuation_service import _adr_cover_check
+    from app.services.valuation_service import _adr_cover_check
     m, mismatch, note = _adr_cover_check(0.10253, F(8), shares_asof="2010-12-31",
                                          shares_lag=5479, data_latest="2025-12-31")
     assert m == 0.10253 and mismatch is None
@@ -1571,7 +1571,7 @@ def test_cover_stale_shares_beats_drift_band():
     """FENG：XBRL 股数停在 2011，封面 48、raw 43.2（差 10%，本在漂移档）。陈旧股数先判：
     不许按 15 年前的股数折算、还挂「按 XBRL 股数口径」的黄旗。"""
     from fractions import Fraction as F
-    from app.valuation_service import _adr_cover_check
+    from app.services.valuation_service import _adr_cover_check
     m, mismatch, note = _adr_cover_check(43.22, F(48), shares_asof="2011-12-31",
                                          shares_lag=5114, data_latest="2025-12-31")
     assert m == 43.22 and mismatch is None and "停在 2011-12-31" in note
@@ -1592,7 +1592,7 @@ def test_cover_irreconcilable_raises():
 def test_cover_quote_in_raise_and_split_note():
     """停止估值与断层说明都带上解析出比例的封面原文：解析器读错时人能一眼看出来。"""
     from fractions import Fraction as F
-    from app.valuation_service import _adr_cover_check
+    from app.services.valuation_service import _adr_cover_check
     kw = dict(shares_asof="2025-12-31", shares_lag=0, data_latest="2025-12-31")
     with pytest.raises(RuntimeError, match="原文「each representing 2 Ordinary Shares」"):
         _adr_cover_check(0.7683, F(2), quote="each representing 2 Ordinary Shares", **kw)
@@ -1616,7 +1616,7 @@ def test_cover_band_edges(q, kind):
 
 
 def _stale(**kw):
-    from app.valuation_service import _prev_stale_reason
+    from app.services.valuation_service import _prev_stale_reason
     prev = dict(ticker="JOYY", semantics_version=4, manifest_latest="2025-12-31",
                 price=80.0, adr_multiple=22.0)
     prev.update(kw.pop("prev", {}))
@@ -1642,7 +1642,7 @@ def test_prev_stale_reason_adr_basis_change():
     assert "ADR 折算口径变了" in r and "1 ADR = 22 股" in r and "本次 20 股" in r
     assert _stale(adr_multiple=22.1) is None          # 0.5% 内是同一口径
     # 旧 config 没有 adr_multiple 键：按 1 处理——本土票不变，改成 ADR 的失效
-    from app.valuation_service import _prev_stale_reason
+    from app.services.valuation_service import _prev_stale_reason
     old = dict(ticker="SKM", semantics_version=4, price=35.0)
     assert _prev_stale_reason(old, ticker="SKM", mode="standard", latest_report="",
                               price=35.0, adr_multiple=1.0) is None
@@ -1652,7 +1652,7 @@ def test_prev_stale_reason_adr_basis_change():
 
 def test_annual_report_file_picks_primary_annual():
     """清单里只挑年报主文档：EX-13、6-K 附件、8-K 新闻稿都不算。"""
-    from app.valuation_service import _annual_report_file
+    from app.services.valuation_service import _annual_report_file
     man = ("file,form,reportDate,filingDate,accessionNumber,sourceUrl\n"
            "X_10-K_2024-12-31.htm,10-K,2024-12-31,2025-02-01,a,u\n"
            'X_10-K_2025-12-31_ex13_a.htm,"10-K (exhibit 13, 年报正文)",2025-12-31,2026-02-01,b,u\n'
@@ -1665,7 +1665,7 @@ def test_annual_report_file_picks_primary_annual():
 
 def test_share_caliber_with_cover_drift():
     from fractions import Fraction as F
-    from app.valuation_service import _share_caliber
+    from app.services.valuation_service import _share_caliber
     c = _share_caliber(20.0, 0.0875, "2025-12-31", 0, "2025-12-31", cover=F(20))
     assert "年报封面载明 1 ADS = 20 普通股" in c and "折成" not in c
     assert "差 8.8%（按年报封面比例折算后）" in c and "按 1 ADR=1 股处理" not in c
@@ -1673,7 +1673,7 @@ def test_share_caliber_with_cover_drift():
 
 def test_share_caliber_with_cover_basis_break():
     from fractions import Fraction as F
-    from app.valuation_service import _share_caliber
+    from app.services.valuation_service import _share_caliber
     c = _share_caliber(1.5, None, "2025-03-31", 0, "2025-03-31", cover=F(3),
                        basis_note="NOTE-HDB")
     assert "年报封面载明 1 ADS = 3 普通股，按 XBRL 股数口径折成 1 ADR = 1.5 股" in c
@@ -1687,7 +1687,7 @@ def test_share_caliber_with_cover_basis_break():
 def test_share_caliber_cover_fraction_has_no_inference_note():
     """封面载明的 5/9 不是反推的，不许再说「非 20-F 原文」；1:1 封面不出 ADR 行。"""
     from fractions import Fraction as F
-    from app.valuation_service import _share_caliber
+    from app.services.valuation_service import _share_caliber
     c = _share_caliber(5 / 9, None, "2024-12-31", 0, "2024-12-31", cover=F(5, 9))
     assert "1 ADS = 5/9 普通股" in c and "反推" not in c
     assert "ADR" not in _share_caliber(1.0, None, "2025-12-31", 0, "2025-12-31", cover=F(1))
@@ -1697,7 +1697,7 @@ def test_cover_witness_wired_into_pipeline():
     """接线哨兵：封面对拍在 filings 解压之后、抽章节之前；shares 在对拍之后才算；
     断层说明进 cfg；解析器出错只降级，对拍的抛错不吞。"""
     import inspect
-    from app import valuation_service as vs
+    from app.services import valuation_service as vs
     src = inspect.getsource(vs._pipeline)
     chk = src.index("_adr_cover_check(")
     assert src.index('manifest = (fdir / "manifest.csv")') < chk
@@ -1726,31 +1726,31 @@ def test_cover_witness_wired_into_pipeline():
 # =====================================================================
 
 def test_fcfm_gate_large_deviation_returns_none():
-    from app.valuation_service import _fcfm_for_validation
+    from app.services.valuation_service import _fcfm_for_validation
     # override 120,000 vs 旧 TTM 100,000 = +20% —— 现金流锚过期，弃用
     assert _fcfm_for_validation(0.196, 120_000.0, 100_000.0) is None
 
 
 def test_fcfm_gate_small_deviation_passthrough():
-    from app.valuation_service import _fcfm_for_validation
+    from app.services.valuation_service import _fcfm_for_validation
     # +8% 属正常季度滚动，当前 TTM 照用
     assert _fcfm_for_validation(0.196, 108_000.0, 100_000.0) == 0.196
 
 
 def test_fcfm_gate_no_override_passthrough():
-    from app.valuation_service import _fcfm_for_validation
+    from app.services.valuation_service import _fcfm_for_validation
     assert _fcfm_for_validation(0.196, None, 100_000.0) == 0.196
 
 
 def test_fcfm_gate_garbage_override_passthrough():
     """垃圾 override 不在这里拒——_check_rev_override 负责，闸门不许崩。"""
-    from app.valuation_service import _fcfm_for_validation
+    from app.services.valuation_service import _fcfm_for_validation
     assert _fcfm_for_validation(0.196, "约 120,000", 100_000.0) == 0.196
     assert _fcfm_for_validation(0.196, True, 100_000.0) == 0.196
 
 
 def test_fcfm_gate_none_fcfm_stays_none():
-    from app.valuation_service import _fcfm_for_validation
+    from app.services.valuation_service import _fcfm_for_validation
     assert _fcfm_for_validation(None, 120_000.0, 100_000.0) is None
 
 
@@ -1758,7 +1758,7 @@ def test_fcfm_gate_wired_into_both_call_sites():
     """接线哨兵：首轮校验与经济复审两处都必须过这道闸——只改一处，复审通道
     会拿陈旧锚拒掉合法输出（与 0016 之前的注入/拒收不同源死循环同型）。"""
     from pathlib import Path as _P
-    src = (_P(__file__).resolve().parent.parent / "app"
+    src = (_P(__file__).resolve().parent.parent / "app" / "services"
            / "valuation_service.py").read_text(encoding="utf-8")
     assert src.count("fcf_margin=_fcfm_for_validation(") == 2
 

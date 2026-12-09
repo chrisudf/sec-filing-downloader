@@ -35,7 +35,7 @@
 只管 8-K 的 2.02 条目。TSM / ASML 这类外国发行人交的是 6-K，而且要等 EDGAR 早上 6 点开门
 才到（公司自己几小时前就发了），这里不处理。
 
-    python -m app.mobile_earnings NVDA      命令行跑一只票最近一份，打印结果（不推送）
+    python -m app.mobile.earnings NVDA      命令行跑一只票最近一份，打印结果（不推送）
 """
 from __future__ import annotations
 
@@ -56,16 +56,18 @@ import httpx
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from . import earnings_extract as fx
-from . import edgar, llm, mobile_limit
-from . import mobile_store as store
-from .common import validate_ticker
-from .mobile_service import (Shared, _Ctx, _mobile_default_tickers, _throttle, current_user,
-                             owner_confirmed, owner_user)
+from app.core import edgar
+from app.core import llm
+from app.core.common import validate_ticker
+from app.mobile import limit as mobile_limit
+from app.mobile import store
+from app.mobile.context import Ctx, Shared, mobile_default_tickers
+from app.mobile.deps import current_user, owner_confirmed, owner_user, throttle
+from app.services import earnings_extract as fx
 
 log = logging.getLogger(__name__)
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 DIR = ROOT / "jobs" / "earnings"
 ET = ZoneInfo("America/New_York")
 
@@ -171,7 +173,7 @@ def roster(shared: Shared | None = None) -> list[str]:
         seq = [t.strip().upper() for t in override.split(",") if t.strip()]
     else:
         shared = shared or Shared()
-        seq = [*_mobile_default_tickers(), *shared.cfg["tickers"],
+        seq = [*mobile_default_tickers(), *shared.cfg["tickers"],
                *store.watched_tickers(MAX_TICKERS)]
     out: list[str] = []
     for t in seq:
@@ -623,7 +625,7 @@ def upcoming(ticker: str, today: str) -> dict | None:
 
 
 def feed_items(tickers: list[str], now: float | None = None) -> list[dict]:
-    """动态页里的速看：这些票最近 FEED_DAYS 天的，一份一条。形状和 mobile_service.feed_items 一样。"""
+    """动态页里的速看：这些票最近 FEED_DAYS 天的，一份一条。形状和 mobile/context.feed_items 一样。"""
     now = time.time() if now is None else now
     mine = set(tickers)
     out = []
@@ -658,12 +660,12 @@ def _recipients(ticker: str) -> list[int]:
     """登记了设备、名单里有这只票、「财报速看」开着的人。"""
     shared = Shared()
     return [u["id"] for u in store.users_with_devices()
-            if store.get_prefs(u["id"]).get("brief") and ticker in _Ctx(u, shared).tickers]
+            if store.get_prefs(u["id"]).get("brief") and ticker in Ctx(u, shared).tickers]
 
 
 async def enqueue(rec: dict) -> int:
     """给该收的人各排一条待发通知。没开推送就不排。返回新排了几条。"""
-    from . import mobile_push
+    from app.mobile import push as mobile_push
     if not mobile_push.enabled():
         return 0
 
@@ -675,7 +677,7 @@ async def enqueue(rec: dict) -> int:
 async def flush_outbox(post=None, now: datetime | None = None, fcm_post=None) -> int:
     """把排着的通知发出去，返回发了几条（一台设备算一条）。在静音时段里的人先跳过，下一轮再看。
     post、now、fcm_post 只给测试用。"""
-    from . import mobile_push
+    from app.mobile import push as mobile_push
     now = now or datetime.now(timezone.utc)
     await asyncio.to_thread(store.purge_briefs, now.timestamp() - OUTBOX_KEEP)
     sent = 0
@@ -898,14 +900,14 @@ def admin_earnings(user: dict = Depends(owner_user)):
 async def admin_run(body: RunBody, user: dict = Depends(owner_confirmed)):
     """现在就跑一只票最近一份业绩 8-K。会去 SEC 取文件、调一次模型（花钱），所以单独限流。"""
     ticker = validate_ticker(body.ticker)
-    _throttle(mobile_limit.LLM, str(user["id"]))
+    throttle(mobile_limit.LLM, str(user["id"]))
     rec = await run_latest(ticker)
     return {"record": _admin_row(rec), "brief": public(rec)}
 
 
 def main(argv: list[str]) -> int:
     if len(argv) != 1:
-        print("用法：python -m app.mobile_earnings <代码>", file=sys.stderr)
+        print("用法：python -m app.mobile.earnings <代码>", file=sys.stderr)
         return 2
     print(json.dumps(llm.status(), ensure_ascii=False, indent=1), file=sys.stderr)
     try:

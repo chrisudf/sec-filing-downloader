@@ -20,7 +20,7 @@
 
 ---
 
-## 一、判断层被拒绝时（`app/valuation_service.py::_validate_judgment`）
+## 一、判断层被拒绝时（`app/services/valuation_service.py::_validate_judgment`）
 
 报错信息会直接引用这些边界，按报错文案对号入座：
 

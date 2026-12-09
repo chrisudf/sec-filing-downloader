@@ -24,8 +24,8 @@ from datetime import datetime, timezone
 
 import httpx
 
-from . import mobile_quotes
-from .common import bounded_lock
+from app.core.common import bounded_lock
+from app.mobile import quotes as mobile_quotes
 
 # 区间 -> (显示多少个日历日, 抽点间隔)
 RANGES: dict[str, tuple[int, int]] = {

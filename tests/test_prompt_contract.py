@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from app.valuation_service import _band_meta, _validate_judgment
+from app.services.valuation_service import _band_meta, _validate_judgment
 
 ROOT = Path(__file__).resolve().parent.parent
 STD_PROMPT = (ROOT / "valuation" / "judgment_prompt.md").read_text(encoding="utf-8")

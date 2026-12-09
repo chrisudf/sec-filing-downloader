@@ -770,7 +770,7 @@ async function loadSegments(ticker, freq, years) {
 
 // ---- 顶部一行：最近一次定价增发（424B 封面） ----
 // 只展示事实，不把发行价画成关键价位：10-19 全样本回测显示它既不是压力位也不托底，
-// 稳定的只有增发后整体跑输（分档与数字见 app/offering_service.py 文档）。EDGAR 数据一律走 textContent。
+// 稳定的只有增发后整体跑输（分档与数字见 app/services/offering_service.py 文档）。EDGAR 数据一律走 textContent。
 // ---- 一只票一页：顶部概况卡 (/api/ticker_card) ----
 // PE 分位表 + watchlist-scanner 最近一份报告 + ibkr 持仓快照，各块带自己的数据日期。
 // SEC 申报摘要等外部文本一律 textContent，不进 innerHTML。

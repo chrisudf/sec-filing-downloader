@@ -6,7 +6,7 @@
 import asyncio
 import json
 
-from app import ticker_card_service as tc
+from app.services import ticker_card_service as tc
 
 PE = {"asof": "2026-11-27", "rows": [
     {"ticker": "QQQ", "kind": "index", "skip": "ETF/指数：SEC 没有 EPS"},

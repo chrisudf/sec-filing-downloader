@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from app import mobile_quotes as mq
+from app.mobile import quotes as mq
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 PRE, OPEN, CLOSE, POST_END = 1796288400, 1796308200, 1796331600, 1796346000   # 04:00 09:30 16:00 20:00
@@ -127,7 +127,7 @@ class FakeClient:
 
 
 def test_fetch_uses_daily_prev_close_and_caches_it():
-    from app import mobile_limit
+    from app.mobile import limit as mobile_limit
     mobile_limit.limiter.reset()
     client = FakeClient(_chart(prev=156.42, reg_time=CLOSE), DAILY)
     q = asyncio.run(mq._fetch(client, "BRK.B"))
@@ -138,7 +138,7 @@ def test_fetch_uses_daily_prev_close_and_caches_it():
 
 
 def test_fetch_falls_back_when_daily_fails():
-    from app import mobile_limit
+    from app.mobile import limit as mobile_limit
     mobile_limit.limiter.reset()
     q = asyncio.run(mq._fetch(FakeClient(_chart(prev=156.42), None), "NVDA"))
     assert q["prev_close"] == 156.42
@@ -212,7 +212,7 @@ def test_quotes_endpoint(env, monkeypatch):  # noqa: F811
 
 
 def test_global_upstream_budget(monkeypatch):
-    from app import mobile_limit
+    from app.mobile import limit as mobile_limit
     mobile_limit.limiter.reset()
     monkeypatch.setattr(mq, "FETCH", ("quote_fetch_test", 1, 60.0))
     mobile_limit.limiter.allow(mq.FETCH, "all")        # 这一分钟的额度已经用完
@@ -227,7 +227,7 @@ def test_global_upstream_budget(monkeypatch):
 
 def test_premarket_change_is_against_the_day_before_price():
     """盘前：price 是上一交易日（12/02）的收盘，涨跌对 12/01；按「现在」找昨收会变成对自己，涨跌 0。"""
-    from app import mobile_limit
+    from app.mobile import limit as mobile_limit
     mobile_limit.limiter.reset()
     client = FakeClient(_chart(price=151.72, reg_time=CLOSE, bars=[(CLOSE + 86400 - 18000, 147.39)]),
                         DAILY)
@@ -236,7 +236,7 @@ def test_premarket_change_is_against_the_day_before_price():
 
 
 def test_lock_table_stays_bounded(monkeypatch):
-    from app import common
+    from app.core import common
 
     async def fake(client, t):
         return {"price": 1.0}

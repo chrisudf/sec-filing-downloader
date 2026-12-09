@@ -2,7 +2,7 @@
 """账号：邀请码注册、密码登录、连错锁定、改密码、退出、删号。临时库，不联网。"""
 import pytest
 
-from app import mobile_store as store
+from app.mobile import store
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 PW = "correct horse battery"          # 测试用密码

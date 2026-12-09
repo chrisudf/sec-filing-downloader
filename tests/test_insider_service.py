@@ -4,8 +4,8 @@ import asyncio
 
 import pytest
 
-from app import insider_service as svc
-from app.edgar import EdgarError
+from app.core.edgar import EdgarError
+from app.services import insider_service as svc
 from valuation.fetch_insider import InsiderError
 
 

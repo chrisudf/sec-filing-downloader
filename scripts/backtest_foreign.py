@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "valuation"))
 import foreign_band as fb  # noqa: E402
 import pe_band as pb  # noqa: E402
-from app.edgar import contact_email  # noqa: E402
+from app.core.edgar import contact_email  # noqa: E402
 
 # 20-F 封面上的 ADR 换股比（1 ADR = N 股普通股），用来检验 infer_ratio
 EXPECT = {"ASML": 1, "TSM": 5, "SAP": 1, "NVO": 1, "SONY": 1, "TM": 10, "BABA": 8,
