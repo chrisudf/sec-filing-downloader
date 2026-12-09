@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from app.services.valuation_service import _trading_range_payload
+from app.services.valuation_prompt import _trading_range_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "valuation" / "engine.py"

@@ -42,7 +42,7 @@ python valuation\verify_report.py valuation.json reports\NVDA_valuation_2026-07-
   "other_income": 2400,                    // 年化其他收益 $M
   "fwd_label": "NTM 2026-08~2027-07（横跨 FY2027 后段 + FY2028 前段）",
                                            // 服务器从 report_end 派生并覆盖——判断层不要输出；
-                                           // 前瞻期恒为 NTM 而非财年（见 valuation_service.fwd_window）
+                                           // 前瞻期恒为 NTM 而非财年（见 valuation_prompt.fwd_window）
                                            // 手写 config 时照此格式给一个说明性标签即可
   "seg1": "主分部名", "seg2": "次分部名", "seg1_share": 0.95,
   "semantics_version": 4,                  // v4（2026-09-06）：v3 之上服务器前置注入 FCF 锚表/OI&E 残差/期后 filing 索引
@@ -70,7 +70,7 @@ python valuation\verify_report.py valuation.json reports\NVDA_valuation_2026-07-
 bear \$37-\$87，根因是判断层对连续参数的独立采样叠加"情景倍数×同情景盈利"的
 周期双重计数。v2 改动：
 
-- **一致性校验**（valuation_service）：单参数边界、跨情景排序（g/opm/pe/m1/m2 须
+- **一致性校验**（valuation_checks）：单参数边界、跨情景排序（g/opm/pe/m1/m2 须
   bear<=base<=bull）、反双重计数（盈利收缩>20% 时 pe/m1/m2 >= 0.6×base；扩张>25% 时
   <= 1.4×base；m2 仅真双分部参与，被亏损协议强制 0 的 m1/m2 不参与）、
   margins 谷底 >= 0.4×TTM FCF 利润率；`permanent_impairment=true`
@@ -85,7 +85,7 @@ bear \$37-\$87，根因是判断层对连续参数的独立采样叠加"情景�
 
 ## v3 语义（semantics_version=3，2026-08-14）
 
-- **判断层 PE 锚**（valuation_service 注入）：base 目标 PE 默认锚历史已实现 NTM PE 带
+- **判断层 PE 锚**（valuation_prompt 注入）：base 目标 PE 默认锚历史已实现 NTM PE 带
   近 3 年子窗 P50，偏离 ±15% 须在 rationale.pe 给财报证据；bear/bull 参照 P25/P75 量级。
   engine.pe_band_check 的 base 中枢检查 = 子窗 [P10,P90] ∪ P50±15% 并集，与纪律同口径
 - **pe 下限带证据自适应**：锚窗 P50×1.15<8 的低倍数票，校验下限自动放宽至
@@ -147,7 +147,7 @@ bear \$37-\$87，根因是判断层对连续参数的独立采样叠加"情景�
 
 ## v4 语义（semantics_version=4，2026-09-06）
 
-- **数据前置注入**（valuation_service，只改注入不改引擎计算）：此前 prompt 许诺的
+- **数据前置注入**（valuation_prompt，只改注入不改引擎计算）：此前 prompt 许诺的
   数据服务器有却不给，判断层徒手拼数、引擎事后打旗。v4 起 FACTS 摘要注入：
   1. **年度 FCF 利润率表**（与 engine.hist_fcf_margins 同口径，含峰值/中位与
      实际覆盖财年、缺口逐年点名）——终值 margins 的锚

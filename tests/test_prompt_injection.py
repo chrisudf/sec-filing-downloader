@@ -7,7 +7,7 @@
 import re
 from pathlib import Path
 
-from app.services.valuation_service import _compact_facts, _fwd_meta, _postperiod_filing_index
+from app.services.valuation_prompt import _compact_facts, _fwd_meta, _postperiod_filing_index
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -183,7 +183,7 @@ def test_filing_index_tolerates_junk_rows():
 
 # ---- 带锚注入的三种形态（0008）：有带给锚 / thin 给「无锚」/ 缺席给「无锚+原因」----
 
-from app.services.valuation_service import _band_meta, _trading_range_payload  # noqa: E402
+from app.services.valuation_prompt import _band_meta, _trading_range_payload
 
 
 def test_band_meta_absent_injects_notice_with_reason():

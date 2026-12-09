@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 
 
 def _adr_label(m):
-    """5/9、2/3 这类除不尽的 ADR 比例写成 p/q（与 valuation_service._adr_ratio_label 同规则）。"""
+    """5/9、2/3 这类除不尽的 ADR 比例写成 p/q（与 valuation_adr._adr_ratio_label 同规则）。"""
     f = Fraction(m).limit_denominator(9)
     if f.denominator in (3, 6, 7, 9) and abs(float(f) - m) < 1e-9:
         return f"{f.numerator}/{f.denominator}"

@@ -93,7 +93,7 @@
       band min 5.1→修复后 17.9；反拆股象限旧判据恒真会把重述好的序列再乘 0.1）。
       已接入：`fetch_facts.py` 写入 `facts.pe_band`；`engine.py:pe_band_check`
       输出 `diagnostics.pe_vs_history`（base 中枢=子窗 [P10,P90]∪P50±15%）；
-      判断层 base PE 锚子窗 P50（valuation_service 注入）；交易区间行（摘要 27 行起）。
+      判断层 base PE 锚子窗 P50（valuation_prompt 注入）；交易区间行（摘要 27 行起）。
       `VALUATION_NO_PE_BAND=1` 可关。
 - [x] `pe_band_check` 接 financials 模式（2026-08-14 实装）：financials 情景开通
       warnings/diagnostics 通道，P/TBV 带检查复用同一套逻辑（label 参数化），
@@ -211,7 +211,7 @@ ntm 口径的带子结构性缺最近约 12 个月。滞后本身**无法消除*
 只有 `report_end` 恰好等于财年末时，NTM 才等于一个完整财年。
 
 **已修（2026-08-06）**：`fwd_label` 从判断层输出移到服务器注入
-（`valuation_service.fwd_window()`），prompt 显式给出窗口日期区间与它横跨哪些财年，
+（`valuation_prompt.fwd_window()`），prompt 显式给出窗口日期区间与它横跨哪些财年，
 两个 prompt 的 `g`/`fwd_shares`/`pe` 描述同步改为"对前瞻期"，两个校验器的
 `need` 移除 `fwd_label`。失败模式从构造上消失，不再依赖模型稳定性。
 
