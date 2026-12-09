@@ -7,7 +7,7 @@
 import re
 from pathlib import Path
 
-from app.valuation_service import _compact_facts, _fwd_meta, _postperiod_filing_index
+from app.services.valuation_service import _compact_facts, _fwd_meta, _postperiod_filing_index
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -113,7 +113,7 @@ def test_oie_missing_series_named_explicitly():
 # ---- (d) semantics_version 一致性（grep 级：多处字面量必须一起动）----
 
 def test_semantics_version_literals_consistent():
-    vs = (ROOT / "app" / "valuation_service.py").read_text(encoding="utf-8")
+    vs = (ROOT / "app" / "services" / "valuation_service.py").read_text(encoding="utf-8")
     # cfg 构造点与连续性失效触发器必须同为 standard v4 / financials v3
     # （fin v3 = 跨情景排序 + 亏损协议，2026-09-06 补课）
     assert 'semantics_version=4 if mode == "standard" else 3' in vs
@@ -183,7 +183,7 @@ def test_filing_index_tolerates_junk_rows():
 
 # ---- 带锚注入的三种形态（0008）：有带给锚 / thin 给「无锚」/ 缺席给「无锚+原因」----
 
-from app.valuation_service import _band_meta, _trading_range_payload  # noqa: E402
+from app.services.valuation_service import _band_meta, _trading_range_payload  # noqa: E402
 
 
 def test_band_meta_absent_injects_notice_with_reason():

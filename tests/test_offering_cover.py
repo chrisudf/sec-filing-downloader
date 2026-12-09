@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""424B 封面解析（app/offering_cover.py）。
+"""424B 封面解析（app/services/offering_cover.py）。
 
 样本是 offering-price-study（2026-10-17）缓存的真实封面文本前 12,000 字符，
 覆盖三种价格写法（内联 / 表头在上的表格 / 大宗承销商买入价）、三种前收盘写法
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from app.offering_cover import html_to_text, parse_cover
+from app.services.offering_cover import html_to_text, parse_cover
 
 FIX = Path(__file__).parent / "fixtures" / "offering_covers"
 

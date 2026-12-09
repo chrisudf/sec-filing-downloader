@@ -7,7 +7,7 @@
 
 留什么：每份扫描一个文件，只有 feed_items 用得到的字段（见 _RESULT_KEYS）—— 期权票、notes、
 持仓这些本来就不往手机给的一样都不留。**不按用户存**：用户的名单和价值区不在里面，/feed?days=N
-时拿这个人**现在**的名单和价值区对着每一份重算（见 mobile_service.feed_history）。
+时拿这个人**现在**的名单和价值区对着每一份重算（见 mobile/context.feed_history）。
 
 存在哪：MOBILE_FEED_HISTORY_DIR，默认用户库旁边的 feed-history/（jobs/mobile/feed-history，
 compose 里 jobs 是持久卷）。一份扫描一个 JSON，名单两百只票、每只带几条申报摘要时约 100–300 KB；
@@ -29,8 +29,8 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
-from . import mobile_store as store
-from . import ticker_card_service as tc
+from app.mobile import store
+from app.services import ticker_card_service as tc
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ def _pick(d: dict | None, keys) -> dict:
 
 def slim(scan: dict) -> dict:
     """一份扫描里算动态要用的那一小部分。results 和 extra_results 并成一张
-    （同一个代码两边都有时以主名单的为准，和 mobile_service.Shared 一样）。"""
+    （同一个代码两边都有时以主名单的为准，和 mobile/context.Shared 一样）。"""
     merged: dict[str, dict] = {}
     for key in ("extra_results", "results"):
         for r in scan.get(key) or []:

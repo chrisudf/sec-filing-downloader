@@ -28,10 +28,10 @@ from fastapi import APIRouter
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from . import edgar
-from .adr_cover import cover_text, parse_ads_ratio
+from app.core import edgar
+from app.services.adr_cover import cover_text, parse_ads_ratio
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from valuation.fetch_segments import build_segments  # noqa: E402 —— 同 segments_service 的摆法

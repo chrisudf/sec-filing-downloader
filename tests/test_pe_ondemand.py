@@ -8,8 +8,9 @@ import threading
 
 import pytest
 
-from app import pe_ondemand
-from app import mobile_service as ms
+from app.mobile import api as ms
+from app.mobile import context as ctx
+from app.services import pe_ondemand
 from valuation import pe_rank
 from tests.test_mobile_service import env, _row  # noqa: F401 —— 复用假 scanner / PE 表 / 用户库
 
@@ -96,8 +97,8 @@ def test_ondemand_rows_rank_below_main_and_extra(tmp_path):
         {"ticker": "AAA", "asof": "2026-12-04", "gaap": {"pe": 99.0}},
         {"ticker": "XXX", "asof": "2026-12-04", "gaap": {"pe": 99.0}},
         {"ticker": "NEW", "asof": "2026-12-04", "gaap": {"pe": 30.0}}]}), encoding="utf-8")
-    sh = ms.Shared(scanner_dir=tmp_path, pe_dir=pe)
-    got = {t: ms.valuation(sh.pe, t) for t in ("AAA", "XXX", "NEW")}
+    sh = ctx.Shared(scanner_dir=tmp_path, pe_dir=pe)
+    got = {t: ctx.valuation(sh.pe, t) for t in ("AAA", "XXX", "NEW")}
     assert (got["AAA"]["ttm_pe"], got["XXX"]["ttm_pe"], got["NEW"]["ttm_pe"]) == (10.0, 20.0, 30.0)
     assert got["NEW"]["asof"] == "2026-12-04"
 
@@ -107,7 +108,7 @@ def test_adding_ticker_starts_pe_and_shows_pending(env, ondemand, monkeypatch, t
     h = login("alice")
     gate = threading.Event()
     calls = ondemand
-    pe_dir = ms.pe_rank_service.OUT_DIR
+    pe_dir = ctx.pe_rank_service.OUT_DIR
 
     def fake(batch):            # 假装算完：往现算那份里写一行
         gate.wait(2)
@@ -126,7 +127,7 @@ def test_adding_ticker_starts_pe_and_shows_pending(env, ondemand, monkeypatch, t
     assert rows["IDX"]["pe_pending"] is False                  # 有行但 skip（指数）的也不算
     card = client.get("/api/m/ticker/NEWCO", headers=h).json()
     assert card["valuation"]["pending"] is True
-    assert card["valuation"]["missing"] == ms.PE_COMPUTING
+    assert card["valuation"]["missing"] == ctx.PE_COMPUTING
 
     gate.set()
     assert pe_ondemand.wait_idle()

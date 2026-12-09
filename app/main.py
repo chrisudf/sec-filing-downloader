@@ -11,19 +11,21 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import edgar
+from app.core import edgar
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # 手机推送的轮询：MOBILE_PUSH=1 才起，默认什么都不做（见 app/mobile_push.py）
-    from . import mobile_alerts, mobile_history, mobile_push
+    # 手机推送的轮询：MOBILE_PUSH=1 才起，默认什么都不做（见 app/mobile/push.py）
+    from app.mobile import alerts as mobile_alerts
+    from app.mobile import history as mobile_history
+    from app.mobile import push as mobile_push
     task = mobile_push.start()
     # 盘中提醒（价格提醒、现价进价值区）：MOBILE_PUSH=1 而且 MOBILE_ALERTS=1 才起（见 mobile_alerts）
     alerts = mobile_alerts.start()
     # 动态页的历史：scanner 每次覆盖 latest-*.json，这里每两分钟看一眼、留一份精简的（见 mobile_history）
     history = mobile_history.start()
-    # 财报速看的轮询：MOBILE_EARNINGS=1 才起（见 app/mobile_earnings.py）
-    from . import mobile_earnings
+    # 财报速看的轮询：MOBILE_EARNINGS=1 才起（见 app/mobile/earnings.py）
+    from app.mobile import earnings as mobile_earnings
     earnings_task = mobile_earnings.start()
     try:
         yield
@@ -32,7 +34,7 @@ async def lifespan(_app: FastAPI):
         await mobile_push.stop(task)
         await mobile_alerts.stop(alerts)
         await mobile_history.stop(history)
-        from . import mobile_stream
+        from app.mobile import stream as mobile_stream
         await mobile_stream.hub.stop()
 
 
@@ -117,18 +119,18 @@ async def features():
     return {"valuation": VALUATION_ENABLED, "max_files": edgar.MAX_FILES}
 
 
-from . import financials_service  # noqa: E402 —— 需在静态挂载前注册路由
-from . import segments_service  # noqa: E402
-from . import pe_rank_service  # noqa: E402
-from . import insider_service  # noqa: E402
-from . import offering_service  # noqa: E402
-from . import ticker_card_service  # noqa: E402
-from . import mobile_service  # noqa: E402
-from . import mobile_legal  # noqa: E402
-from . import mobile_earnings  # noqa: E402
+from app.services import financials_service  # noqa: E402 —— 需在静态挂载前注册路由
+from app.services import segments_service  # noqa: E402
+from app.services import pe_rank_service  # noqa: E402
+from app.services import insider_service  # noqa: E402
+from app.services import offering_service  # noqa: E402
+from app.services import ticker_card_service  # noqa: E402
+from app.mobile import api as mobile_api  # noqa: E402
+from app.mobile import legal as mobile_legal  # noqa: E402
+from app.mobile import earnings as mobile_earnings  # noqa: E402
 
 if VALUATION_ENABLED:
-    from . import valuation_service  # noqa: E402
+    from app.services import valuation_service  # noqa: E402
     app.include_router(valuation_service.router)
 app.include_router(financials_service.router)
 app.include_router(segments_service.router)
@@ -136,7 +138,7 @@ app.include_router(pe_rank_service.router)
 app.include_router(insider_service.router)
 app.include_router(offering_service.router)
 app.include_router(ticker_card_service.router)
-app.include_router(mobile_service.router)
+app.include_router(mobile_api.router)
 app.include_router(mobile_legal.router)
 app.include_router(mobile_earnings.router)
 

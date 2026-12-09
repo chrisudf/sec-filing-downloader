@@ -1387,7 +1387,7 @@ patch 在 `dashboard.js` 顶层加了 `function fmtShares(n)`（万股/亿股，
 
 ### 现象
 
-#58/#59 部署后马上手动跑 `deploy/mobile-db-backup.sh`，`python -m app.mobile_store backup` 不退出、
+#58/#59 部署后马上手动跑 `deploy/mobile-db-backup.sh`，`python -m app.mobile.store backup` 不退出、
 不占 CPU，库目录里留着 `mobile.db-journal`。杀掉以后，tokens 表的 `last_used` 列在，但值全是 NULL——
 按新代码，NULL 当 0 处理，**所有已登录的设备下一次请求都会被判闲置过期**。线上当场把 NULL 补成当前时间。
 
@@ -1568,3 +1568,23 @@ Expo 发到安卓的是**数据消息**，要 app 自己（expo-notifications）
 - 校验模型输出时，先列出「写对了但形式不同」的说法（换单位、算差值、换量级），否则校验会把好输出删掉；
   放宽时限定配对范围，别放成什么都能过。
 - 已固化为：`tests/test_earnings_extract.py` 的 `test_summary_*` 和 `test_percentage_point_diffs_do_not_pair_across_lines`。
+
+## 2026-12-09 · 拆包时 try 里的延迟导入留着旧路径，测试几乎抓不到
+
+### 现象
+
+`app/` 拆成 core / services / mobile 三个子包时，`valuation/pe_rank.py` 在函数里
+`from app import mobile_store`（外面包着 try/except，失败只打一行「这次不算额外的票」）。
+如果这行没改，线上每天的 PE 批量表会悄悄不算手机用户加的票，网页和 import 都不报错。
+这次只因为恰好有一个用例走到了这条分支才变红。
+
+### 原因
+
+- 函数体里的 import 只在走到那一行时才执行；包在 try/except 里，失败被当成「数据源暂时不可用」。
+- 跨包引用（valuation/、scripts/ → app/）不在 app/ 里，按 app/ 搜旧名字时容易漏。
+
+### 可复用的规则
+
+- 挪模块之后，全仓库（不只 app/）按旧的点分路径和 `from app import 旧名` 各搜一遍。
+- 已固化为：`tests/test_import_paths.py` 按语法树核对全仓库每一条 `from app...` 导入
+  （含函数里的延迟导入），模块或名字不存在就红。

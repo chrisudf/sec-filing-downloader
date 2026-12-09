@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""财报速看的纯函数（app/earnings_extract.py）：新闻稿转文字、校验模型的回答、和预期比。
+"""财报速看的纯函数（app/services/earnings_extract.py）：新闻稿转文字、校验模型的回答、和预期比。
 
 这里守的是一条线：模型说的数字，原文里找不到就不用；和预期比不了就不比。
 宁可卡片上少一个判定，不要一个错的判定。
 """
 import pytest
 
-from app import earnings_extract as fx
+from app.services import earnings_extract as fx
 
 HTML = """<html><head><title>x</title><style>p{color:red}</style></head><body>
 <p>ACME Corp. today reported revenue for the third quarter of $57.0&nbsp;billion, up 20% from a year ago.

@@ -3,8 +3,8 @@
 临时库；Google 验签和发邮件都换成假的，不联网。"""
 import pytest
 
-from app import mobile_limit
-from app import mobile_store as store
+from app.mobile import limit as mobile_limit
+from app.mobile import store
 from tests.test_mobile_google_email import PW, PW2, _code, fake_google, outbox  # noqa: F401
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
@@ -194,7 +194,7 @@ def test_reset_tells_the_bound_email(env, outbox):
 
 
 def test_notice_failure_does_not_break_the_change(env, outbox, monkeypatch):
-    from app import mobile_mail
+    from app.mobile import mail as mobile_mail
     client, _, _ = env
     h = _register(client)
     _bind(client, h, outbox, "alice@example.com")

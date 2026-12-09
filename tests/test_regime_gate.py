@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from app.valuation_service import PE_REGIMES, _band_meta, _validate_judgment
+from app.services.valuation_service import PE_REGIMES, _band_meta, _validate_judgment
 
 ROOT = Path(__file__).resolve().parent.parent
 _SRC = (ROOT / "valuation" / "engine.py").read_text(encoding="utf-8")

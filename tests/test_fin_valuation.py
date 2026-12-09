@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from app.valuation_service import _validate_judgment
+from app.services.valuation_service import _validate_judgment
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "valuation" / "engine.py"
@@ -161,7 +161,7 @@ def run_fin_engine(tmp_path, cfg, facts, manifest=None):
         (tmp_path / "manifest.csv").write_text(manifest, encoding="utf-8")
         argv.append(str(tmp_path / "manifest.csv"))
     r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       # 子进程 stdout 是中文：显式给 PYTHONIOENCODING（与 app.valuation_service._run
+                       # 子进程 stdout 是中文：显式给 PYTHONIOENCODING（与 app.services.valuation_service._run
                        # 同法），否则 Windows 管道按 cp1252 编码，被测脚本 print 时就 UnicodeEncodeError
                        env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     assert r.returncode == 0, r.stdout + r.stderr
@@ -309,7 +309,7 @@ def test_fin_engine_pe_band_skipped_when_pe_nm(tmp_path):
 # =====================================================================
 
 def test_fin_prev_persistence_writes_file(tmp_path, monkeypatch):
-    import app.valuation_service as vs
+    import app.services.valuation_service as vs
     monkeypatch.setattr(vs, "PREV_DIR", tmp_path / "prev")
     monkeypatch.delenv("VALUATION_NO_CONTINUITY", raising=False)
     cfg = dict(_fin_cfg(), manifest_latest=None)
@@ -321,7 +321,7 @@ def test_fin_prev_persistence_writes_file(tmp_path, monkeypatch):
 
 def test_prev_persistence_gate_blocks_reds(tmp_path, monkeypatch):
     """带病假设冻结成锚会让偏差跨运行复利——gate-clean 判据不因 fin 放行而松动。"""
-    import app.valuation_service as vs
+    import app.services.valuation_service as vs
     monkeypatch.setattr(vs, "PREV_DIR", tmp_path / "prev")
     monkeypatch.delenv("VALUATION_NO_CONTINUITY", raising=False)
     vs._persist_prev_config("TFIN", _fin_cfg(), ["[base] 假设红旗"], "2026-06-30")
@@ -329,7 +329,7 @@ def test_prev_persistence_gate_blocks_reds(tmp_path, monkeypatch):
 
 
 def test_prev_persistence_respects_no_continuity(tmp_path, monkeypatch):
-    import app.valuation_service as vs
+    import app.services.valuation_service as vs
     monkeypatch.setattr(vs, "PREV_DIR", tmp_path / "prev")
     monkeypatch.setenv("VALUATION_NO_CONTINUITY", "1")
     vs._persist_prev_config("TFIN", _fin_cfg(), [], "2026-06-30")
@@ -338,7 +338,7 @@ def test_prev_persistence_respects_no_continuity(tmp_path, monkeypatch):
 
 def test_persistence_gate_is_mode_agnostic():
     """源码级：调用点不许再挂 mode 门禁（防重构时顺手加回去）。"""
-    src = (ROOT / "app" / "valuation_service.py").read_text(encoding="utf-8")
+    src = (ROOT / "app" / "services" / "valuation_service.py").read_text(encoding="utf-8")
     assert "_persist_prev_config(ticker, cfg, reds, latest_report)" in src
     assert 'mode == "standard" and not reds' not in src
 

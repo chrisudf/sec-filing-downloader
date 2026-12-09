@@ -7,7 +7,8 @@ import time
 
 import pytest
 
-from app import mobile_limit, mobile_logo as ml
+from app.mobile import limit as mobile_limit
+from app.mobile import logo as ml
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 Image = pytest.importorskip("PIL.Image")

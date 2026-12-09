@@ -19,14 +19,14 @@ from pathlib import Path
 import httpx
 from fastapi import APIRouter, Query
 
-from . import edgar
-from .common import (FREQ_PATTERN, YEARS_MAX, YEARS_MIN, get_or_fetch,
-                     period_label, validate_ticker)
-from .zh_labels import (AXIS_LABELS, CONC_PARTY_ZH, CONC_TYPE_ZH,
-                        CONC_BENCH_ZH, MAX_MEMBERS, _AGG_RE, _member_base,
-                        _member_label, _party_norm, _zh)
+from app.core import edgar
+from app.core.common import (FREQ_PATTERN, YEARS_MAX, YEARS_MIN, get_or_fetch,
+                             period_label, validate_ticker)
+from app.core.zh_labels import (AXIS_LABELS, CONC_PARTY_ZH, CONC_TYPE_ZH,
+                                CONC_BENCH_ZH, MAX_MEMBERS, _AGG_RE, _member_base,
+                                _member_label, _party_norm, _zh)
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from valuation.fetch_segments import SegmentsError, build_segments  # noqa: E402

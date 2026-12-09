@@ -31,8 +31,8 @@ flowchart TB
     end
     subgraph Server["FastAPI (app/)"]
         M["main.py 路由"]
-        E["edgar.py<br/>EDGAR 客户端"]
-        VS["valuation_service.py<br/>估值任务管道"]
+        E["core/edgar.py<br/>EDGAR 客户端"]
+        VS["services/valuation_service.py<br/>估值任务管道"]
     end
     subgraph VAL["valuation/ 确定性计算层（零 LLM）"]
         FF["fetch_facts.py<br/>XBRL 取数+TTM"]
@@ -71,13 +71,33 @@ flowchart TB
 ```
 sec-filing-downloader/
 ├── app/
-│   ├── main.py                # FastAPI 入口：/api/company、/api/download、静态托管
-│   ├── edgar.py               # SEC EDGAR 客户端：查询、过滤、下载、重命名、打包
-│   ├── valuation_service.py   # 估值任务管道：/api/valuation 提交/轮询/下载
-│   ├── pe_rank_service.py     # Watchlist PE：/api/pe_rank 读最近一份 + 后台刷新
-│   ├── offering_service.py    # 最近定价增发 + ATM：/api/offering/{ticker}，财务图表页顶部一行
-│   ├── offering_cover.py      # 424B 招股书封面解析（发行价/定价日/前收盘/一二级；ATM 额度/续展/修订）
-│   └── atm_sales.py           # 10-Q/10-K 附注 ATM 实际成交（股数/均价，尽力而为）
+│   ├── main.py                # FastAPI 入口：/api/company、/api/download、注册各路由、起后台任务、静态托管
+│   ├── core/                  # 网页和手机都用的底层
+│   │   ├── edgar.py           # SEC EDGAR 客户端：查询、过滤、下载、重命名、打包
+│   │   ├── common.py          # 代码校验、磁盘缓存、并发锁
+│   │   ├── llm.py             # 调大模型（财报速看用；Anthropic / OpenAI / 兼容接口）
+│   │   ├── symbol_dir.py      # Nasdaq 代码目录（SEC 表里没有的 ETF 名字）
+│   │   └── zh_labels.py       # 分部 / 客户名的中文标签
+│   ├── services/              # SEC 取数和解析的功能，网页路由也在这里；手机接口复用它们
+│   │   ├── valuation_service.py   # 估值任务管道：/api/valuation 提交/轮询/下载
+│   │   ├── financials_service.py  # 财务图表：/api/financials
+│   │   ├── segments_service.py    # 分部营收 / 客户集中度：/api/segments
+│   │   ├── insider_service.py     # 内部人交易：/api/insider
+│   │   ├── offering_service.py    # 最近定价增发 + ATM：/api/offering/{ticker}，财务图表页顶部一行
+│   │   ├── offering_cover.py      # 424B 招股书封面解析（发行价/定价日/前收盘/一二级；ATM 额度/续展/修订）
+│   │   ├── atm_sales.py           # 10-Q/10-K 附注 ATM 实际成交（股数/均价，尽力而为）
+│   │   ├── adr_cover.py           # 年报封面 ADS 比例
+│   │   ├── pe_rank_service.py     # Watchlist PE：/api/pe_rank 读最近一份 + 后台刷新
+│   │   ├── pe_ondemand.py         # 手机用户新加的票现算 PE
+│   │   ├── ticker_card_service.py # 单票概况卡：/api/ticker_card
+│   │   └── earnings_extract.py    # 业绩新闻稿转文字、校验模型回答（财报速看）
+│   └── mobile/                # 手机 app（TickerWing）的后端，接口前缀 /api/m，见 docs/mobile-api.md
+│       ├── api.py             # 路由
+│       ├── deps.py            # 登录 / 管理员 / 限流依赖
+│       ├── context.py         # Shared + Ctx：扫描结果 × 用户名单和价值区 -> 每行、动态、个股卡片
+│       ├── store.py           # SQLite：账号、名单、推送、提醒（python -m app.mobile.store 管理命令）
+│       ├── push.py / alerts.py / history.py / earnings.py / stream.py   # 后台轮询和实时报价
+│       └── quotes.py / chart.py / logo.py / f13.py / fcm.py / mail.py / google.py / limit.py / view.py / legal.py
 ├── static/
 │   ├── index.html             # 深色主题单页前端（原生 JS，无构建步骤）
 │   └── watchlist.html/.js     # Watchlist PE 分位页（入口在首页右上角）
@@ -168,7 +188,7 @@ $env:SEC_EMAIL = "you@example.com"                       # 或环境变量（仅
 
 ### `GET /api/ticker_card/{ticker}`
 
-单票页顶部的概况卡（`app/ticker_card_service.py`，2026-11-29）：一行状态 + 估值 / 技术面 / 状态 /
+单票页顶部的概况卡（`app/services/ticker_card_service.py`，2026-11-29）：一行状态 + 估值 / 技术面 / 状态 /
 日程 / 近 7 天 SEC 申报 / 内部人 / 持仓。只读本机文件、不联网，每块带自己的数据日期，缺一块
 只标"没有"：
 

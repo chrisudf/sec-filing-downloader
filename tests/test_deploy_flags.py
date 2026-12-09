@@ -3,7 +3,7 @@
 SEC_MAX_FILES 覆盖下载上限。
 
 开关在 import 期读环境变量，所以每种环境起一个子进程 import——不用 importlib.reload：
-重载 app.edgar 会换出新的 EdgarError 类，后面 `from app.edgar import EdgarError` 的
+重载 app.core.edgar 会换出新的 EdgarError 类，后面 `from app.core.edgar import EdgarError` 的
 测试里 pytest.raises 就接不住了。
 """
 import json
@@ -21,7 +21,7 @@ print(json.dumps({
     "features": asyncio.run(main.features()),
     # 不读 app.routes：新版 FastAPI 把 include_router 包成 _IncludedRouter，没有 path
     "paths": sorted(main.app.openapi()["paths"]),
-    "valuation_imported": "app.valuation_service" in sys.modules,
+    "valuation_imported": "app.services.valuation_service" in sys.modules,
 }))
 """
 

@@ -1,8 +1,8 @@
 # 手机接口（`/api/m/*`）
 
 给手机 app 用的一组接口：每屏一个请求，全部按登录用户取数。代码在
-`app/mobile_service.py`（路由）、`app/mobile_view.py`（按用户的价值区重贴状态，纯函数）、
-`app/mobile_store.py`（用户、token、各自的名单和价值区，SQLite）。
+`app/mobile/api.py`（路由）、`app/mobile/view.py`（按用户的价值区重贴状态，纯函数）、
+`app/mobile/store.py`（用户、token、各自的名单和价值区，SQLite）。
 
 除最后两个财务接口外，只读 scanner 和 PE 批量表已经落盘的文件，不联网。
 
@@ -98,19 +98,19 @@
 **给别人用**：发一个邀请码，对方在 app 里用邀请码注册、自己设用户名和密码，之后用密码登录。
 
 ```bash
-python -m app.mobile_store add-user alice --owner   # 打印一次 token，之后查不回来
-python -m app.mobile_store new-token alice          # 再发一个
-python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
-python -m app.mobile_store set-password alice       # 给命令行建的用户设密码（从终端读，不回显）
-python -m app.mobile_store add-invite 给朋友      # 发一个邀请码：一次性，30 天内有效
-python -m app.mobile_store add-invite --permanent 给家人   # 永久有效（仍然只能注册一个账号）
-python -m app.mobile_store make-permanent ID      # 没用过的码改成永久；make-expiring 改回 30 天（ID 见 list-invites）
-python -m app.mobile_store list-invites
-python -m app.mobile_store list-users
-python -m app.mobile_store backup /app/jobs/backup-tmp/x.db   # 在线备份 + 完整性检查
+python -m app.mobile.store add-user alice --owner   # 打印一次 token，之后查不回来
+python -m app.mobile.store new-token alice          # 再发一个
+python -m app.mobile.store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
+python -m app.mobile.store set-password alice       # 给命令行建的用户设密码（从终端读，不回显）
+python -m app.mobile.store add-invite 给朋友      # 发一个邀请码：一次性，30 天内有效
+python -m app.mobile.store add-invite --permanent 给家人   # 永久有效（仍然只能注册一个账号）
+python -m app.mobile.store make-permanent ID      # 没用过的码改成永久；make-expiring 改回 30 天（ID 见 list-invites）
+python -m app.mobile.store list-invites
+python -m app.mobile.store list-users
+python -m app.mobile.store backup /app/jobs/backup-tmp/x.db   # 在线备份 + 完整性检查
 ```
 
-（容器里就是 `docker compose exec sec-downloader python -m app.mobile_store ...`。）
+（容器里就是 `docker compose exec sec-downloader python -m app.mobile.store ...`。）
 
 规则：
 
@@ -142,7 +142,7 @@ Google 登录只是换一种进门方式，第一次用 Google 登录的新人�
 
 ### Google 登录
 
-app 用原生 Google 登录拿到 ID token 交给服务器，`app/mobile_google.py` 用 Google 的公钥验签名、
+app 用原生 Google 登录拿到 ID token 交给服务器，`app/mobile/google.py` 用 Google 的公钥验签名、
 过期、签发方，`aud` 必须在 `MOBILE_GOOGLE_CLIENT_IDS` 里。通过后认 `sub`（Google 账号编号）；
 `email` 只在 Google 说验证过时才用。对应到人的顺序：绑过这个 `sub` 的人 → 没绑过但邮箱和某人
 **验证过**的邮箱相同（两边都验证过，当成本人，顺手绑上）→ 都没有就要邀请码开号（不设密码，
@@ -154,7 +154,7 @@ Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号 / 换绑�
 邮箱要先发 6 位验证码（30 分钟有效，错 5 次作废，一分钟内不重发）填对了才生效，一个邮箱只能绑
 一个人。忘记密码时填用户名或邮箱，服务器给绑定的邮箱发重置码（和管理员生成的是同一种码、同样
 15 分钟有效），之后照旧走 `/auth/reset`。找不到人、没绑邮箱、发信失败，回应都一样，不让人试出谁有
-账号。发信走 Resend（`app/mobile_mail.py`），没配 key 时这几个接口回 503，app 里显示未开通，
+账号。发信走 Resend（`app/mobile/mail.py`），没配 key 时这几个接口回 503，app 里显示未开通，
 管理员重置码照常能用。
 
 ### 敏感操作要再确认一次
@@ -205,12 +205,12 @@ app 要把本机重新登记一次（再调一次 `PUT /me/devices`）。每台�
 - 没确认过或过期了：403 + `code: "reauth_required"`。app 弹输密码的框 → `/me/reauth` → 重试。
 - 只认确认的那一个 token，别的设备各确认各的。
 - 既没密码也没绑 Google 的管理员（命令行建的号）没有东西可以确认，放行。这种号只靠 token 保护，
-  **建议给管理员设个密码**（`python -m app.mobile_store set-password 名字`），这道关才生效。
+  **建议给管理员设个密码**（`python -m app.mobile.store set-password 名字`），这道关才生效。
 
-停用和恢复也可以在服务器上用命令行做：`python -m app.mobile_store disable-user 名字` /
+停用和恢复也可以在服务器上用命令行做：`python -m app.mobile.store disable-user 名字` /
 `enable-user 名字`（管理员互相停用不了，要停用管理员只能走这里）。
 
-备份：`python -m app.mobile_store backup 路径` 在线备份一份（服务照跑）并做完整性检查；droplet 上
+备份：`python -m app.mobile.store backup 路径` 在线备份一份（服务照跑）并做完整性检查；droplet 上
 每天怎么跑见 README「部署到 droplet」。
 
 库文件默认在 `jobs/mobile/mobile.db`（compose 里 `jobs` 是持久卷），可以用环境变量 `MOBILE_DB` 改。
@@ -309,7 +309,7 @@ GET /api/m/feed?days=14
 手机接口读的时候把两份并起来（`mobile_service.merge_pe`，同一个代码以主表为准）。
 `--no-extras` 关掉；`--tickers` 的手工跑法不带。ETF 在这份里是一条「取不到」的说明。
 PE 每个交易日收盘后更新一次。新加的票不用等：取名单、改名单、看自己名单里的个股卡片时，
-表里（主表 + extra + 现算那份）还没有的票立刻排进后台现算（`app/pe_ondemand.py`：后台线程一次
+表里（主表 + extra + 现算那份）还没有的票立刻排进后台现算（`app/services/pe_ondemand.py`：后台线程一次
 起一个 `pe_rank.py --ondemand A,B` 子进程，每只约 5–10 秒），结果并进
 `reports/pe_rank/pe_rank_ondemand.json`（每行自带日期，留 7 天；优先级排在主表和 extra 之后，
 第二天的定时任务会把这些票算进 extra）。算的时候自选行带 `pe_pending: true`、卡片的
@@ -319,7 +319,7 @@ PE 每个交易日收盘后更新一次。新加的票不用等：取名单、�
 
 ## 实时报价
 
-代码在 `app/mobile_quotes.py`。自选页在前台时每 15 秒来取一次，休市时 5 分钟一次，app 切到后台就停。
+代码在 `app/mobile/quotes.py`。自选页在前台时每 15 秒来取一次，休市时 5 分钟一次，app 切到后台就停。
 扫描结果一天只有几份，这个接口让价格、涨跌和价值区的位置跟着行情走；状态标签、PE、财报日还是扫描里的。
 
 - 数据源是 Yahoo 的图表接口（不用 cookie）。一只票取两份：1 分钟线（现价、盘前盘后、时段，缓存 15 秒）
@@ -341,7 +341,7 @@ Yahoo 这个接口不是正式开放的，条款只允许个人使用。自己�
 
 ## 推送报价
 
-代码在 `app/mobile_stream.py`（协议写在文件头）。上面那个接口最快 15 秒一跳；这个是 WebSocket，
+代码在 `app/mobile/stream.py`（协议写在文件头）。上面那个接口最快 15 秒一跳；这个是 WebSocket，
 有成交就推，每台手机每秒最多收一次、只收这一秒里变了的票。app 在自选页时连上，离开页面或切到
 后台就断；连不上或被断开就退回上面的 15 秒轮询。
 
@@ -374,7 +374,7 @@ Yahoo 这个接口不是正式开放的，条款只允许个人使用。自己�
 
 ## 标的图标
 
-代码在 `app/mobile_logo.py`。app 不直接去图标站取，都找这个接口要：
+代码在 `app/mobile/logo.py`。app 不直接去图标站取，都找这个接口要：
 
 - 上游只看得到服务器在取哪些代码，看不出是哪台手机、谁的名单。
 - 上游的图不整齐（有的带底色，有的透明底，白色标志放白底上看不见）。这里统一整理成
@@ -393,13 +393,13 @@ Yahoo 这个接口不是正式开放的，条款只允许个人使用。自己�
 
 ## 13F 大佬动向
 
-代码在 `app/mobile_13f.py`，管理人名单在 `app/f13_managers.json`（照 Dataroma 跟踪的那批人整理，
+代码在 `app/mobile/f13.py`，管理人名单在 `app/mobile/f13_managers.json`（照 Dataroma 跟踪的那批人整理，
 另补了 5 家成长 / 科技向的：Duquesne（Druckenmiller）、Coatue、Altimeter、D1、Whale Rock；
 CIK 逐个在 EDGAR 核对过；Scion 2025 年起不再申报，没放进来。量化和多策略（Citadel、
 Millennium、Renaissance、Two Sigma）以及 Soros 这类换手快、对冲多的不放：季末快照里的加减
 多半是噪声）。分两半：
 
-- **批量**：`python -m app.mobile_13f`，每天跑一次。逐家取 SEC 的 13F-HR（当前季和上一季），
+- **批量**：`python -m app.mobile.f13`，每天跑一次。逐家取 SEC 的 13F-HR（当前季和上一季），
   CUSIP 经 OpenFIGI 换成代码，写 `reports/f13/latest.json`。申报按 accession 缓存在
   `jobs/f13/filings/`，CUSIP 映射缓存在 `jobs/f13/cusip_map.json`，所以平常一天只是每家一个
   submissions 请求。**头一次**要映射两千多个 CUSIP：不带 key 约 10–20 分钟（OpenFIGI 每分钟
@@ -465,14 +465,14 @@ Dataroma 的，那边只给自己看；这里是多用户 app，不转发别人�
 当晚交的第二天就进来）：
 
 ```
-0 12 * * * cd /opt/sec-filing-downloader/deploy && docker compose exec -T sec-downloader python -m app.mobile_13f >> /root/logs/sec-13f.log 2>&1
+0 12 * * * cd /opt/sec-filing-downloader/deploy && docker compose exec -T sec-downloader python -m app.mobile.f13 >> /root/logs/sec-13f.log 2>&1
 ```
 
 ## 财报速看
 
 公司的业绩新闻稿一到 SEC，就取下来让大模型读，抽出各项数字和要点，和事先存好的一致预期比，
-推到手机、放进个股页和动态页。代码在 `app/mobile_earnings.py`（盯、取、存、推）、
-`app/earnings_extract.py`（提示词、校验、判定，纯函数）、`app/llm.py`（调哪家模型）。
+推到手机、放进个股页和动态页。代码在 `app/mobile/earnings.py`（盯、取、存、推）、
+`app/services/earnings_extract.py`（提示词、校验、判定，纯函数）、`app/core/llm.py`（调哪家模型）。
 
 **默认不启动**，`MOBILE_EARNINGS=1` 才在服务启动时起轮询（和推送一样只支持单进程部署）。
 不开时接口照常在，只是没有内容。
@@ -561,7 +561,7 @@ Dataroma 的，那边只给自己看；这里是多用户 app，不转发别人�
 
 ### 用哪家模型
 
-`app/llm.py` 一个入口，三种接法，换一家只改环境变量：
+`app/core/llm.py` 一个入口，三种接法，换一家只改环境变量：
 
 | `LLM_PROVIDER` | 是什么 | 必填 |
 |---|---|---|
@@ -601,8 +601,8 @@ LLM_MODEL=<模型名>
 配好以后先确认是通的（各调一次模型）：
 
 ```
-docker compose exec sec-downloader python -m app.llm                   # 只问模型一句
-docker compose exec sec-downloader python -m app.mobile_earnings NVDA  # 跑一只票最近一份，打印结果
+docker compose exec sec-downloader python -m app.core.llm                   # 只问模型一句
+docker compose exec sec-downloader python -m app.mobile.earnings NVDA  # 跑一只票最近一份，打印结果
 ```
 
 或者在 app 的管理页点「跑一遍」（`POST /api/m/admin/earnings/run`）。
@@ -624,7 +624,7 @@ docker compose exec sec-downloader python -m app.mobile_earnings NVDA  # 跑一�
 
 ## 推送
 
-代码在 `app/mobile_push.py`。**默认不启动**，`MOBILE_PUSH=1` 才在服务启动时起一个轮询
+代码在 `app/mobile/push.py`。**默认不启动**，`MOBILE_PUSH=1` 才在服务启动时起一个轮询
 （每分钟一轮）。只支持单进程部署，多个 worker 会各推一遍。
 
 每来一份新扫描，按用户比出新发生的事，**一个用户一份扫描只推一条**：一件事时标题是代码、
@@ -660,7 +660,7 @@ docker compose exec sec-downloader python -m app.mobile_earnings NVDA  # 跑一�
 
 ### 盘中提醒：价格提醒和现价进价值区
 
-代码在 `app/mobile_alerts.py`。扫描一天只有开盘、尾盘两份，这两样等不了，所以服务器自己盘中取
+代码在 `app/mobile/alerts.py`。扫描一天只有开盘、尾盘两份，这两样等不了，所以服务器自己盘中取
 报价来比。**默认不启动**：`MOBILE_PUSH=1` 而且 `MOBILE_ALERTS=1` 才起（发送、回执都用上面那一套）。
 没开时接口照常能增删提醒，`GET /me/alerts` 回 `server_enabled: false`、`GET /me/notify` 回
 `alerts_enabled: false`，app 据此提示「服务器没开，不会响」。同样只支持单进程部署。
@@ -706,7 +706,7 @@ Note 15 实测；开了自启动、省电不限制、在最近任务里锁住都
 
 所以安卓设备登记时报了 Firebase 设备号（新版 app 带 `fcm` 字段），服务器又配了服务账号密钥
 （`FCM_SERVICE_ACCOUNT`）时，改成直接调 Firebase 发**通知消息**：由 app 里的 Firebase 库
-直接弹出来，不用等 app 的界面和 JS 起来（进程被系统回收了也行，模拟器实测）。代码在 `app/mobile_fcm.py`。
+直接弹出来，不用等 app 的界面和 JS 起来（进程被系统回收了也行，模拟器实测）。代码在 `app/mobile/fcm.py`。
 
 - 一律高优先级，发到 app 建的 `alerts` 渠道（高重要性，会弹横幅）。
 - Firebase 说设备号失效（`UNREGISTERED`）就清掉这一列，这台设备回到只走 Expo；
@@ -721,7 +721,7 @@ Note 15 实测；开了自启动、省电不限制、在最近任务里锁住都
 
 ## 介绍页、隐私政策和删除账号说明
 
-代码在 `app/mobile_legal.py`，三个静态页面，不用登录：
+代码在 `app/mobile/legal.py`，三个静态页面，不用登录：
 
 | 路径 | 用在哪 |
 |---|---|
@@ -741,7 +741,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 
 ## 限流
 
-超了回 429 和要等几秒。代码在 `app/mobile_limit.py`。
+超了回 429 和要等几秒。代码在 `app/mobile/limit.py`。
 
 | 档 | 按什么数 | 上限 | 管哪些请求 |
 |---|---|---|---|
@@ -792,7 +792,7 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 | `LLM_MODEL` | anthropic 是 `claude-opus-5-5`，另两种必填 | 模型名 |
 | `LLM_API_KEY` | 空 | key；不设时 anthropic 读 `ANTHROPIC_API_KEY`、openai 读 `OPENAI_API_KEY`。放 `.env`，不进仓库 |
 | `LLM_BASE_URL` | 空 | 接口地址，`compatible` 必填 |
-| `LLM_EFFORT` / `LLM_JSON_MODE` / `LLM_MAX_TOKENS` / `LLM_TIMEOUT` | 见 `app/llm.py` 开头 | 思考力度、怎么要 JSON、回答上限、超时（秒，默认 180） |
+| `LLM_EFFORT` / `LLM_JSON_MODE` / `LLM_MAX_TOKENS` / `LLM_TIMEOUT` | 见 `app/core/llm.py` 开头 | 思考力度、怎么要 JSON、回答上限、超时（秒，默认 180） |
 | `LLM_FALLBACK_PROVIDER` / `_MODEL` / `_API_KEY` / `_BASE_URL` | 空 | 后备模型：首选没成功时换它再试一次 |
 | `OPENFIGI_API_KEY` | 空 | 13F 批量把 CUSIP 换成代码时用。不设也能跑，只是头一次慢（见「13F 大佬动向」） |
 

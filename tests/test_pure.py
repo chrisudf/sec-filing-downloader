@@ -35,8 +35,8 @@ def approx(name, actual, expected, tol=1e-9):
         PASSES.append(name)
 
 
-# ---- extract _add_months + fwd_window verbatim from app/valuation_service.py
-vs_src = (WT / "app" / "valuation_service.py").read_text(encoding="utf-8")
+# ---- extract _add_months + fwd_window verbatim from app/services/valuation_service.py
+vs_src = (WT / "app" / "services" / "valuation_service.py").read_text(encoding="utf-8")
 tree = ast.parse(vs_src)
 segs = [ast.get_source_segment(vs_src, node) for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in ("_add_months", "fwd_window")]
@@ -509,7 +509,7 @@ with tempfile.TemporaryDirectory() as _td:
 # 静默回归——披露没了不会有任何用例变红，只会让报告重新开始说谎。
 # =====================================================================
 _DISCLOSE = (
-    (("app", "valuation_service.py"), "判断层 prompt 注入 band_meta"),
+    (("app", "services", "valuation_service.py"), "判断层 prompt 注入 band_meta"),
     (("valuation", "engine.py"), "engine stdout / trading_range JSON"),
     (("valuation", "build_report.py"), "Excel 摘要交易区间块"),
     (("static", "index.html"), "前端一行摘要"),

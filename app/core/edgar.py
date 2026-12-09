@@ -62,7 +62,7 @@ def contact_email() -> str:
     读取顺序：环境变量 SEC_EMAIL → 项目根目录 .sec_email 文件（gitignore）。"""
     email = os.environ.get("SEC_EMAIL", "").strip()
     if not email:
-        f = Path(__file__).resolve().parent.parent / ".sec_email"
+        f = Path(__file__).resolve().parents[2] / ".sec_email"
         if f.exists():
             email = f.read_text(encoding="utf-8").strip()
     if "@" not in email:

@@ -2,10 +2,11 @@
 """手机用户自己加的、默认名单以外的票：PE 单独算一份、卡片上也有申报和内部人买入。"""
 import json
 
-from app import mobile_service as ms
-from app import mobile_store as store
-from app import pe_rank_service as ps
-from app import ticker_card_service as tc
+from app.mobile import api as ms
+from app.mobile import context as ctx
+from app.mobile import store
+from app.services import pe_rank_service as ps
+from app.services import ticker_card_service as tc
 from tests.test_mobile_service import _row, env  # noqa: F401 —— fixture
 from valuation import pe_rank as pr
 
@@ -131,14 +132,14 @@ def test_merge_pe():
     main = {"asof": "2026-12-01", "rows": [{"ticker": "AAA", "gaap": {"pe": 30.0}}]}
     extra = {"asof": "2026-12-03", "rows": [{"ticker": "PLTR", "gaap": {"pe": 200.0}},
                                             {"ticker": "AAA", "gaap": {"pe": 1.0}}]}
-    merged = ms.merge_pe(main, extra)
+    merged = ctx.merge_pe(main, extra)
     assert [r["ticker"] for r in merged["rows"]] == ["AAA", "PLTR"]
     assert merged["rows"][0]["gaap"]["pe"] == 30.0                           # 两边都有：主表为准
     assert merged["asof"] == "2026-12-01" and merged["rows"][1]["asof"] == "2026-12-03"
     assert main["rows"] == [{"ticker": "AAA", "gaap": {"pe": 30.0}}]         # 没改原来那份
 
-    assert ms.merge_pe(main, None) is main and ms.merge_pe(None, None) is None
-    only = ms.merge_pe(None, extra)
+    assert ctx.merge_pe(main, None) is main and ctx.merge_pe(None, None) is None
+    only = ctx.merge_pe(None, extra)
     assert only["asof"] == "2026-12-03" and len(only["rows"]) == 2
     # 并进来的行用自己的日期
     assert tc.valuation_from(merged, "PLTR")["asof"] == "2026-12-03"
@@ -185,7 +186,7 @@ def test_added_ticker_gets_pe_once_the_extra_table_exists(env):
 
     # 还没算过：一句手机用户看得懂的话，不提「watchlist PE 表」
     card = client.get("/api/m/ticker/PLTR", headers=h).json()
-    assert card["valuation"]["missing"] == ms.PE_NOT_YET
+    assert card["valuation"]["missing"] == ctx.PE_NOT_YET
     assert "watchlist" not in card["valuation"]["missing"]
     assert _row(client.get("/api/m/me/watchlist", headers=h).json(), "PLTR")["pe"] is None
     # 网页那边的卡片用的还是原来那句

@@ -5,7 +5,9 @@ import time
 
 import pytest
 
-from app import edgar, mobile_service, symbol_dir
+from app.core import edgar
+from app.core import symbol_dir
+from app.mobile import context
 
 NASDAQ = """Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares
 QQQ|Invesco QQQ Trust, Series 1|G|N|N|40|Y|N
@@ -43,9 +45,9 @@ def test_lookup_accepts_dash_class_shares(table):
 
 def test_company_name_prefers_sec_then_falls_back(table, monkeypatch):
     monkeypatch.setitem(edgar._ticker_cache, "map", {"NVDA": {"title": "NVIDIA CORP"}})
-    assert mobile_service.company_name("NVDA") == "NVIDIA CORP"                 # SEC 优先
-    assert mobile_service.company_name("QQQ") == "Invesco QQQ Trust, Series 1"  # ETF 用目录补
-    assert mobile_service.company_name("ZZZZ") is None
+    assert context.company_name("NVDA") == "NVIDIA CORP"                 # SEC 优先
+    assert context.company_name("QQQ") == "Invesco QQQ Trust, Series 1"  # ETF 用目录补
+    assert context.company_name("ZZZZ") is None
 
 
 def test_ensure_failure_is_quiet_and_backs_off(monkeypatch):

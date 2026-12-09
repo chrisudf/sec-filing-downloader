@@ -18,11 +18,11 @@ from pathlib import Path
 import httpx
 from fastapi import APIRouter, Query
 
-from . import edgar
-from .common import (FREQ_PATTERN, YEARS_MAX, YEARS_MIN, get_or_fetch,
-                     period_label, validate_ticker)
+from app.core import edgar
+from app.core.common import (FREQ_PATTERN, YEARS_MAX, YEARS_MIN, get_or_fetch,
+                             period_label, validate_ticker)
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from valuation.fetch_facts import FactsError, build_facts  # noqa: E402

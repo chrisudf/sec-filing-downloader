@@ -41,7 +41,7 @@ import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import mobile_quotes
+from app.mobile import quotes as mobile_quotes
 
 log = logging.getLogger(__name__)
 

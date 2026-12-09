@@ -15,9 +15,9 @@ from pathlib import Path
 
 import pytest
 
-from app.valuation_service import (SOTP_SEG1_CAP, _check_seg1_share,
-                                   _seg_label, _segment_facts, _segment_lines,
-                                   _validate_judgment)
+from app.services.valuation_service import (SOTP_SEG1_CAP, _check_seg1_share,
+                                            _seg_label, _segment_facts, _segment_lines,
+                                            _validate_judgment)
 
 # ---- 按 test_valuation_guards 的手法从 engine.py 逐字抽纯函数（engine 是模块级
 # 脚本，import 即执行）。seg_share_crosscheck 用到模块级常量 SOTP_SEG1_CAP，

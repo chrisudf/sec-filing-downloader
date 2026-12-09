@@ -7,7 +7,7 @@
 
 票单默认读同级目录 ../watchlist-scanner/watchlist.toml；kind=etf/index 跳过（SEC 无 EPS）。
 结果写 reports/pe_rank/pe_rank_YYYY-MM-DD.{md,csv,json}（reports/ 已 gitignore），同时打印到终端；
-json 供网页 /watchlist.html 读（app/pe_rank_service.py），原子写入。--tickers 的部分表写
+json 供网页 /watchlist.html 读（app/services/pe_rank_service.py），原子写入。--tickers 的部分表写
 pe_rank_YYYY-MM-DD-manual.*，网页不读，也不会覆盖当天的整表。
 节奏：美股每个交易日收盘后跑一次（scripts/pe_rank_daily.ps1）。分母一季度才跳一次，但分子是
 日收盘，当前 PE 和分位天天在动；按周跑的话急跌时分位最多落后 5 个交易日。
@@ -78,7 +78,7 @@ sys.path.insert(0, str(ROOT))
 import pe_band as pb  # noqa: E402
 import foreign_band as fb  # noqa: E402
 from ref_table import fetch_consensus, fy_labels, one_time_warning  # noqa: E402
-from app.edgar import contact_email  # noqa: E402
+from app.core.edgar import contact_email  # noqa: E402
 
 DEFAULT_WATCHLIST = ROOT.parent / "watchlist-scanner" / "watchlist.toml"
 OUT_DIR = ROOT / "reports" / "pe_rank"
@@ -957,7 +957,7 @@ def extra_tickers(known, limit=EXTRA_MAX):
     这些票的结果单独写一个文件（extra_stem），不进主表：主表是网页 /watchlist.html
     那张，别人加的票不该出现在上面。读不到名单不能拖垮主表，所以整段兜住。"""
     try:
-        from app import mobile_store
+        from app.mobile import store as mobile_store
         if not mobile_store.db_path().exists():
             return []
         have = {str(t).upper() for t in known}
@@ -1014,7 +1014,7 @@ def _quote_type(t):
 
 def run_ondemand(tickers, out, email, watchlist=DEFAULT_WATCHLIST):
     """手机用户刚加进名单、表里还没有的票：只算这几只，并进 ONDEMAND_FILE。
-    由 app/pe_ondemand.py 起子进程调用（--ondemand A,B），不写 md/csv、不碰主表和 extra。
+    由 app/services/pe_ondemand.py 起子进程调用（--ondemand A,B），不写 md/csv、不碰主表和 extra。
     有票取数失败时返回非 0（算出来的照样写），让调用方冷却后重试。"""
     rows, failed = [], []
     # kind 从票单查（标了 etf/index 的直接 skip，不去 SEC 白跑），查不到当 stock
@@ -1081,7 +1081,7 @@ def main():
     total = len(tickers) + len(extras)
     rows = []
     for i, (t, kind) in enumerate(tickers, 1):
-        # 「[i/n] 票」是 app/pe_rank_service.py 解析进度的格式，改这里要同步改那边
+        # 「[i/n] 票」是 app/services/pe_rank_service.py 解析进度的格式，改这里要同步改那边
         print(f"[{i}/{total}] {t}", file=sys.stderr, flush=True)
         rows.append(collect(t, kind, email))
 

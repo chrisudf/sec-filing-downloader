@@ -8,11 +8,11 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from app import edgar
-from app import mobile_store as store
-from app import mobile_view as mv
-from app import pe_rank_service
-from app import ticker_card_service as tc
+from app.core import edgar
+from app.mobile import store
+from app.mobile import view as mv
+from app.services import pe_rank_service
+from app.services import ticker_card_service as tc
 
 SECRET = "不该出现在手机接口里"      # 塞进 scanner 结果里不该透出的字段
 
@@ -77,15 +77,15 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(pe_rank_service, "OUT_DIR", pe)
     monkeypatch.setenv("MOBILE_DB", str(tmp_path / "m.db"))
     monkeypatch.delenv("MOBILE_PUBLIC_DEFAULT_ZONES", raising=False)
-    from app import mobile_limit
+    from app.mobile import limit as mobile_limit
     mobile_limit.limiter.reset()        # 限流计数在进程内存里，别让上一个用例的请求算到这个头上
     monkeypatch.delenv("MOBILE_TRUST_PROXY", raising=False)
     # 公司名来自 SEC 的代码表：测试里一律不联网，表给一份假的
 
     async def no_network():
         return None
-    from app import mobile_service
-    monkeypatch.setattr(mobile_service, "_ensure_names", no_network)
+    from app.mobile import api as mobile_service
+    monkeypatch.setattr(mobile_service, "ensure_names", no_network)
     monkeypatch.setitem(edgar._ticker_cache, "map", {
         "AAA": {"cik_str": 1, "ticker": "AAA", "title": "Triple A Corp"},
         "BRK-B": {"cik_str": 2, "ticker": "BRK-B", "title": "BERKSHIRE HATHAWAY INC"}})
@@ -550,13 +550,14 @@ def test_mobile_default_list_replaces_toml_for_default_followers(env, monkeypatc
 
 
 def test_mobile_default_list_is_capped(env, monkeypatch, caplog):
-    from app import mobile_service as ms
+    from app.mobile import api as ms
+    from app.mobile import context as ctx
     monkeypatch.setenv("MOBILE_DEFAULT_TICKERS", ",".join(f"Q{chr(65 + i // 26)}{chr(65 + i % 26)}"
-                                                   for i in range(ms.MOBILE_DEFAULT_MAX + 5)))
-    out = ms._mobile_default_tickers()
-    assert len(out) == ms.MOBILE_DEFAULT_MAX and out[0] == "QAA"
+                                                   for i in range(ctx.MOBILE_DEFAULT_MAX + 5)))
+    out = ctx.mobile_default_tickers()
+    assert len(out) == ctx.MOBILE_DEFAULT_MAX and out[0] == "QAA"
     assert "只用前" in caplog.text
-    assert ms.MOBILE_DEFAULT_MAX <= ms.SCAN_TICKERS_MAX - 100      # 给个人自选留够名额
+    assert ctx.MOBILE_DEFAULT_MAX <= ms.SCAN_TICKERS_MAX - 100      # 给个人自选留够名额
 
 
 def test_scan_tickers_include_mobile_defaults_scanner_lacks(env, monkeypatch):

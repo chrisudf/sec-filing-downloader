@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from app.valuation_service import _compact_facts, _prev_core, _validate_judgment
+from app.services.valuation_service import _compact_facts, _prev_core, _validate_judgment
 from tests.test_note_global_warnings import _std_cfg, _std_facts
 from tests.test_prompt_contract import _mk
 from valuation.fetch_facts import SPEC
@@ -493,7 +493,7 @@ def _nm_facts(**over):
 
 def test_nonmarketable_cost_matches_goog_initial_cost():
     """GOOG 10-Q 2026-06-30：124,259 − 85,732 + 9,115 = 47,642 = 附注「Total initial cost」。"""
-    from app.valuation_service import _nonmarketable_cost
+    from app.services.valuation_service import _nonmarketable_cost
     nb = _nonmarketable_cost(_nm_facts())
     assert nb["cost"] == pytest.approx(47642.0) and nb["end"] == "2026-06-30"
     assert "= 47,642M" in _compact_facts(_nm_facts())
@@ -502,7 +502,7 @@ def test_nonmarketable_cost_matches_goog_initial_cost():
 def test_nonmarketable_cost_takes_larger_of_down_and_impairment():
     """下调与减值可能互相包含（GOOG 的下调行 including impairments）：取较大值不相加，
     宁可成本推低多扣点税，也不把同一笔减值加两次。"""
-    from app.valuation_service import _nonmarketable_cost
+    from app.services.valuation_service import _nonmarketable_cost
     nb = _nonmarketable_cost(_nm_facts(inv_nonmarketable_impair_cum_instant={"2026-06-30": 3000e6}))
     assert nb["down"] == pytest.approx(9115.0) and nb["cost"] == pytest.approx(47642.0)
 
@@ -513,7 +513,7 @@ def test_nonmarketable_cost_takes_larger_of_down_and_impairment():
     {"inv_nonmarketable_up_cum_instant": {"2026-06-30": 200000e6}},   # 推出负成本
 ])
 def test_nonmarketable_cost_not_derived_when_unsafe(over):
-    from app.valuation_service import _nonmarketable_cost
+    from app.services.valuation_service import _nonmarketable_cost
     assert _nonmarketable_cost(_nm_facts(**over)) is None
     assert "非上市股权成本" not in _compact_facts(_nm_facts(**over))
 

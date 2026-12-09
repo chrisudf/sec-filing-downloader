@@ -43,7 +43,7 @@ def _run_compare(tmp_path, old, new):
     pn.write_text(json.dumps(new), encoding="utf-8")
     r = subprocess.run([sys.executable, str(COMPARE), str(po), str(pn)],
                        capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       # 子进程 stdout 是中文：显式给 PYTHONIOENCODING（与 app.valuation_service._run
+                       # 子进程 stdout 是中文：显式给 PYTHONIOENCODING（与 app.services.valuation_service._run
                        # 同法），否则 Windows 管道按 cp1252 编码，被测脚本 print 时就 UnicodeEncodeError
                        env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     assert r.returncode == 0, r.stdout + r.stderr

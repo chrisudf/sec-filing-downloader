@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""app/llm.py：读配置、读模型的回答、几家之间怎么换。
+"""app/core/llm.py：读配置、读模型的回答、几家之间怎么换。
 
 后半截用真的 anthropic / openai SDK 对着本机起的一个假服务发请求（不出本机、不要 key）：
 看 SDK 实际发出去的请求体是不是我们以为的那样，以及各种失败落到哪句话上。没装 SDK 的环境跳过。
@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from app import llm
+from app.core import llm
 
 SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}},
           "required": ["answer"], "additionalProperties": False}

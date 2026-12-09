@@ -4,8 +4,8 @@ import sqlite3
 
 import pytest
 
-from app import mobile_limit
-from app import mobile_store as store
+from app.mobile import limit as mobile_limit
+from app.mobile import store
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 PW = "correct horse battery"

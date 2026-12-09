@@ -2,8 +2,10 @@
 """手机财务接口：登录、参数校验、字段裁剪。取数全部打桩，不联网。"""
 import pytest
 
-from app import edgar, financials_service, segments_service
-from app import mobile_service as ms
+from app.core import edgar
+from app.mobile import api as ms
+from app.services import financials_service
+from app.services import segments_service
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 WEB = {
@@ -186,7 +188,7 @@ def test_insider_is_a_table_without_price_series(stub, monkeypatch):
     async def load(ticker, years, email):
         calls.append((ticker, years, email))
         return INSIDER
-    from app import insider_service
+    from app.services import insider_service
     monkeypatch.setattr(insider_service, "_load", load)
     assert client.get("/api/m/insider/ABC").status_code == 401 and calls == []
     d = client.get("/api/m/insider/abc", headers=h).json()
@@ -270,7 +272,7 @@ def test_offering_endpoint(stub, monkeypatch):
 
     async def offering(ticker):
         return _offer(ticker=ticker, warning="2 份招股书下载失败已跳过")
-    from app import offering_service
+    from app.services import offering_service
     monkeypatch.setattr(offering_service, "offering", offering)
     assert client.get("/api/m/offering/ABC").status_code == 401
     d = client.get("/api/m/offering/abc", headers=h).json()

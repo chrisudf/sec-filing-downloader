@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from app.valuation_service import _trading_range_payload
+from app.services.valuation_service import _trading_range_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "valuation" / "engine.py"
@@ -78,7 +78,7 @@ def _run_engine(tmp_path, cfg, facts):
     r = subprocess.run([sys.executable, str(ENGINE), str(tmp_path / "config.json"),
                         str(tmp_path / "facts.json"), str(tmp_path / "out.json")],
                        capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       # 子进程 stdout 是中文：显式给 PYTHONIOENCODING（与 app.valuation_service._run
+                       # 子进程 stdout 是中文：显式给 PYTHONIOENCODING（与 app.services.valuation_service._run
                        # 同法），否则 Windows 管道按 cp1252 编码，被测脚本 print 时就 UnicodeEncodeError
                        env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     assert r.returncode == 0, r.stdout + r.stderr

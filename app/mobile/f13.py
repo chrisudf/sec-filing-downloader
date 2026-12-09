@@ -2,7 +2,7 @@
 """13F 大佬动向：跟踪的那批管理人上一季对某只票做了什么（建仓 / 加 / 减 / 清）。
 
 两半：
-  * 批量（`python -m app.mobile_13f`，droplet 上每天跑一次）：逐家读 SEC 的 13F-HR，
+  * 批量（`python -m app.mobile.f13`，droplet 上每天跑一次）：逐家读 SEC 的 13F-HR，
     取「当前季」和「上一季」两份持仓，CUSIP 经 OpenFIGI 换成代码，按代码落成一份
     reports/f13/latest.json。申报不会变，按 accession 缓存在 jobs/f13/filings/，
     所以平常一天只有每家一个 submissions 请求。
@@ -11,7 +11,7 @@
 
 数据源只用 SEC（公有领域）和 OpenFIGI（免费的代码映射，不带行情）。ibkr-portfolio 的
 13F 面板是爬 Dataroma 的；那边只给自己看，这里是多用户 app，不能转发别人网站的数据。
-管理人名单（app/f13_managers.json）照 Dataroma 跟踪的那批人整理，另补了 5 家成长 / 科技向的
+管理人名单（app/mobile/f13_managers.json）照 Dataroma 跟踪的那批人整理，另补了 5 家成长 / 科技向的
 （Duquesne、Coatue、Altimeter、D1、Whale Rock），CIK 逐个在 EDGAR 核对过。
 
 口径（app 上要一直说清楚）：
@@ -41,12 +41,13 @@ from pathlib import Path
 import httpx
 from lxml import etree
 
-from . import edgar, mobile_quotes
-from .common import bounded_lock
+from app.core import edgar
+from app.core.common import bounded_lock
+from app.mobile import quotes as mobile_quotes
 
 log = logging.getLogger(__name__)
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 MANAGERS_FILE = Path(__file__).resolve().parent / "f13_managers.json"
 OUT_DIR = ROOT / "reports" / "f13"
 CACHE_DIR = ROOT / "jobs" / "f13"

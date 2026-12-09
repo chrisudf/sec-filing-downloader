@@ -8,14 +8,14 @@ SQLite 一个文件（默认 jobs/mobile/mobile.db，compose 里 jobs 是持久�
   - 服务器上用命令行建用户、发 token（自己用最省事）
   - 发邀请码，对方在 app 里用邀请码注册、自己设用户名和密码，之后用密码登录
 
-    python -m app.mobile_store add-user alice --owner   # 打印一次 token，之后查不回来
-    python -m app.mobile_store new-token alice          # 再发一个（换手机 / 丢了）
-    python -m app.mobile_store set-password alice       # 给命令行建的用户设密码（之后也能用密码登录）
-    python -m app.mobile_store add-invite [备注]      # 发一个邀请码（一次性，30 天内有效）
-    python -m app.mobile_store list-invites
-    python -m app.mobile_store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
-    python -m app.mobile_store list-users
-    python -m app.mobile_store backup 目标路径.db          # 在线备份一份（服务照跑），并做完整性检查
+    python -m app.mobile.store add-user alice --owner   # 打印一次 token，之后查不回来
+    python -m app.mobile.store new-token alice          # 再发一个（换手机 / 丢了）
+    python -m app.mobile.store set-password alice       # 给命令行建的用户设密码（之后也能用密码登录）
+    python -m app.mobile.store add-invite [备注]      # 发一个邀请码（一次性，30 天内有效）
+    python -m app.mobile.store list-invites
+    python -m app.mobile.store revoke-tokens alice      # 作废这个用户的全部 token，并删掉他的推送设备
+    python -m app.mobile.store list-users
+    python -m app.mobile.store backup 目标路径.db          # 在线备份一份（服务照跑），并做完整性检查
 
 token 和邀请码只存 SHA-256；密码存 scrypt（每人一个随机盐，参数跟着每条记录存，
 登录时发现参数旧了就顺手按现行参数重算）。库被拿走也登不进来。
@@ -35,7 +35,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 MAX_WATCHLIST = 100
 
 SCHEMA = """
@@ -1724,7 +1724,7 @@ def set_snapshot_row(uid: int, ticker: str, row: dict | None, *,
 # --------------------------------------------------------------------------
 
 def main(argv: list[str]) -> int:
-    usage = ("用法: python -m app.mobile_store "
+    usage = ("用法: python -m app.mobile.store "
              "add-user NAME [--owner] | new-token NAME | revoke-tokens NAME | list-users | "
              "disable-user NAME | enable-user NAME | "
              "set-password NAME | add-invite [--permanent] [备注] | list-invites | "

@@ -9,7 +9,7 @@ import asyncio
 
 import pytest
 
-from app import valuation_service as vs
+from app.services import valuation_service as vs
 
 
 # ---------- _claude_timeout：环境覆盖与垃圾值防线 ----------

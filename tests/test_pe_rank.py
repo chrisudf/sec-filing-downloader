@@ -592,7 +592,7 @@ def test_out_stem_manual_suffix():
 
 def test_tickers_run_does_not_clobber_full_table(monkeypatch, tmp_path):
     # 2026-10-12 之前：--tickers 写同名 pe_rank_YYYY-MM-DD.*，盖掉当天整表，网页随之只剩那几只
-    from app import pe_rank_service as ps
+    from app.services import pe_rank_service as ps
     wl = tmp_path / "watchlist.toml"
     wl.write_text('[tickers]\nQQQ = { kind = "etf" }\nGLD = { kind = "etf" }\n', encoding="utf-8")
     out = tmp_path / "out"

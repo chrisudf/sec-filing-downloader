@@ -4,8 +4,9 @@ import time
 
 import pytest
 
-from app import mobile_google, mobile_mail
-from app import mobile_store as store
+from app.mobile import google as mobile_google
+from app.mobile import mail as mobile_mail
+from app.mobile import store
 from tests.test_mobile_service import env  # noqa: F401 —— fixture
 
 PW = "correct horse battery"

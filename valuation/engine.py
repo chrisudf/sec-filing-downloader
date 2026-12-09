@@ -77,7 +77,7 @@ BLEND_W = {"pe": _env_w("VALUATION_BLEND_W_PE"), "dcf": _env_w("VALUATION_BLEND_
            "sotp": _env_w("VALUATION_BLEND_W_SOTP"), "ptbv": _env_w("VALUATION_BLEND_W_PTBV")}
 
 # PE 锚口径声明（0029）：band=沿用历史 NTM 带中枢 / recent=按最近一年定价 / blend=折中。
-# 必须与 app/valuation_service.PE_REGIMES 逐字一致（tests/test_regime_gate.py 钉住）
+# 必须与 app/services/valuation_service.PE_REGIMES 逐字一致（tests/test_regime_gate.py 钉住）
 PE_REGIMES = ("band", "recent", "blend")
 
 # 营业线口径带的展示用常数税率（0031）：必须与 pe_band.OP_TAX 一致——同一常数用于

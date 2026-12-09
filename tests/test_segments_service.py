@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """集中度分类（分支最密的函数）与分部重塑的用例。"""
-from app.segments_service import _conc_reshape, _reshape_axis
-from app.zh_labels import _member_base, _member_label, _party_norm
+from app.core.zh_labels import _member_base, _member_label, _party_norm
+from app.services.segments_service import _conc_reshape, _reshape_axis
 
 
 def E(value, days=364, end="2026-06-30", start=None, **dims):

@@ -46,11 +46,11 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import mobile_fcm as fcm
-from . import mobile_store as store
-from . import ticker_card_service as tc
-from .mobile_service import Shared, _Ctx, feed_items, snapshot_row
-from .mobile_view import RIGHT_SIDE, ZONE_STATES
+from app.mobile import fcm
+from app.mobile import store
+from app.mobile.context import Ctx, Shared, feed_items, snapshot_row
+from app.mobile.view import RIGHT_SIDE, ZONE_STATES
+from app.services import ticker_card_service as tc
 
 log = logging.getLogger("mobile_push")
 
@@ -122,7 +122,7 @@ def scan_key(scan: dict | None) -> str | None:
 # 比出新发生的事（纯函数）
 # --------------------------------------------------------------------------
 
-def plan(ctx: _Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
+def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
     """这份扫描对这个用户要做什么。None = 这份已经处理过（或还没有扫描）。
 
     返回 {"cursor", "events", "snapshot", "seen"}：events 是要推的（已按偏好过滤、要紧的在前），
@@ -282,7 +282,7 @@ async def send(messages: list[dict], post=_post) -> dict:
 
 def _prepare(user: dict, shared: Shared, now: datetime) -> tuple[dict | None, dict | None, list[dict]]:
     """返回 (记账计划, 要发的通知, 这个用户的设备)。没事可发时后两样是 None / []。"""
-    ctx = _Ctx(user, shared)
+    ctx = Ctx(user, shared)
     p = plan(ctx, store.get_prefs(user["id"]), store.get_push_state(user["id"]))
     if p is None or not p["events"]:
         return p, None, []
