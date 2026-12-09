@@ -1,0 +1,130 @@
+# 跨仓库约定
+
+这个仓库和 watchlist-scanner、ibkr-portfolio、TickerWing（手机 app）之间，靠文件、接口和几段拷贝的代码对接。
+这些约定两边都没有类型检查，改了一边，另一边往往不报错、只是悄悄读不到数。所以**改下面任何一项之前，
+先看「另一边」那一栏**。
+
+手机 app 调的接口（`/api/m/*`）另见 [mobile-api.md](mobile-api.md)，这里不重复。
+
+## 总览
+
+| 约定 | 谁写 | 谁读 | 怎么找到 |
+|---|---|---|---|
+| `watchlist.toml` | scanner（人手改） | sec | `SCANNER_DIR` |
+| `reports/latest-{open,close}.json` | scanner 每次扫描 | sec | `SCANNER_DIR` |
+| `GET /api/m/scan-tickers` | sec | scanner | scanner 的 `SCAN_EXTRA_TICKERS_URL` |
+| 持仓快照 `U*.json` | ibkr-portfolio | sec | `IBKR_DIR` |
+| `reports/pe_rank/`、`reports/f13/`、`jobs/` | sec 定时任务 | sec 自己 | 仓库根下，线上是 docker 卷 |
+| 拷贝的代码 | sec | scanner | 文件头注释写着出处 |
+
+## 1. scanner 的 `watchlist.toml`（sec 只读）
+
+**位置**：`SCANNER_DIR/watchlist.toml`。`SCANNER_DIR` 默认是本仓库旁边的 `../watchlist-scanner`；
+线上把 scanner 的整个目录只读挂到容器的 `/watchlist-scanner`。挂目录不挂文件：scanner 那边
+`git pull` 会换掉文件的 inode，单文件挂载会一直读旧的。
+
+**用到的键**
+
+| 键 | 用途 |
+|---|---|
+| `[tickers.<代码>]` 的表名 | 默认名单（顺序按文件里的顺序）；`pe_rank.py` 的票单 |
+| `value_zone = [下沿, 上沿]`、`zone_asof` | 默认价值区（用户没填自己的时候用） |
+| `near_zone_pct`（票级，缺省取 `[settings].near_zone_pct`） | 「接近价值区」的距离 |
+| `kind`（`etf` / `index`） | `pe_rank.py` 跳过这类票（SEC 没有 EPS） |
+
+**谁读**：`app/mobile/context.py` 的 `scanner_config`、`app/services/ticker_card_service.py`、
+`valuation/pe_rank.py`（`DEFAULT_WATCHLIST`）、`app/mobile/earnings.py`（盯哪些公司）。
+
+**文件读不到或解析失败**：手机接口和单票概况卡当作空名单处理，不报错。所以 scanner 那边把 toml 写坏了，
+这两处只会表现为「没有默认名单、没有默认价值区」。
+
+## 2. scanner 的扫描报告 `reports/latest-{open,close}.json`（sec 只读）
+
+**位置**：`SCANNER_DIR/reports/`。正式扫描写 `latest-open.json`、`latest-close.json`；本机手动扫描写
+`latest-*-manual.json`，只有一份正式的都没有（本机开发）时才读 manual 的。scanner 每次整个覆盖这两个文件。
+
+**顶层用到的键**
+
+| 键 | 用途 |
+|---|---|
+| `mode`（`open` / `close`）+ `generated_et` | 这份扫描的身份。推送的游标就是 `mode:generated_et`，动态历史按 `generated_et` 落文件 |
+| `manual` | 是不是手动扫描，原样带给 app 显示 |
+| `results` | 主名单每只票一行 |
+| `extra_results` | 手机用户自己加的票（见第 3 节），一行的结构和 `results` 相同但更轻：没有价值区、期权 |
+| `regime` | 大盘：`vix`、`vix3m`、`ratio`、`stage` |
+
+**每行用到的字段**：`ticker` / `symbol`、`state`、`prev_state`、`state_since`、`state_label`、`zone`、
+`zone_dist_pct`、`below_floor`、`near_zone_pct`、`earnings`、`exdiv`、`insider`、`8k`，以及
+`tech.{close, change_pct, as_of, vs_sma20_pct, vs_sma200_pct, from_52w_high_pct, vp}`。
+
+**谁读**：`app/services/ticker_card_service.py`（取较新的那份）、`app/mobile/context.py` 的 `Shared`
+（每个手机请求）、`app/mobile/history.py`（每两分钟看一眼，新的一份落一个精简副本到
+`jobs/mobile/feed-history/`）、`app/mobile/push.py`（每分钟看有没有新扫描要推）。
+
+**写到一半 / 坏文件**：`generated_et` 解析不出或 `mode` 不对的一律跳过，下一轮再看，不记成「看过了」。
+
+**改字段名之前**：在本仓库里 `grep` 这个字段名（`app/mobile/`、`app/services/ticker_card_service.py`），
+还有 TickerWing 的界面会不会直接显示它。
+
+## 3. `GET /api/m/scan-tickers`（sec 提供，scanner 调用）
+
+scanner 每次扫描发完邮件后来取手机用户们加的、默认名单以外的票，给它们算一份轻量结果写进
+`extra_results`。
+
+| 项 | 约定 |
+|---|---|
+| 认证 | `Authorization: Bearer <密钥>`。sec 的 `MOBILE_SCANNER_KEY` 和 scanner 的 `SCAN_EXTRA_TICKERS_KEY` 是同一串。sec 没配密钥时接口回 404 |
+| 返回 | `{"tickers": ["XYZ", ...]}`，只有代码，不带是谁加的 |
+| 顺序 | 手机默认名单里 scanner 没有的在最前；其余按加的人数从多到少 |
+| 不含 | `watchlist.toml` 里已有的票 |
+| 上限 | `SCAN_TICKERS_MAX = 200`（`app/mobile/api.py`），必须和 scanner `extras.py` 的 `MAX_EXTRA` 一致 |
+
+scanner 那边取不到名单时沿用上一份的 `extra_results`；细节见 scanner README「手机 app 用户自己加的票」。
+
+## 4. ibkr-portfolio 的持仓快照 `U*.json`（sec 只读）
+
+**位置**：`IBKR_DIR` 目录下所有 `U*.json`（一个账户一个文件，几个文件的持仓加总）。本机开发默认找旁边的
+ibkr-portfolio 数据目录；线上把 ibkr 的数据卷只读挂到容器的 `/ibkr`。没配或目录里没有文件时，
+单票概况卡只是不出持仓块。
+
+**用到的字段**
+
+| 字段 | 用途 |
+|---|---|
+| `stocks[].symbol`、`quantity`、`cost_basis` | 正股股数和成本 |
+| `options[].underlying`、`expiry`、`strike`、`right`、`quantity` | 这只票上的期权 |
+
+**谁读**：只有 `app/services/ticker_card_service.py`，只在网页的单票概况卡里出现。网页在反向代理的
+basic auth 后面，和 IBKR 面板同一层。
+
+**手机接口绝不回持仓**：`tests/mobile/test_mobile_service.py::test_option_tickets_and_holdings_never_leave`
+钉住这一条。
+
+**改字段名之前**：ibkr-portfolio 的 `parser/` 是写这些字段的地方，两边一起改。
+
+## 5. 本仓库自己写、自己读的文件
+
+这些不跨仓库，但写的是定时任务、读的是服务，路径和格式一样是约定。线上 `reports/`、`jobs/` 是 docker 卷，
+重建容器不丢。
+
+| 文件 | 谁写 | 谁读 |
+|---|---|---|
+| `reports/pe_rank/pe_rank_YYYY-MM-DD.{json,csv,md}` | `valuation/pe_rank.py`（每日定时）或网页的刷新按钮 | `app/services/pe_rank_service.py`（网页 Watchlist PE）、手机接口的 PE 列 |
+| `reports/pe_rank/pe_rank_extra_YYYY-MM-DD.json` | 同上，手机用户加的票（最多 80 只） | 手机接口 |
+| `reports/pe_rank/pe_rank_ondemand.json` | `pe_rank.py --ondemand`（手机加票时现算） | 手机接口，排在主表和 extra 之后 |
+| `reports/pe_rank/pe_rank_*-manual.*` | `pe_rank.py --tickers` 的部分表 | 没人读，也不覆盖当天整表 |
+| `reports/f13/latest.json` | `python -m app.mobile.f13`（每日定时） | `/api/m/13f/{ticker}` |
+| `jobs/mobile/`（账号库、`feed-history/`） | 服务本身 | 服务本身；`python -m app.mobile.store backup` 每日备份 |
+| `jobs/earnings/` | 财报速看的轮询 | 同上 |
+
+定时任务的命令写在 README「部署到 droplet」一节。改上面的文件名或命令时，droplet 上的 crontab 要一起改。
+
+## 6. 拷贝到 scanner 的代码
+
+两个仓库不互相 import，有几段逻辑是照抄过去的。改了这边，要决定 scanner 那份要不要跟着改。
+
+| 本仓库 | scanner | 关系 |
+|---|---|---|
+| `app/services/offering_cover.py` | `offering_cover.py` | 原样拷贝；scanner 文件头记着拷贝时的提交 |
+| `valuation/ref_table.py` 的 `one_time_warning` | `revisions.py` 的一次性项判据 | 阈值照抄 |
+| `app/mobile/api.py` 的 `SCAN_TICKERS_MAX` | `extras.py` 的 `MAX_EXTRA` | 数值必须相等 |
