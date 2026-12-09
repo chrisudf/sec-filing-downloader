@@ -128,6 +128,7 @@ sec-filing-downloader/
 ├── README.md
 ├── docs/
 │   ├── mobile-api.md          # 手机接口文档
+│   ├── contracts.md           # 和 scanner / ibkr-portfolio 之间的文件、接口、拷贝代码约定
 │   ├── todo/                  # 路线图正文，按 valuation / web / mobile 分
 │   └── lessons/               # 事故与教训正文，按 valuation / data / mobile / engineering 分
 ├── TODO.md                    # 路线图总目录
@@ -396,6 +397,8 @@ Caddyfile 加一个站点块（`reverse_proxy sec-downloader:8756`，basic_auth 
 
 ```
 0 10 * * 2-6 cd /opt/sec-filing-downloader/deploy && docker compose exec -T sec-downloader python valuation/pe_rank.py >> /root/logs/sec-pe-rank.log 2>&1
+# 13F 大佬动向（reports/f13/latest.json，手机接口 /api/m/13f 读）：每天 12:00 刷新一次
+0 12 * * * cd /opt/sec-filing-downloader/deploy && docker compose exec -T sec-downloader python -m app.mobile.f13 >> /root/logs/sec-13f.log 2>&1
 ```
 
 手机账号库（`jobs` 卷里的 `mobile/mobile.db`：账号、密码摘要、名单、价值区）每天备份一份，
