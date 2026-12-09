@@ -10,7 +10,7 @@ import re
 
 
 # PE 锚口径声明（0029）的合法取值——必须与 engine.py 的 PE_REGIMES 逐字一致
-# （tests/test_regime_gate.py 钉住）：校验层放行的值引擎却不认，red 永远消不掉
+# （tests/valuation/test_regime_gate.py 钉住）：校验层放行的值引擎却不认，red 永远消不掉
 PE_REGIMES = ("band", "recent", "blend")
 
 def _scenario_eps(d: dict, s: dict, rev0: float) -> float:

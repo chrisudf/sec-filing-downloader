@@ -1,0 +1,6 @@
+# 开发和 CI 用：运行时依赖 + 测试和检查工具。部署（Dockerfile）只装 requirements.txt
+-r requirements.txt
+
+pytest>=8.0
+# 只开「未定义名字」这一类检查（F821/F822/F823），见 .github/workflows/tests.yml
+ruff>=0.6

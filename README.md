@@ -3,8 +3,8 @@
 输入美股股票代码，自动从 **SEC EDGAR 官方数据库** 查找并批量下载财报文件（10-K / 10-Q / 20-F / 6-K），
 按 `代码_表单_报告期` 统一重命名后打包成 zip，作为后续 DCF / PE 估值分析的数据底座。
 
-> 第一阶段目标：**搜索 → 下载 → 重命名**。财务数据提取与估值模型见 [TODO.md](TODO.md)，
-> 口径类事故的复盘见 [LESSONS.md](LESSONS.md)。
+> 第一阶段目标：**搜索 → 下载 → 重命名**。财务数据提取与估值模型见 [TODO.md](TODO.md)（总目录，正文在 `docs/todo/`），
+> 口径类事故的复盘见 [LESSONS.md](LESSONS.md)（总目录，正文在 `docs/lessons/`）。
 
 ## ✨ 功能
 
@@ -121,10 +121,17 @@ sec-filing-downloader/
 │   └── README.md              # 流水线用法与 config schema
 ├── jobs/                      # 估值任务工作目录（gitignore）
 ├── reports/                   # 手动生成的报告（gitignore）
-├── requirements.txt
+├── tests/                     # core / services / mobile / valuation 对应代码目录；根下是全仓库检查
+│   └── fixtures/              # 录好的 SEC 原文、companyfacts 片段
+├── requirements.txt           # 运行时依赖（Docker 只装这个）
+├── requirements-dev.txt      # 加上 pytest、ruff
 ├── README.md
-├── TODO.md                    # 路线图
-└── LESSONS.md                 # 事故与教训（口径类问题必读）
+├── docs/
+│   ├── mobile-api.md          # 手机接口文档
+│   ├── todo/                  # 路线图正文，按 valuation / web / mobile 分
+│   └── lessons/               # 事故与教训正文，按 valuation / data / mobile / engineering 分
+├── TODO.md                    # 路线图总目录
+└── LESSONS.md                 # 事故与教训总目录（口径类问题必读）
 ```
 
 ## 🚀 快速开始
@@ -166,6 +173,20 @@ $env:SEC_EMAIL = "you@example.com"                       # 或环境变量（仅
 > 需先装好 `claude` 并 `claude /login` 登录；路径可用 `CLAUDE_CLI_PATH` 覆盖，
 > 整个判断层命令可用 `VALUATION_JUDGMENT_CMD` 换成任意"stdin 收 prompt、stdout 出 JSON"的程序。
 > 只用"下载财报"功能则**不需要** claude CLI。
+
+### 跑测试
+
+和 CI（`.github/workflows/tests.yml`）一样的四步：
+
+```bash
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m ruff check --select F821,F822,F823 app valuation scripts tests conftest.py
+.venv/bin/python -m pytest tests/ -q
+PYTHONPATH=. .venv/bin/python tests/valuation/test_pure.py      # 独立哨兵脚本，pytest 不收集
+PYTHONPATH=. .venv/bin/python tests/valuation/test_engine_band.py
+```
+
+Windows 上跑两个哨兵脚本前先设 `$env:PYTHONPATH = "."`、`$env:PYTHONIOENCODING = "utf-8"`。
 
 ## 🔌 API
 

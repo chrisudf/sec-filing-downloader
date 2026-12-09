@@ -27,8 +27,12 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: requirements.txt
-      - run: pip install -r requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      # 未定义的名字：拆文件时漏搬常量、改名漏改调用，测试不一定走得到（LESSONS 2026-12-09）
+      - run: ruff check --select F821,F822,F823 --output-format github app valuation scripts tests conftest.py
       - run: python -m pytest tests/ -q
-      - run: python tests/test_pure.py
-      - run: python tests/test_engine_band.py
+      - run: python tests/valuation/test_pure.py
+      - run: python tests/valuation/test_engine_band.py
