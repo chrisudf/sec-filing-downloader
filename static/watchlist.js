@@ -152,12 +152,20 @@ function bandCells(m, hg) {
     : ot ? "还原口径有效样本不足 250 天"
     : m.thin ? `有效样本仅 ${m.days10} 天，不给分位` : "该窗口有效样本不足 250 天";
   // 斜纹叠在 background-image 上，底色只能写 background-color（background 简写会把斜纹清掉）
-  const pct = (v, n) => v == null
-    ? el("td", { text: "—", cls: "na", title: why })
-    : el("td", { text: `P${Math.round(v)}`, cls: ot ? "pct est" : "pct",
-                 title: (ot ? "还原口径：" : "")
-                        + `近 ${n} 年里约 ${Math.round(v)}% 的有效交易日 PE 比现在低`,
-                 attrs: { style: `background-color:${shade(v)}` } });
+  // 有效样本不够窗口年数（SOFI 盈利才一年多、TSLA 不到 4 年）：这一格实际是「全部有效样本」的分位，
+  // 和短窗口的数会一样。照常显示、淡色标出，悬停说明——不合并成一格（合并会让人以为左边几列缺数）
+  const days = ot ? est.days : m.days10;
+  const short = (n) => days != null && days < n * SHORT_FRAC * 252;
+  const pct = (v, n) => {
+    if (v == null) return el("td", { text: "—", cls: "na", title: why });
+    const s = short(n);
+    return el("td", { text: `P${Math.round(v)}`, cls: (ot ? "pct est" : "pct") + (s ? " short" : ""),
+                      title: (ot ? "还原口径：" : "")
+                             + (s ? `有效样本只有 ${days} 天（约 ${(days / 252).toFixed(1)} 年），不够 ${n} 年，`
+                                    + "这一格实际是全部有效样本的分位：约" : `近 ${n} 年里约`)
+                             + ` ${Math.round(v)}% 的有效交易日 PE 比现在低`,
+                      attrs: { style: `background-color:${shade(v)}` } });
+  };
   const p3 = ot ? est.p3 : m.p3;
   const [lo, mid, hi] = p3 ? [p3["10"], p3["50"], p3["90"]].map(Math.round) : [];
   const band = el("td", p3
@@ -166,34 +174,13 @@ function bandCells(m, hg) {
                + `一半低于 ${mid}x，90% 低于 ${hi}x` }
     : { text: "—", cls: "na" });
   const r = ot ? est : m;
-  return [pe, ...pctRun([[r.r10, 10], [r.r5, 5], [r.r3, 3]], pct), band];
-}
-
-// 相邻窗口分位一样（多半是历史不够长：SOFI/HOOD 盈利不到 5 年，10y/5y/3y 是同一段样本）时合成一格，
-// 不重复摆三个一样的数，数字居中跨在几列中间。缺值不合并（各自的原因可能不同）
-function pctRun(items, pct) {
-  const out = [];
-  for (let i = 0; i < items.length;) {
-    const [v, n] = items[i];
-    let j = i + 1;
-    while (v != null && j < items.length && items[j][0] != null
-           && Math.round(items[j][0]) === Math.round(v)) j++;
-    const td = pct(v, n);
-    if (j - i > 1) {
-      td.setAttribute("colspan", j - i);
-      td.classList.add("merged");   // 居中：靠右会让人以为左边那几列是空的
-      td.title = `近 ${items.slice(i, j).map((x) => x[1]).join(" / ")} 年的分位都是 P${Math.round(v)}`
-               + `（历史不够长时几个窗口是同一段样本；也可能就是处在每个窗口的同一位置）：`
-               + `约 ${Math.round(v)}% 的有效交易日 PE 比现在低`;
-    }
-    out.push(td);
-    i = j;
-  }
-  return out;
+  return [pe, pct(r.r10, 10), pct(r.r5, 5), pct(r.r3, 3), band];
 }
 
 // 营业线 PE 合成一格：分位进悬停；和 GAAP（还原口径优先）的 10 年分位差 ≥ OP_DIVERGE 标 ≠
 const OP_DIVERGE = 20;
+// 有效样本 < 窗口年数 × 252 × SHORT_FRAC 天算「不够这个窗口」（剔除亏损/近零期会少掉一些天，留 20% 余量）
+const SHORT_FRAC = 0.8;
 function opCell(r) {
   const o = r.op || {};
   if (o.err) return el("td", { text: "n/a", cls: "na", title: o.err });
@@ -295,7 +282,7 @@ function bodyRow(r) {
                         + `${e.n} 只）：PE = 总市值 ÷ 总盈利，各家财年折成日历年；没有历史分位。详见脚注`));
   }
   const yh = r.yh || {};
-  // 分组左边线按组画、不按列序号：一次性项那组会把三格合并成一格，序号就错位了
+  // 分组左边线按组画、不按列序号（各组格数不同）
   const groups = [bandCells(r.gaap, (r.fwd || {}).hg_low), [opCell(r)],
                   fwdCells(r.fwd, r.fy_labels, r.rev), [psCell(r.ps)],
                   [el("td", { text: fmtNum(yh.tpe) })], bearCells(r)];
