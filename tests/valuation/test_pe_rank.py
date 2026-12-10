@@ -890,3 +890,34 @@ def test_clean_band_blanks_by_first_point():
                "ttm_period": "q"} for i in range(300)]
     c = pr.clean_band(series, {"q": 1.0}, KEY, 5.0)
     assert c["r10"] is None and c["r5"] is None and c["r3"] is not None and c["short"] == [10, 5]
+
+
+def test_fy1_onetime_adjusts_when_consensus_includes_gain():
+    """AMZN 2026 型：预期含重估收益 -> 扣掉；GOOG 2026 型：预期是调整后口径 -> 不扣。"""
+    fy1_end = date(2026, 12, 31)
+    amzn = {"onetime": {"pe": 32.09, "ratio": 1.5416, "ttm_end": "2026-09-30"}}
+    a = pr.fy1_onetime(amzn, 257.55, {"fy1_eps": 12.80, "fy2_eps": 10.69}, fy1_end)
+    clean = 257.55 / 32.09
+    assert a["ps"] == pytest.approx(clean * 0.5416)
+    assert a["fy1_adj"] == pytest.approx(12.80 - clean * 0.5416)
+    assert 0.2 < a["growth_adj"] < 0.35
+    goog = {"onetime": {"pe": 24.45, "ratio": 1.684, "ttm_end": "2026-09-30"}}
+    assert pr.fy1_onetime(goog, 278.59, {"fy1_eps": 12.87, "fy2_eps": 15.41}, fy1_end) is None
+    # TTM 窗口末不在本财年里（预期已滚到下一个财年）-> 不扣
+    assert pr.fy1_onetime(amzn, 257.55, {"fy1_eps": 12.80, "fy2_eps": 10.69},
+                          date(2027, 12, 31)) is None
+    # COHR 型：6 月财年，TTM 至 9 月只有一季在本财年；且高增长下预期离两者都远 -> 不扣
+    cohr = {"onetime": {"pe": 58.77, "ratio": 1.186, "ttm_end": "2026-09-30"}}
+    assert pr.fy1_onetime(cohr, 240.76, {"fy1_eps": 10.37, "fy2_eps": 15.75},
+                          date(2027, 6, 30)) is None
+    assert pr.fy1_onetime(cohr, 240.76, {"fy1_eps": 10.37, "fy2_eps": 15.75},
+                          date(2026, 12, 31)) is None
+    # 没有一次性项 / 缺预期
+    assert pr.fy1_onetime({}, 257.55, {"fy1_eps": 12.80, "fy2_eps": 10.69}, fy1_end) is None
+    assert pr.fy1_onetime(amzn, 257.55, {"fy1_eps": 12.80}, fy1_end) is None
+
+
+def test_growth_cell_and_flag_use_adjusted_growth():
+    fw = {"growth": -0.16, "fy1_onetime": {"ps": 4.35, "fy1_adj": 8.45, "growth_adj": 0.265}}
+    assert pr._fwd_cells(fw)[3] == "≈+26%⚠"
+    assert pr._fwd_cells({"growth": -0.16})[3] == "−16%"

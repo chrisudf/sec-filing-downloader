@@ -115,7 +115,12 @@ def valuation_from(d: dict | None, ticker: str) -> dict | None:
         "p3": ({k: _p3(src["p3"], k) for k in ("10", "50", "90")} if src.get("p3") else None),
         "fy1_pe": fwd.get("fy1_pe"), "fy2_pe": fwd.get("fy2_pe"),
         # 未来 12 个月 PE（本财年 / 下财年按剩余月份加权）、EPS 增速（下财年 ÷ 本财年 − 1）
-        "ntm_pe": fwd.get("ntm_pe"), "growth": fwd.get("growth"),
+        # 本财年预期含一次性项（pe_rank.fy1_onetime，AMZN 2026）：growth 给扣除后的，原值在 growth_onetime
+        "ntm_pe": fwd.get("ntm_pe"),
+        "growth": (fwd["fy1_onetime"].get("growth_adj") if fwd.get("fy1_onetime")
+                   else fwd.get("growth")),
+        "growth_onetime": ({"raw": fwd.get("growth"), "fy1_adj": fwd["fy1_onetime"].get("fy1_adj"),
+                            "ps": fwd["fy1_onetime"].get("ps")} if fwd.get("fy1_onetime") else None),
         "fy1_suspect": bool(fwd.get("fy1_suspect")),
         "fy2_down": bool(fwd.get("fy2_down")),
         # 增速高、TTM 分位低：分位低来自分母变大，不是历史级别的便宜
