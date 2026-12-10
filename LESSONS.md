@@ -42,3 +42,4 @@
 | 2026-12-07 · 摘要数字核对：`\w` 含汉字、写对的数被判错（#82） | [mobile](docs/lessons/mobile.md) |
 | 2026-12-09 · 拆包时 try 里的延迟导入留着旧路径，测试几乎抓不到 | [engineering](docs/lessons/engineering.md) |
 | 2026-12-09（续）· 按语法树拆文件时，`a, b = 0.08, 0.01` 这种常量会被漏掉 | [engineering](docs/lessons/engineering.md) |
+| 2026-12-10 · GOOG 两年 PE 样本被「陈旧守卫」整段剔掉：股数的可知日记晚了 | [valuation](docs/lessons/valuation.md) |
