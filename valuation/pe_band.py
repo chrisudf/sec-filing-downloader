@@ -301,13 +301,23 @@ def backfill_shares_from_eps(sh, ni, eps_rows):
     0.2%~1.6%），对分位带足够；|EPS|<0.05 时舍入误差 >10%，不反推。
     口径：EPS 是每股科目，重述文件里已按拆股调整——隐含股数的拆股基准
     跟随 **EPS 条目的 filed 日**，normalize_splits 的逐条 filed 规则照常归一。
+
+    已有股数但**可知日晚于净利与 EPS**（原始财报只有分类别股数，合并口径是一两年后的
+    财报在比较期里补报的）：值照旧用申报的（更准），可知日提前到净利、EPS 都已公布的
+    那天——当时靠 净利÷EPS 已能得到同一个数（差在 EPS 舍入内）。不提前的话 build_ttm_eps
+    的 known 取窗口内最晚，GOOG 2022Q4–2024Q1 五个季度的股数被标成 2024-07~2025-04 才
+    可知，2023-04 至 2025-04 两年的 TTM 全被陈旧守卫剔掉（498 天）。
     """
     added = 0
     for k, nv in ni.items():
-        if k in sh:
-            continue
         ev = eps_rows.get(k)
         if not ev or not ev.get("val") or abs(ev["val"]) < 0.05:
+            continue
+        if k in sh:
+            known = max(nv.get("first_filed") or "", ev.get("first_filed") or "")
+            if known and nv.get("first_filed") and ev.get("first_filed") \
+                    and (sh[k].get("first_filed") or "") > known and nv["val"] / ev["val"] > 0:
+                sh[k]["first_filed"] = known
             continue
         val = nv["val"] / ev["val"]
         if val <= 0:

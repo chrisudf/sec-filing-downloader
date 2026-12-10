@@ -449,6 +449,19 @@ approx("backfill implied shares", sh["2025-03-31"]["val"], 1000.0)
 check("backfill filed follows EPS entry", sh["2025-03-31"]["filed"], "2025-05-05")
 approx("backfill existing untouched", sh["2025-06-30"]["val"], 1000.0)
 check("backfill tiny eps skipped", "2025-09-30" in sh, False)
+# GOOG 型：合并口径股数是一年后的财报在比较期补报的 -> 值不动，可知日提前到净利/EPS 公布日
+sh = {"2023-06-30": mk(12764.0, "2024-07-24"), "2024-06-30": mk(12495.0, "2024-07-24")}
+ni = {"2023-06-30": mk(18370.0, "2023-07-26"), "2024-06-30": mk(23620.0, "2024-07-24")}
+eps = {"2023-06-30": mk(1.44, "2023-07-26"), "2024-06-30": mk(1.89, "2024-07-24")}
+check("late shares: not counted as backfill", backfill_shares_from_eps(sh, ni, eps), 0)
+check("late shares: known date pulled forward", sh["2023-06-30"]["first_filed"], "2023-07-26")
+approx("late shares: reported value kept", sh["2023-06-30"]["val"], 12764.0)
+check("on-time shares untouched", sh["2024-06-30"]["first_filed"], "2024-07-24")
+# EPS 也是后来才有的：不提前
+sh = {"2023-06-30": mk(12764.0, "2024-07-24")}
+backfill_shares_from_eps(sh, {"2023-06-30": mk(18370.0, "2023-07-26")},
+                         {"2023-06-30": mk(1.44, "2024-07-24")})
+check("late eps: known date stays", sh["2023-06-30"]["first_filed"], "2024-07-24")
 
 # =====================================================================
 # 0061 leave-one-out 畸变判据：双季同向畸变不再靠中位数隐身
