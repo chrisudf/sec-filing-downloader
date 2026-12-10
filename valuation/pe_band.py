@@ -97,8 +97,9 @@ SGA_TAGS = ["SellingGeneralAndAdministrativeExpense"]
 # 1/(1−t)、前瞻盈利 ∝ (1−t)）——不影响任何结论，所以不按发行人税率取。
 # 必须与 engine.py 的 OP_TAX 一致（同一测试钉住）
 OP_TAX = 0.21
-# 稀释 EPS（股数兜底反推用）：US GAAP + IFRS
-EPS_TAGS = ["EarningsPerShareDiluted", "DilutedEarningsLossPerShare"]
+# 稀释 EPS（股数兜底反推用）：US GAAP + IFRS。BasicAndDiluted = 基本与稀释相同时合报的标签
+# （MO 2019–2020 的 10-Q 只报这个；不认它，股数可知日没法按 净利÷EPS 提前，见 backfill_shares_from_eps）
+EPS_TAGS = ["EarningsPerShareDiluted", "DilutedEarningsLossPerShare", "EarningsPerShareBasicAndDiluted"]
 
 
 def resolve_cik(ticker, headers):
@@ -148,7 +149,11 @@ def pick(facts, tags, kind, units, prefer_max=False):
                         # AMZN 这类公司每个季报都申报一条 twelve-months-ended，长度同样落在
                         # 350~380 天里（见 fetch_facts.py:221）。只按天数过滤会把 4 个季末
                         # 都当成财年末，财年边界被切成四段、每段只剩 60 多个交易日。
-                        if f.get("fp", "FY") != "FY":
+                        # 例外：10-K 里 fp 标成 Q4 的整年行（COST FY2019 原始 10-K 这么标，次年 10-K
+                        # 才改标 FY）。只认 FY 会让该财年晚一年才「可知」，Q4 由年度推出，整年
+                        # TTM 窗口被陈旧守卫剔掉（COST 2019-12~2020-10 共 209 天）
+                        _fp = f.get("fp", "FY")
+                        if _fp != "FY" and not (_fp == "Q4" and _form.startswith("10-K")):
                             continue
                     if kind == "quarterly" and not 80 <= days <= 100:
                         continue

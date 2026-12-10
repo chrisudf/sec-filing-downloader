@@ -43,3 +43,4 @@
 | 2026-12-09 · 拆包时 try 里的延迟导入留着旧路径，测试几乎抓不到 | [engineering](docs/lessons/engineering.md) |
 | 2026-12-09（续）· 按语法树拆文件时，`a, b = 0.08, 0.01` 这种常量会被漏掉 | [engineering](docs/lessons/engineering.md) |
 | 2026-12-10 · GOOG 两年 PE 样本被「陈旧守卫」整段剔掉：股数的可知日记晚了 | [valuation](docs/lessons/valuation.md) |
+| 2026-12-10（续）· 全表复查：同一类「可知日记晚」还有两种形态（COST fp=Q4、MO BasicAndDiluted） | [valuation](docs/lessons/valuation.md) |
