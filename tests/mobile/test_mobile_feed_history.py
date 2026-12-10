@@ -35,9 +35,19 @@ def hist(env, monkeypatch):   # noqa: F811
     return client, login, sdir
 
 
+_MTIME = int(NOW)
+
+
 def _scan(sdir, results, mode, generated):
     """scanner 覆盖 latest 文件，服务器看到后留一份（后台每两分钟一次；这里直接调）。"""
     _write_scan(sdir, results, mode=mode, generated=generated)
+    # record 按 (mtime, 大小) 判断文件变没变。两份等长的扫描连着写，Windows 上常落在同一个
+    # mtime 精度里，第二份会被当成「没变」跳过（本机 6 次失败 5 次）；线上两次扫描隔几分钟不会。
+    # 每写一次把 mtime 推后 1 秒，测的是 record 的逻辑，不是文件系统时钟
+    global _MTIME
+    _MTIME += 1
+    src = sdir / "reports" / f"latest-{mode}.json"
+    os.utime(src, ns=(_MTIME * 10**9, _MTIME * 10**9))
     return mh.record(sdir, now=NOW)
 
 
