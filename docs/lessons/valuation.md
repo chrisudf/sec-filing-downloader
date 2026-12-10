@@ -1358,3 +1358,21 @@ Watchlist 表 GOOG 的 GAAP 带 10 年有效样本只有 1377 天，2023-04-28 ~
 样本时先看 `stale_days` / `anom_days` / `near_zero_days` 和 series 里 >30 天的空档，再看分位。
 
 已固化为：tests/valuation/test_pure.py「late shares」四条断言。
+
+---
+
+## 2026-12-10（续）· 全表复查：同一类「可知日记晚」还有两种形态
+
+GOOG 修完后用 watchlist 全部标的查 `stale_days`，还有两只：
+
+- **COST**（209 天）：FY2019 原始 10-K 把整年净利标成 `fp=Q4`，次年的 10-K 才标 `FY`。`pick` 的年度行只认
+  `FY`，FY2019 晚一年可知，Q4（16 周季，本身被 80–100 天过滤掉，靠年度推出）跟着晚，2019-12~2020-10 全剔。
+  修法：10-K 里 `fp=Q4` 的整年行也算年度（10-Q 的「12 个月截至本季」行照旧挡住）。
+- **MO**（886 天）：2019–2020 的 10-Q 只报 `EarningsPerShareBasicAndDiluted`，`EPS_TAGS` 不认，股数可知日没法按
+  净利÷EPS 提前。修法：`EPS_TAGS` 加这个标签。MO 补回的天数不多——那几年本来就被 JUUL 减值等一次性项剔掉。
+
+剩下的 MSTR 256 天没查到底（样本几乎全被比特币减值剔掉，只出 10y）。
+
+教训：一种数据形态的 bug 修完，用全表跑一遍诊断（每只票 `stale_days` / 空档起止），同类形态通常不止一个。
+
+已固化为：tests/valuation/test_known_date.py。
