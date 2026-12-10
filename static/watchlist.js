@@ -170,7 +170,7 @@ function bandCells(m, hg) {
 }
 
 // 相邻窗口分位一样（多半是历史不够长：SOFI/HOOD 盈利不到 5 年，10y/5y/3y 是同一段样本）时合成一格，
-// 不重复摆三个一样的数。缺值不合并（各自的原因可能不同）
+// 不重复摆三个一样的数，数字居中跨在几列中间。缺值不合并（各自的原因可能不同）
 function pctRun(items, pct) {
   const out = [];
   for (let i = 0; i < items.length;) {
@@ -181,6 +181,7 @@ function pctRun(items, pct) {
     const td = pct(v, n);
     if (j - i > 1) {
       td.setAttribute("colspan", j - i);
+      td.classList.add("merged");   // 居中：靠右会让人以为左边那几列是空的
       td.title = `近 ${items.slice(i, j).map((x) => x[1]).join(" / ")} 年的分位都是 P${Math.round(v)}`
                + `（历史不够长时几个窗口是同一段样本；也可能就是处在每个窗口的同一位置）：`
                + `约 ${Math.round(v)}% 的有效交易日 PE 比现在低`;

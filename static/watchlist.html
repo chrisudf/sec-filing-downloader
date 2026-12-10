@@ -78,6 +78,8 @@
   td.tk a:hover { color: var(--accent); }
   td.tk a span { color: var(--muted); font-weight: 400; font-size: 11px; }
   td.pct { font-weight: 600; }
+  /* 几个窗口分位相同合成的一格（pctRun）：数字居中，否则看着像左边几列缺数 */
+  td.pct.merged { text-align: center; }
   /* 还原口径（估算）：细斜纹叠在分位底色上，任何底色上都看得见 */
   td.est { background-image: repeating-linear-gradient(135deg, rgba(255, 255, 255, .10) 0 2px,
                                                         transparent 2px 7px); }
