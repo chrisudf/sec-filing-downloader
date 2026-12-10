@@ -410,12 +410,13 @@ def summarize_series(series, last_px_date, key="pe_trailing", stale_days=7, min_
     sv3 = sorted(v[key] for v in s5 if v["date"] >= start3)
     ok3 = len(sv3) >= min_days
     lag = (last_px_date - date.fromisoformat(cur["date"])).days
-    return {"pe": x, "date": cur["date"], "fresh": lag <= stale_days,
+    return pb.blank_redundant_windows({"pe": x, "date": cur["date"], "fresh": lag <= stale_days,
             "ttm_period": cur["ttm_period"], "days10": len(sv10), "thin": len(sv10) < min_days,
             "r10": pb.rank_of(sv10, x) if len(sv10) >= min_days else None,
             "r5": pb.rank_of(sv5, x) if len(sv5) >= min_days else None,
             "r3": pb.rank_of(sv3, x) if ok3 else None,
-            "p3": {q: pb.pctile(sv3, q) for q in (10, 25, 50, 75, 90)} if ok3 else None}
+            "p3": {q: pb.pctile(sv3, q) for q in (10, 25, 50, 75, 90)} if ok3 else None},
+        s10[0]["date"])
 
 
 # ---- 联网 ----

@@ -609,6 +609,24 @@ def years_ago(n):
     return date.today() - timedelta(days=round(365.25 * n))
 
 
+def blank_redundant_windows(out, first):
+    """长窗口和短窗口是同一段样本时把长窗口的分位置空。原地改 out，返回 out。纯函数。
+
+    有效样本从 first 才开始：first 晚于 5 年窗口起点 -> 10y 里没有 5y 之外的数据，r10 与 r5
+    是同一段样本（SOFI/HOOD 盈利才一两年、TSLA 2022 年前亏损/近零被剔）；晚于 3 年窗口起点
+    -> r5 同理。重复的数摆出来像「10 年里也这么低」，留空更诚实。只看起点：样本中间被剔的段
+    （GOOG/AMZN 的一次性畸变、数据缺口）不算年份不够。out["short"] = 被置空的窗口年数。"""
+    out["first"] = first
+    out["short"] = []
+    if not first:
+        return out
+    for n, shorter in ((10, 5), (5, 3)):
+        if first > years_ago(shorter).isoformat() and out.get(f"r{n}") is not None:
+            out[f"r{n}"] = None
+            out["short"].append(n)
+    return out
+
+
 def pctile(sv, p):
     k = (len(sv) - 1) * p / 100.0
     f = int(k)
