@@ -858,3 +858,35 @@ def test_op_dd_merges_taxonomies_and_breaks_ties_stably():
         _fy([(2007, 5.0), (2008, 1.0)], "CHF")["ProfitLossFromOperatingActivities"]["units"]["CHF"])
     picks = {pr.op_annual_for_dd({"facts": tie})["2008-12-31"]["val"] for _ in range(5)}
     assert picks == {2.0}                      # EUR > CHF（按币种代码），每次都一样
+
+
+def test_blank_redundant_windows_by_sample_start():
+    """长窗口里没有短窗口之外的数据（样本起点晚于短窗口起点）-> 长窗口置空；只看起点。"""
+    def at(years):
+        return (TODAY - timedelta(days=round(365.25 * years))).isoformat()
+    full = {"r10": 10.0, "r5": 20.0, "r3": 30.0}
+    # SOFI 型：盈利才一年多 -> 10y、5y 都空，3y 留着
+    m = pr.pb.blank_redundant_windows(dict(full), at(1.5))
+    assert (m["r10"], m["r5"], m["r3"]) == (None, None, 30.0) and m["short"] == [10, 5]
+    # TSLA 型：起点在 3–5 年之间 -> 只空 10y
+    m = pr.pb.blank_redundant_windows(dict(full), at(4))
+    assert (m["r10"], m["r5"]) == (None, 20.0) and m["short"] == [10]
+    # GOOG/AMZN 型：起点在 5 年前（中间被剔的段不管）-> 全留
+    m = pr.pb.blank_redundant_windows(dict(full), at(7.8))
+    assert m["r10"] == 10.0 and m["short"] == [] and m["first"] == at(7.8)
+    # 起点未知（旧结果）-> 不动
+    assert pr.pb.blank_redundant_windows(dict(full), None)["r10"] == 10.0
+
+
+def test_summarize_blanks_long_window_from_span_start():
+    vals = [float(v) for v in range(300)]
+    b10 = dict(_band(vals), span={"start": (TODAY - timedelta(days=500)).isoformat()})
+    m = pr.summarize(b10, _band(vals, with_series=True), TODAY, KEY)
+    assert m["r10"] is None and m["r5"] is None and m["short"] == [10, 5]
+
+
+def test_clean_band_blanks_by_first_point():
+    series = [{"date": (TODAY - timedelta(days=299 - i)).isoformat(), KEY: float(i + 1),
+               "ttm_period": "q"} for i in range(300)]
+    c = pr.clean_band(series, {"q": 1.0}, KEY, 5.0)
+    assert c["r10"] is None and c["r5"] is None and c["r3"] is not None and c["short"] == [10, 5]

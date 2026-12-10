@@ -315,7 +315,7 @@ def clean_band(series, ratios, key, x):
         out[f"r{n}"] = pb.rank_of(sv, x) if ok else None
         if n == 3:
             out["p3"] = {q: pb.pctile(sv, q) for q in (10, 25, 50, 75, 90)} if ok else None
-    return out
+    return pb.blank_redundant_windows(out, min((d for d, _ in pts), default=None))
 
 
 def onetime_reading(facts, g, b10, close, px_date, key="pe_trailing"):
@@ -395,11 +395,13 @@ def summarize(b10, b5, last_px_date, key):
             r3 = pb.rank_of(sv3, x)
         p3 = (b5.get("recent") or {}).get("pctiles")
     lag = (last_px_date - date.fromisoformat(cur["date"])).days
-    return {"pe": x, "date": cur["date"], "fresh": lag <= STALE_DAYS,
+    series = b10.get("series")
+    first = (b10.get("span") or {}).get("start") or (series[0]["date"] if series else None)
+    return pb.blank_redundant_windows({"pe": x, "date": cur["date"], "fresh": lag <= STALE_DAYS,
             # 当前窗口的 TTM 每股分母（GAAP 带 = 稀释 EPS）：EPS 下修压力测试（bear_reading）要用
             "eps": cur.get("ttm_eps"),
             "ttm_period": cur.get("ttm_period"), "days10": b10["days"],
-            "thin": b10["thin_coverage"], "r10": r10, "r5": r5, "r3": r3, "p3": p3}
+            "thin": b10["thin_coverage"], "r10": r10, "r5": r5, "r3": r3, "p3": p3}, first)
 
 
 def band_reading(t, email, inputs, metric, key, last_px_date, series=False):

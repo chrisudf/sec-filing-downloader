@@ -152,18 +152,18 @@ function bandCells(m, hg) {
     : ot ? "还原口径有效样本不足 250 天"
     : m.thin ? `有效样本仅 ${m.days10} 天，不给分位` : "该窗口有效样本不足 250 天";
   // 斜纹叠在 background-image 上，底色只能写 background-color（background 简写会把斜纹清掉）
-  // 有效样本不够窗口年数（SOFI 盈利才一年多、TSLA 不到 4 年）：这一格实际是「全部有效样本」的分位，
-  // 和短窗口的数会一样。照常显示、淡色标出，悬停说明——不合并成一格（合并会让人以为左边几列缺数）
-  const days = ot ? est.days : m.days10;
-  const short = (n) => days != null && days < n * SHORT_FRAC * 252;
+  // 有效样本起点晚于短窗口起点：长窗口和短窗口是同一段样本，后端置空并在 short 里列出（pe_band.blank_redundant_windows）
+  const src = ot ? est : m;
   const pct = (v, n) => {
-    if (v == null) return el("td", { text: "—", cls: "na", title: why });
-    const s = short(n);
-    return el("td", { text: `P${Math.round(v)}`, cls: (ot ? "pct est" : "pct") + (s ? " short" : ""),
+    if (v == null) {
+      const short = (src.short || []).includes(n);
+      return el("td", { text: "—", cls: "na", title: short
+        ? `有效样本从 ${src.first} 才开始，不够 ${n} 年：这一列和更短的窗口是同一段样本，不重复给`
+        : why });
+    }
+    return el("td", { text: `P${Math.round(v)}`, cls: ot ? "pct est" : "pct",
                       title: (ot ? "还原口径：" : "")
-                             + (s ? `有效样本只有 ${days} 天（约 ${(days / 252).toFixed(1)} 年），不够 ${n} 年，`
-                                    + "这一格实际是全部有效样本的分位：约" : `近 ${n} 年里约`)
-                             + ` ${Math.round(v)}% 的有效交易日 PE 比现在低`,
+                             + `近 ${n} 年里约 ${Math.round(v)}% 的有效交易日 PE 比现在低`,
                       attrs: { style: `background-color:${shade(v)}` } });
   };
   const p3 = ot ? est.p3 : m.p3;
@@ -179,8 +179,6 @@ function bandCells(m, hg) {
 
 // 营业线 PE 合成一格：分位进悬停；和 GAAP（还原口径优先）的 10 年分位差 ≥ OP_DIVERGE 标 ≠
 const OP_DIVERGE = 20;
-// 有效样本 < 窗口年数 × 252 × SHORT_FRAC 天算「不够这个窗口」（剔除亏损/近零期会少掉一些天，留 20% 余量）
-const SHORT_FRAC = 0.8;
 function opCell(r) {
   const o = r.op || {};
   if (o.err) return el("td", { text: "n/a", cls: "na", title: o.err });

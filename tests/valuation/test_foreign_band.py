@@ -125,8 +125,9 @@ def test_summarize_series_windows():
     series[-1]["pe_trailing"] = 12.0
     m = fb.summarize_series(series, today)
     assert m["fresh"] and m["pe"] == 12.0 and m["days10"] == n and not m["thin"]
-    assert m["r10"] == pytest.approx(100 * 2 / n)
-    assert m["r3"] == m["r10"] and set(m["p3"]) == {10, 25, 50, 75, 90}
+    # 400 天样本：10y/5y 和 3y 是同一段，长窗口置空（pe_band.blank_redundant_windows）
+    assert m["r10"] is None and m["r5"] is None and m["short"] == [10, 5]
+    assert m["r3"] == pytest.approx(100 * 2 / n) and set(m["p3"]) == {10, 25, 50, 75, 90}
     # 样本不足 250 天：不给分位
     m = fb.summarize_series(series[-100:], today)
     assert m["thin"] and m["r10"] is None and m["p3"] is None
