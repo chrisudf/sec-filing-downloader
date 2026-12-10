@@ -200,3 +200,16 @@ def test_valuation_carries_r5_band_ntm_growth_ps():
     assert (v["ttm_pe"], v["r10"], v["r5"], v["r3"]) == (15.0, 30.0, 31.0, 32.0)
     assert v["p3"] == {"10": 12.0, "50": 16.0, "90": 20.0}
     assert v["ps"] is None and v["ps_r10"] is None and v["ntm_pe"] is None
+
+
+def test_valuation_growth_uses_onetime_adjusted():
+    """AMZN 2026 型：本财年预期含一次性项 -> growth 给扣除后的，原值在 growth_onetime。"""
+    d = {"asof": "2026-12-10", "rows": [
+        {"ticker": "AMZN", "close": 257.55, "gaap": {"pe": 30.0},
+         "fwd": {"growth": -0.164, "fy1_onetime": {"ps": 4.35, "fy1_adj": 8.45, "growth_adj": 0.265}}},
+        {"ticker": "BBB", "close": 10.0, "gaap": {"pe": 30.0}, "fwd": {"growth": 0.1}}]}
+    v = tc.valuation_from(d, "AMZN")
+    assert v["growth"] == 0.265
+    assert v["growth_onetime"] == {"raw": -0.164, "fy1_adj": 8.45, "ps": 4.35}
+    v = tc.valuation_from(d, "BBB")
+    assert v["growth"] == 0.1 and v["growth_onetime"] is None

@@ -67,7 +67,7 @@ import math
 import os
 import sys
 import tomllib
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from statistics import median
 from zoneinfo import ZoneInfo
@@ -465,10 +465,45 @@ def forward(close, cons, fy1_end=None, asof=None):
     return out
 
 
+FY1_OT_TOL = 0.35
+
+
+def fy1_onetime(gaap, close, fw, fy1_end):
+    """本财年一致预期是否含 TTM 里那笔一次性项 -> {"ps", "fy1_adj", "growth_adj"} 或 None。纯函数。
+
+    AMZN 2026：TTM 含 +$64B 营业外重估收益，分析师的 FY2026 预期（12.80）照单全收，FY2027
+    （10.69）不含，于是「EPS 增速」算出 −16%，实际扣掉后约 +26%。
+    每股一次性 = 含一次性的 TTM EPS − 扣除后的 TTM EPS（还原口径：clean = 收盘 ÷ 扣除后 PE，
+    含一次性 = clean × ratio）。三个条件都成立才扣，宁可不扣也不错扣：
+    - TTM 窗口末落在本财年后半段（TTM 四季里至少一半属于本财年。COHR 6 月财年：TTM 至 9 月只有
+      一季在 FY2027，一次性大概率在上财年）；
+    - 本财年预期离「含一次性」比离「扣除后」近——预期常是调整后口径，本来就不含（GOOG 2026：
+      含一次性 TTM 19.2、扣除后 11.4，FY2026 预期 12.9，不扣）；
+    - 本财年预期和含一次性的 TTM 相差 < FY1_OT_TOL（高增长时预期离两者都远，「近」没有意义）。"""
+    ot = (gaap or {}).get("onetime") or {}
+    f1, f2 = (fw or {}).get("fy1_eps"), (fw or {}).get("fy2_eps")
+    pe, ratio, end = ot.get("pe"), ot.get("ratio"), ot.get("ttm_end")
+    if not (_ok(f1) and _ok(f2) and pe and pe > 0 and ratio and end and close and fy1_end):
+        return None
+    e = date.fromisoformat(str(end))
+    if not fy1_end - timedelta(days=183) <= e <= fy1_end:
+        return None
+    clean = close / pe
+    ps = clean * ratio - clean
+    gross = clean + ps
+    if abs(f1 - gross) >= abs(f1 - clean) or not gross or abs(f1 - gross) / abs(gross) >= FY1_OT_TOL:
+        return None
+    adj = f1 - ps
+    return {"ps": ps, "fy1_adj": adj,
+            "growth_adj": f2 / adj - 1 if adj > 0 and f2 > 0 else None}
+
+
 def growth_flag(row):
     """下财年 EPS 预期增速 ≥ HG_GROWTH 且 TTM 分位（还原口径优先，10y 缺就退 5y、3y）
     < HG_RANK -> {"growth", "rank"}，否则 None。纯函数。"""
-    g = (row.get("fwd") or {}).get("growth")
+    fw = row.get("fwd") or {}
+    # 本财年预期含一次性项（fy1_onetime）时用扣除后的增速
+    g = (fw.get("fy1_onetime") or {}).get("growth_adj", fw.get("growth"))
     m = row.get("gaap") or {}
     if g is None or g < HG_GROWTH or "err" in m:
         return None
@@ -701,6 +736,10 @@ def collect(t, kind, email):
             row["notes"].append(why)
         row["fwd"] = (forward(row["close"], cons, fy1_end_of(row["yh"].get("last_fy_end")),
                               row["px_date"]) if cons is not None else {})
+        adj = fy1_onetime(row["gaap"], row["close"], row["fwd"],
+                          fy1_end_of(row["yh"].get("last_fy_end")))
+        if adj:
+            row["fwd"]["fy1_onetime"] = adj
         flag = one_time_flag(trend)
         if flag:
             row["fwd"]["fy1_suspect"] = flag
@@ -773,7 +812,13 @@ def _fwd_cells(fw):
         "⚠" if fw.get("fy1_suspect") and (fw.get("ntm_w1") or 0) > 0 else "")
     fy2 = _f(fw.get("fy2_pe"), suffix="x") + ("↓" if fw.get("fy2_down") else "")
     g = fw.get("growth")
-    return [ntm, fy2, rng, "—" if g is None else f"{g * 100:+.0f}%".replace("-", "−")]
+    adj = fw.get("fy1_onetime")
+    if adj:                 # 本财年预期含一次性项：显示扣除后的增速，≈ 与 TTM 列的还原口径同一记号
+        ga = adj.get("growth_adj")
+        gs = "—" if ga is None else "≈" + f"{ga * 100:+.0f}%".replace("-", "−") + "⚠"
+    else:
+        gs = "—" if g is None else f"{g * 100:+.0f}%".replace("-", "−")
+    return [ntm, fy2, rng, gs]
 
 
 OP_DIVERGE = 20     # 营业线与 GAAP 的 10 年分位差 ≥ 这么多个百分点才提示（KO、MO 型）
@@ -903,6 +948,9 @@ def csv_rows(rows):
                   "fy2_pe_lo", "fy2_pe_hi", "ntm_eps", "ntm_pe", "ntm_w1", "growth"):
             rec[k] = fw.get(k)
         rec["fy1_suspect"] = bool(fw.get("fy1_suspect"))
+        adj = fw.get("fy1_onetime") or {}
+        rec["fy1_onetime_ps"], rec["fy1_eps_adj"], rec["growth_adj"] = (
+            adj.get("ps"), adj.get("fy1_adj"), adj.get("growth_adj"))
         rv = r.get("rev") or {}
         for k in ("up30", "down30", "eps", "eps_30d"):
             rec[f"fy2_rev_{k}"] = rv.get(k)

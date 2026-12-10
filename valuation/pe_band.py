@@ -544,7 +544,51 @@ def is_recurring_seasonal(anom_q, sign, omap, covered, min_recur=2):
     return n >= min_recur and 2 * n >= len(others)
 
 
-def _window_verdict(items, anom_k, omap, covered):
+# 爬升豁免：向上离群季的净利增量里，至少这个比例由营业利润的增量带来（都比「其余三季中位」，
+# 营业利润用 op_income_rows 的税后口径）= 业务真实增长，不是营业线以下的一次性收益。
+# 比金额不比倍数：刚转盈时有经营杠杆，净利倍数天然比营业利润大（TSLA 2021Q2 净利 ×3.2、
+# 营业利润 ×2.2，按倍数会被误剔）。GOOG/AMZN 2026 的股权重估在营业线以下，营业利润几乎没动，照旧剔
+RAMP_OP_FRAC = 0.5
+RAMP_NEW_HIGH = 1.2
+RAMP_REV = 1.1
+
+
+def _op_backed(q, pool, op, frac=RAMP_OP_FRAC, ni_all=None, rev=None):
+    """向上离群季 q 是不是「涨上去并保持住、由营业利润带起来」的爬升（只用窗内季度，不看未来）。纯函数。
+
+    四个条件：q 之前窗内有季度（爬升要有起点）；q 之后的季度都不低于 q 之前那几季的中位（没跌回去）；
+    创新高——q 的净利 ≥ 它之前 8 季最高值 × RAMP_NEW_HIGH（ni_all 给了且之前至少 4 季时才查。META 2019 型：
+    FTC 罚款压低 Q1/Q2'19，Q4'19 恢复正常相对它们「跳升」、营业利润也跟着，但只比 2018 高点高 7%，是恢复
+    不是爬升；NVDA 2023 是周期低谷后的爬升，Jul-23 是前高的 2 倍，算）；
+    营收跟着涨——q 的营收 ≥ q 之前窗内季度营收中位 × RAMP_REV（rev 给了时查；缺数不豁免。MSTR 型：
+    比特币公允价值变动记在营业利润里，营业利润和净利一起「爬升」，营收没动）；
+    净利增量至少 frac 由营业利润增量带来。"""
+    others = [k for k, _ in pool if k != q]
+    if q not in op or any(k not in op for k in others):
+        return False
+    vals = dict(pool)
+    before = [vals[k] for k in others if k < q]
+    if not before:
+        return False
+    base = statistics.median(before)
+    if any(vals[k] < base for k in others if k > q):
+        return False
+    if rev is not None:
+        bk = [k for k in others if k < q]
+        if q not in rev or any(k not in rev for k in bk):
+            return False
+        if rev[q]["val"] < RAMP_REV * statistics.median(rev[k]["val"] for k in bk):
+            return False
+    if ni_all:
+        prior = [v["val"] for k, v in sorted(ni_all.items()) if k < q][-8:]
+        if len(prior) >= 4 and vals[q] < RAMP_NEW_HIGH * max(prior):
+            return False
+    d_ni = vals[q] - statistics.median(vals[k] for k in others)
+    d_op = op[q]["val"] - statistics.median(op[k]["val"] for k in others)
+    return d_ni > 0 and d_op >= frac * d_ni
+
+
+def _window_verdict(items, anom_k, omap, covered, op=None, trace=None, ni_all=None, rev=None):
     """整窗四季的畸变裁决 -> (anomalous, anom_q, seasonal_q)。
 
     季节性豁免此前只裁单一 argmax（0022 C0）：豁免掉季节峰值季之后，窗内**并存**
@@ -552,7 +596,9 @@ def _window_verdict(items, anom_k, omap, covered):
     「稳定季节性保留」——合成复现：TTM EPS 吹大 25%、PE 少算 20%、零留痕。
     修法：argmax 属季节结构时把它从窗里拿掉、对剩余季度重跑 leave-one-out，
     亚军仍越界且自身不属季节结构时照旧整窗标畸变。循环处理"窗内多个季节季"；
-    剩 <3 季时停止——2 季的 leave-one-out 退化为两点互比，没有干净中位可言。"""
+    剩 <3 季时停止——2 季的 leave-one-out 退化为两点互比，没有干净中位可言。
+    op（季度营业利润，与 ni 同形）给了时，向上离群且营业利润同步跳升的季（_op_backed）
+    按真实增长处理：和季节季一样从窗里拿掉再看剩余季度，trace["ramp_q"] 留痕。"""
     seasonal_q = None
     pool = list(items)
     while len(pool) >= 3:
@@ -563,11 +609,16 @@ def _window_verdict(items, anom_k, omap, covered):
             seasonal_q = seasonal_q or anom_q
             pool = [(k, v) for k, v in pool if k != anom_q]
             continue
+        if op and sign > 0 and _op_backed(anom_q, pool, op, ni_all=ni_all, rev=rev):
+            if trace is not None:
+                trace.setdefault("ramp_q", anom_q)
+            pool = [(k, v) for k, v in pool if k != anom_q]
+            continue
         return True, anom_q, seasonal_q
     return False, None, seasonal_q
 
 
-def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None):
+def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None, op_q=None, rev_q=None):
     """滚动四季 TTM EPS，附「最早可知日」= 四个季度里最晚的 filed 日。
 
     附一次性畸变标记（anomalous）：单季净利偏离同窗中位季 > ANOM_K 倍即整窗标记。
@@ -577,7 +628,8 @@ def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None):
     季节性豁免（0008，0022 改由 _window_verdict 裁决）：离群季属季节结构时保留窗口
     并标 seasonal_q；豁免季节季后窗内仍有越界的一次性季则照旧整窗标畸变（C0），
     判据/密度闸/代价见 is_recurring_seasonal 与 _window_verdict 的 docstring。
-    对超高速 ramp（NVDA 2023 型）单年阶跃仍照剔（跨年不重现）。
+    超高速 ramp（NVDA 2023、TSLA 2021 型）：给了 op_q 且营业利润同步跳升的不剔（_op_backed，
+    2026-12-10 起；此前单年阶跃照剔）。没有 op_q 时行为不变。
     omap/covered 可由调用方传入复用（compute_band 的 FY 层豁免用同一套表），
     None 则自建；两者必须来自同一 ni_q。
     """
@@ -600,10 +652,11 @@ def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None):
                     max(s["first_filed"] for s in sh))
         if not known:
             continue
+        trace = {}
         if anom_k:
             anomalous, anom_q, seasonal_q = _window_verdict(
                 [(k, v["val"]) for k, v in window], anom_k,
-                omap or {}, covered or set())
+                omap or {}, covered or set(), op=op_q, trace=trace, ni_all=ni_q, rev=rev_q)
         else:
             anomalous, anom_q, seasonal_q = False, None, None
         pts.append({"period_end": window[-1][0], "known_from": known,
@@ -614,7 +667,8 @@ def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None):
                     "anom_q": anom_q if anomalous else None,
                     # 被剔窗口不再列为"季节性保留"——seasonal_windows 的语义是
                     # 「被豁免 = 留在分布里」，剔了还挂季节标签会误导核对
-                    "seasonal_q": seasonal_q if not anomalous else None})
+                    "seasonal_q": seasonal_q if not anomalous else None,
+                    "ramp_q": trace.get("ramp_q") if not anomalous else None})
     return sorted(pts, key=lambda p: p["known_from"])
 
 
@@ -874,8 +928,19 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
     # 换分母只免疫营业线以下的那一类
     _omap = loo_outlier_map(ni_q) if ANOM_ON else {}
     _cov = loo_covered_periods(ni_q) if ANOM_ON else set()
+    # 爬升豁免只给净利带：opeps 带的分子就是营业利润，拿它自证会把营业线以内的一次性也放行
+    _op_q = _rev_q = None
+    if metric == "eps":
+        try:
+            _op_q = op_income_rows(facts)[1] or None
+            _rev_q = derive_q4(pick(facts, REV_TAGS, "quarterly", {"USD"}, prefer_max=True),
+                               pick(facts, REV_TAGS, "annual", {"USD"}, prefer_max=True)) or None
+        except Exception:      # 营业利润/营收取不齐（金融股等）：不豁免，行为同以前
+            _op_q = _rev_q = None
+        if not _rev_q:
+            _op_q = None       # 没有营收就判不了爬升，不豁免
     pts = build_ttm_eps(ni_q, sh_q, anom_k=(ANOM_K if ANOM_ON else None),
-                        omap=_omap, covered=_cov)
+                        omap=_omap, covered=_cov, op_q=_op_q, rev_q=_rev_q)
     if not pts:
         raise RuntimeError(f"{ticker} 无法构造连续四季 TTM EPS")
 

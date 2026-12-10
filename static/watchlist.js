@@ -217,12 +217,20 @@ function fwdCells(fw, labels, rv) {
     ntm.append(mark("⚠", `本财年一致预期 90 天内 ${pctPct(f.j0)}、下财年仅 ${pctPct(f.j1)}——`
                           + "疑似一次性收益进了预期，混了本财年的 NTM PE 偏低不可信，看下财年"));
   }
-  const g = fw.growth;
+  const pctTxt = (v) => `${v >= 0 ? "+" : "−"}${Math.abs(Math.round(v * 100))}%`;
+  const adj = fw.fy1_onetime;      // 本财年预期含一次性项（pe_rank.fy1_onetime）：显示扣除后的增速
+  const g = adj ? adj.growth_adj : fw.growth;
   const growth = el("td", g == null
     ? { text: "—", cls: "na", title: "本财年或下财年预期不为正，增速没有意义" }
-    : { text: `${g >= 0 ? "+" : "−"}${Math.abs(Math.round(g * 100))}%`,
+    : { text: (adj ? "≈" : "") + pctTxt(g),
         attrs: g < 0 ? { style: "color: var(--err)" } : {},
         title: "下财年 ÷ 本财年一致预期 EPS − 1" });
+  if (adj) {
+    growth.append(mark("⚠", `本财年一致预期 EPS ${fw.fy1_eps.toFixed(2)} 含 TTM 里的一次性项`
+      + `（约每股 ${adj.ps >= 0 ? "+" : "−"}${Math.abs(adj.ps).toFixed(2)}，见 TTM PE 的 ⚠），下财年 `
+      + `${fw.fy2_eps.toFixed(2)} 不含。扣除后本财年约 ${adj.fy1_adj.toFixed(2)}，增速 `
+      + `${g == null ? "—" : pctTxt(g)}；原始口径 ${fw.growth == null ? "—" : pctTxt(fw.growth)}`));
+  }
   let rng = "—";
   if (fw.fy2_pe_lo !== undefined) {
     rng = `${fmtNum(fw.fy2_pe_lo)}–${fw.fy2_low_nonpos ? "含亏损" : fmtNum(fw.fy2_pe_hi)}`;
@@ -296,6 +304,11 @@ function sortKey(r, path) {
   // 疑含一次性项的 GAAP 分位按还原口径排（与表格显示的一致）
   if (grp === "bear" || grp === "op_dd") {
     const v = (r[grp] || {})[k];
+    return v == null ? [1, 0] : [0, v];
+  }
+  // 本财年预期含一次性项的增速按扣除后排（与表格显示的一致）
+  if (path === "fwd.growth" && (r.fwd || {}).fy1_onetime) {
+    const v = r.fwd.fy1_onetime.growth_adj;
     return v == null ? [1, 0] : [0, v];
   }
   const ot = grp === "gaap" && (r.gaap || {}).onetime;
