@@ -1013,9 +1013,11 @@ put(ws, "A1", "数据出处与调整口径", TITLE, border=False)
 _SH_STATUS = {"counted": "已计入 DCF 与 SOTP",
               "over_cap": "申报账面值超过 XBRL 投资类科目上限，未计入",
               "unverified": "XBRL 无投资类科目可核对，未计入",
+              "no_source": "申报金额在 XBRL 和财报原文里都找不到，未计入",
               "none_eligible": "申报项均已在净现金或营业利润里，未另加"}
 _sh_rows = ([("战略持股", _SH_STATUS.get(_SH.get("status"), "") + "："
-              + "；".join(f"{it['name']}（{it.get('reason') or '计入'}）"
+              + "；".join(f"{it['name']}（{it.get('reason') or '计入'}"
+                         + (f"，核对：{it['evidence']}" if it.get("evidence") else "") + "）"
                          for it in _SH.get("items") or []))] if _SH else [])
 sources = [
     ("下载器 manifest", d["manifest"].strip()),

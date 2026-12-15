@@ -18,6 +18,8 @@ import re
 import sys
 from datetime import date, timedelta
 
+import holdings_evidence
+
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 facts = json.load(open(sys.argv[2], encoding="utf-8"))
 OUT = sys.argv[3]
@@ -31,6 +33,15 @@ if len(sys.argv) > 5:
         SECTIONS_RAW = open(sys.argv[5], encoding="utf-8").read()
     except OSError:
         SECTIONS_RAW = ""
+# argv[6]（可选）：财报全文纯文本 {文件名: 正文}，核对战略持股金额的出处用。没传 = 不核对
+# （老调用点逐位不变）；传了却读不出来 = None，有持股申报时打黄旗，不装作核对过。
+FILING_TEXTS, FILING_TEXTS_GIVEN = None, len(sys.argv) > 6
+if FILING_TEXTS_GIVEN:
+    try:
+        FILING_TEXTS = json.load(open(sys.argv[6], encoding="utf-8"))
+        FILING_TEXTS = FILING_TEXTS if isinstance(FILING_TEXTS, dict) and FILING_TEXTS else None
+    except (OSError, ValueError):
+        FILING_TEXTS = None
 
 MODE = cfg.get("mode", facts.get("mode", "standard"))
 
@@ -1235,7 +1246,8 @@ def holdings_xbrl_cap(facts, max_age_days=400):
     return round(sum(p[1] for p in parts.values()), 1), parts
 
 
-def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_out=None):
+def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_out=None,
+                             evidence=None):
     """判断层申报的战略持股 -> (计入 DCF/SOTP 的税后价值 $M, 明细 dict|None, [[level, msg]])。
 
     没申报（None 或 []）返回 (0.0, None, [])：调用方加 0.0，输出逐位不变。
@@ -1249,11 +1261,14 @@ def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_
       若没扣，加回就是重复。所以只在合计 <= ppce_out（期后事件里 reflected_in_net_cash=true
       的净现金流出之和）时计入，否则期后部分整体不计入（黄旗），报告期末账面值照常计入。
       上限核对只看报告期末账面值——XBRL 里本来就没有期后的钱。
+    - evidence（holdings_evidence.check_holding 的结果，与 items 逐项对应；None = 没核对）：
+      账面值在 XBRL 和财报全文里都找不到 → 该项不计入（红旗，打回一次）；期后金额找不到
+      → 期后部分不计入（黄旗）
     计入的每项：(账面值 + 期后追加) × (1 − 折价) − 21% × max(0, 折价后 − 成本 − 期后追加)；
     没给成本按账面值全额计税（期后追加是刚投的现金，按成本处理）。"""
     if not items:
         return 0.0, None, []
-    rows, warns = [], []
+    rows, warns, no_source, post_missing, older = [], [], [], [], []
 
     def _net(cv, pp, kind, basis):
         v = (cv + pp) * (1 - HOLD_DISCOUNT[kind])
@@ -1284,6 +1299,19 @@ def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_
                        cost_basis_musd=round(float(basis), 1) if has_basis else None,
                        post_period_musd=round(float(pp), 1) if _isnum(pp) and pp > 0 else 0.0,
                        _basis=float(basis) if has_basis else 0.0)
+            ev = evidence[i] if evidence is not None else None
+            if ev is not None:
+                row["evidence"] = ev["detail"]
+                if ev["post_ok"] is False:
+                    post_missing.append(name)
+                    row["post_period_musd"] = 0.0
+                if ev["ok"] and ev.get("older"):
+                    older.append(f"{name} {row['carrying_musd']:,.0f}M（{ev['detail']}）")
+                if not ev["ok"]:
+                    row.update(counted=False, reason="金额找不到出处")
+                    no_source.append(f"{name} {row['carrying_musd']:,.0f}M（{ev['detail']}）")
+                    for k in ("_basis", "cost_basis_musd", "post_period_musd"):
+                        row.pop(k)
         rows.append(row)
     elig = [r for r in rows if r["counted"]]
     cv_sum = round(sum(r["carrying_musd"] for r in elig), 1)
@@ -1293,7 +1321,19 @@ def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_
         pp = r["post_period_musd"] if pp_ok else 0.0
         v, tax, net = _net(r["carrying_musd"], pp, r["kind"], r.pop("_basis"))
         r.update(after_discount_musd=round(v, 1), tax_musd=round(tax, 1), net_musd=round(net, 1))
-    status = "counted" if elig else "none_eligible"
+    status = "counted" if elig else "no_source" if no_source else "none_eligible"
+    if no_source:
+        warns.append(["red",
+                      "战略持股金额找不到出处，以下各项未计入——" + "；".join(no_source)
+                      + "。请改成财报附注或资产负债表里**最新报告期末**的原数；账面值若是几行"
+                      "加减出来的，把各行原数写进 carrying_components_musd（减项写负数）；"
+                      "找不到原数就删掉这一项"])
+    if older:
+        warns.append(["yellow", "战略持股金额只在较早的财报里找到，最新一期里没有，可能是上期余额"
+                      "（仍计入，请核对）——" + "；".join(older)])
+    if post_missing:
+        warns.append(["yellow", "期后追加投资的金额在财报原文里找不到，期后部分未计入——"
+                      + "、".join(post_missing)])
     if elig and cap is None:
         status = "unverified"
         warns.append(["yellow",
@@ -1572,7 +1612,14 @@ if cfg.get("strategic_holdings"):
                      and _isnum(e.get("net_cash_impact_musd")) and e["net_cash_impact_musd"] < 0)
     _HOLD, _HOLD_D, _HOLD_W = strategic_holdings_value(
         cfg["strategic_holdings"], _HOLD_CAP, cfg["shares"], _HOLD_PARTS,
-        ppce_out=_PPCE_OUT)
+        ppce_out=_PPCE_OUT,
+        evidence=None if FILING_TEXTS is None else [
+            holdings_evidence.check_holding(it if isinstance(it, dict) else {}, facts,
+                                            HOLD_CAP_KEYS, FILING_TEXTS,
+                                            facts.get("fx_to_usd") or 1.0)
+            for it in cfg["strategic_holdings"]])
+    if FILING_TEXTS_GIVEN and FILING_TEXTS is None:
+        _HOLD_W.append(["yellow", "财报全文读不出来，战略持股金额本次没有核对出处"])
 else:
     _HOLD, _HOLD_D, _HOLD_W = 0.0, None, []
 _hold_ps = _HOLD / cfg["shares"]
