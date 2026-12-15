@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 
+import openpyxl
 import pytest
 
 from app.services.valuation_checks import _validate_judgment
@@ -80,6 +81,37 @@ def test_foreign_currency_text_is_compared_after_fx():
     t = "(in millions) equity investments 100,000"
     assert find_in_text(3072.2, t, fx=0.030722)
     assert find_in_text(3150, t, fx=0.030722) is None
+
+
+def test_unconverted_local_currency_is_not_proof():
+    """忘了换算的本币数和原文一模一样——除非原文写明是美元，否则不认。"""
+    t = "(in millions) equity investments 100,000"
+    assert find_in_text(100000, t, fx=0.030722) is None
+    assert find_in_text(5000, "equity investments of US$5.0 billion", fx=0.030722)
+    assert find_in_text(5000, "equity investments of NT$5.0 billion", fx=0.030722) is None
+
+
+def test_years_are_not_amounts():
+    t = "(in millions) equity investments as of September 30, 2026 and 2025 were"
+    assert find_in_text(2026, t) is None and find_in_text(2025, t) is None
+
+
+@pytest.mark.parametrize("head", [
+    "(Millions of dollars)", "($ in millions)",
+    "(in millions, except number of shares, which are reflected in thousands)"])
+def test_unit_heading_variants(head):
+    assert find_in_text(2865, head + " SpaceX equity investment 2,865")
+
+
+def test_newest_filing_is_cited_and_older_only_match_is_marked():
+    t = {"X_10-K_2025-12-31.htm": MM + "equity investments 2,865 7,777",
+         "X_10-Q_2026-09-30.htm": MM + "equity investments 2,865"}
+    r = check_holding(_item(carrying_value_musd=2865), {}, KEYS, t)
+    assert r["ok"] and not r["older"] and "10-Q" in r["detail"]
+    r = check_holding(_item(carrying_value_musd=7777), {}, KEYS, t)
+    assert r["ok"] and r["older"] and "10-K" in r["detail"]
+    v, d, w = value_fn([_item()], 400.0, 100.0, evidence=[dict(OK, older=True)])
+    assert v == pytest.approx(200.1) and any(lv == "yellow" and "较早的财报" in m for lv, m in w)
 
 
 # ======================= XBRL 优先，往期数不认 =======================
@@ -207,6 +239,12 @@ def test_engine_end_to_end(tmp_path):
 
     bad = _engine(tmp_path, [_item(carrying_value_musd=310.0)], good, "bad")
     assert bad["meta"]["strategic_holdings"]["status"] == "no_source"
+
+    x = tmp_path / "r.xlsx"
+    subprocess.run([sys.executable, str(BUILD), str(tmp_path / "o_ok.json"), str(x)], check=True, env=ENV,
+                   capture_output=True)
+    cells = [c.value for row in openpyxl.load_workbook(x)["出处"].iter_rows() for c in row]
+    assert any("核对：10-Q" in str(c) for c in cells)
     assert any(lv == "red" and "找不到出处" in m for lv, m in bad["warnings_global"])
 
 

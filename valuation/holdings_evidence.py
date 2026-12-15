@@ -28,6 +28,7 @@ _CTX_RE = re.compile(
 _NUM_RE = re.compile(
     r"(?<![\d.,])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?![\d]|[.,]\d)"
     r"(?:\s*(billion|million|thousand)\b)?", re.I)
+_USD_RE = re.compile(r"(?:US|U\.S\.|USD)\s*\$?\s*$")
 _UNIT = {"billion": 1e9, "million": 1e6, "thousand": 1e3}
 REL_TOL = 0.01          # 「$3.9 billion」这类约数最多容许的相对误差
 FX_TOL = 0.001          # 非美元申报：原文是本币，按 FACTS 的同一个现汇折算后比，只差舍入
@@ -41,13 +42,15 @@ def _isnum(v):
 def table_multiplier(text):
     """这份财报表格里不带单位的数是什么量级 -> 1e6 / 1e3 / None（看不出来）。
 
-    数「in millions」和「in thousands」谁多。看错会差 1000 倍：千美元申报的公司，表里的
+    数 millions 和 thousands 两个词谁多（表头写法不一：in millions / Millions of dollars）；
+    一样多算百万——「in millions, except number of shares, which are reflected in thousands」
+    是常见表头。看错会差 1000 倍：千美元申报的公司，表里的
     2,865 是 $2.9M，不能拿来证明 $2,865M。"""
-    m = len(re.findall(r"\bin millions\b", text, re.I))
-    k = len(re.findall(r"\bin thousands\b", text, re.I))
-    if m == k:
+    m = len(re.findall(r"\bmillions\b", text, re.I))
+    k = len(re.findall(r"\bthousands\b", text, re.I))
+    if not m and not k:
         return None
-    return 1e6 if m > k else 1e3
+    return 1e6 if m >= k else 1e3
 
 
 def find_in_text(value_musd, text, fx=1.0):
@@ -65,13 +68,15 @@ def find_in_text(value_musd, text, fx=1.0):
             unit = _UNIT[word]
             tol = min(0.5 * 10 ** -len(raw.partition(".")[2]) * unit, REL_TOL * want)
         else:
-            # 两位以内的裸数（页码、附注号、百分比）不当金额
-            if mult is None or len(raw.replace(",", "").partition(".")[0]) < 3:
+            # 两位以内的裸数（页码、附注号、百分比）不当金额；四位以上没有千分位的是年份或编号
+            digits = len(raw.replace(",", "").partition(".")[0])
+            if mult is None or digits < 3 or (digits > 3 and "," not in raw):
                 continue
             unit, tol = mult, 0.5e6
         got = n * unit
-        ok = abs(got - want) <= tol + 1
-        if not ok and fx and abs(fx - 1) > 1e-9:
+        if abs(fx - 1) < 1e-9 or _USD_RE.search(text[max(0, m.start() - 8):m.start()]):
+            ok = abs(got - want) <= tol + 1
+        else:       # 本币数必须折算后才对得上：直接相等说明判断层忘了换算
             ok = abs(got * fx - want) <= FX_TOL * want
         if not ok:
             continue
@@ -102,6 +107,12 @@ def find_in_xbrl(value_musd, facts, keys):
     return old
 
 
+def _file_date(name):
+    """下载器的文件名带期末日（AMZN_10-Q_2026-09-30.htm）-> "2026-09-30"；没有返回空串。"""
+    m = re.search(r"\d{4}-\d{2}-\d{2}", name)
+    return m.group(0) if m else ""
+
+
 def check_amount(value_musd, facts, keys, texts, fx=1.0):
     """一个金额的出处 -> dict(ok, where, detail)。
 
@@ -114,10 +125,13 @@ def check_amount(value_musd, facts, keys, texts, fx=1.0):
     if hit:
         return dict(ok=False, where="stale",
                     detail=f"这是 XBRL {hit[0].replace('_instant', '')} 在 {hit[1]} 的数，不是最新一期")
-    for fn, text in (texts or {}).items():
+    # 从最新一期往回找：新旧两份都有时引新的；只在旧的里有，说明可能是上期余额（older）
+    files = sorted((texts or {}).items(), key=lambda kv: _file_date(kv[0]), reverse=True)
+    for fn, text in files:
         snip = find_in_text(value_musd, text, fx)
         if snip:
-            return dict(ok=True, where=fn, detail=snip)
+            return dict(ok=True, where=fn, detail=snip,
+                        older=_file_date(fn) < _file_date(files[0][0]))
     return dict(ok=False, where=None, detail="XBRL 投资类科目和财报全文里都找不到这个金额")
 
 
@@ -137,11 +151,11 @@ def component_error(item):
 
 
 def check_holding(item, facts, keys, texts, fx=1.0):
-    """一笔持股申报的出处 -> dict(ok, detail, post_ok, post_detail)。
+    """一笔持股申报的出处 -> dict(ok, detail, older, post_ok, post_detail)。
 
     先按整数找；找不到而判断层给了 carrying_components_musd（账面值是附注里几行加减出来
     的，例如 Level 1 + Level 2），就要求每一项都找得到、合计对得上。
-    post_ok：没报期后追加投资时为 None。"""
+    older：只在较早的那份财报里找到。post_ok：没报期后追加投资时为 None。"""
     r = check_amount(item.get("carrying_value_musd"), facts, keys, texts, fx)
     if not r["ok"] and item.get("carrying_components_musd") is not None:
         err = component_error(item)
@@ -152,9 +166,9 @@ def check_holding(item, facts, keys, texts, fx=1.0):
                      for p in item["carrying_components_musd"]]
             bad = [f"{abs(p):,.0f}M：{c['detail']}" for p, c in parts if not c["ok"]]
             r = (dict(ok=False, where=None, detail="拆项里 " + "；".join(bad)) if bad else
-                 dict(ok=True, where="components",
+                 dict(ok=True, where="components", older=any(c.get("older") for _, c in parts),
                       detail="拆项 " + "；".join(f"{p:+,.0f}M（{_src(c)}）" for p, c in parts)))
-    out = dict(ok=r["ok"], detail=_src(r), post_ok=None, post_detail=None)
+    out = dict(ok=r["ok"], detail=_src(r), older=bool(r.get("older")), post_ok=None, post_detail=None)
     pp = item.get("post_period_investment_musd")
     if _isnum(pp) and pp > 0:
         # 期后投的钱不可能在报告期末的 XBRL 科目里，只认原文

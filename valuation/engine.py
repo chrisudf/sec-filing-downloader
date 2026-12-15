@@ -1268,7 +1268,7 @@ def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_
     没给成本按账面值全额计税（期后追加是刚投的现金，按成本处理）。"""
     if not items:
         return 0.0, None, []
-    rows, warns, no_source, post_missing = [], [], [], []
+    rows, warns, no_source, post_missing, older = [], [], [], [], []
 
     def _net(cv, pp, kind, basis):
         v = (cv + pp) * (1 - HOLD_DISCOUNT[kind])
@@ -1305,6 +1305,8 @@ def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_
                 if ev["post_ok"] is False:
                     post_missing.append(name)
                     row["post_period_musd"] = 0.0
+                if ev["ok"] and ev.get("older"):
+                    older.append(f"{name} {row['carrying_musd']:,.0f}M（{ev['detail']}）")
                 if not ev["ok"]:
                     row.update(counted=False, reason="金额找不到出处")
                     no_source.append(f"{name} {row['carrying_musd']:,.0f}M（{ev['detail']}）")
@@ -1326,6 +1328,9 @@ def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_
                       + "。请改成财报附注或资产负债表里**最新报告期末**的原数；账面值若是几行"
                       "加减出来的，把各行原数写进 carrying_components_musd（减项写负数）；"
                       "找不到原数就删掉这一项"])
+    if older:
+        warns.append(["yellow", "战略持股金额只在较早的财报里找到，最新一期里没有，可能是上期余额"
+                      "（仍计入，请核对）——" + "；".join(older)])
     if post_missing:
         warns.append(["yellow", "期后追加投资的金额在财报原文里找不到，期后部分未计入——"
                       + "、".join(post_missing)])
