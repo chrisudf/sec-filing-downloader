@@ -471,7 +471,10 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
         job["detail"] = f"分部对照不可用（{type(e).__name__}: {e!r:.80}），本次不做 seg1_share 对照"
 
     job["step"] = "sections"
-    await _run([PY, str(VAL / "extract_sections.py"), str(wd / "sections.json"), *htms], wd)
+    # 全文另存一份给引擎核对战略持股金额的出处（摘录不全：2026-11-02 那批 7 笔持股只有
+    # 3 笔的金额在摘录里，全文里 7 笔都有）
+    await _run([PY, str(VAL / "extract_sections.py"), "--text-out", str(wd / "filings_text.json"),
+                str(wd / "sections.json"), *htms], wd)
     sections = (wd / "sections.json").read_text(encoding="utf-8")
 
     job["step"] = "judgment"
@@ -738,7 +741,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
         # 形状、无法与披露对账（写 [] 永远能过）。参数可选，老调用点不受影响。
         await _run([PY, str(VAL / "engine.py"), str(wd / "config.json"), str(wd / "facts.json"),
                     str(wd / "valuation.json"), str(fdir / "manifest.csv"),
-                    str(wd / "sections.json")], wd)
+                    str(wd / "sections.json"), str(wd / "filings_text.json")], wd)
         val = json.loads((wd / "valuation.json").read_text(encoding="utf-8"))
         # 全局通道（0015）一并计入：按构造它今天只有 yellow（vintage/带滞后都是
         # 数据事实），但 red 统计漏一个通道 = 未来某个全局 red 会静默放行连续性锚

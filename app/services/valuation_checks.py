@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 
+from valuation.holdings_evidence import component_error
+
 
 # PE 锚口径声明（0029）的合法取值——必须与 engine.py 的 PE_REGIMES 逐字一致
 # （tests/valuation/test_regime_gate.py 钉住）：校验层放行的值引擎却不认，red 永远消不掉
@@ -242,6 +244,9 @@ def _validate_judgment(d: dict, mode: str = "standard",
                 raise ValueError(f"strategic_holdings[{i}].{_k} 须为非负数字（$M）或省略")
         if not str(e.get("source") or "").strip():
             raise ValueError(f"strategic_holdings[{i}].source 必填（财报附注出处）")
+        _err = component_error(e)
+        if _err:
+            raise ValueError(f"strategic_holdings[{i}].{_err}")
     if not str(d.get("strategic_holdings_note") or "").strip():
         raise ValueError(
             "strategic_holdings_note 必填：写明在哪份财报的哪一节核对了投资/持股"

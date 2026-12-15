@@ -11,7 +11,10 @@ python valuation\fetch_facts.py NVDA facts.json you@email.com
 # 2. 判断层写 config.json（假设 + 出处），schema 见下
 
 # 3. 引擎计算（PE 法 / 十年 FCFF DCF / SOTP + 反向 DCF + 敏感性）
-python valuation\engine.py config.json facts.json valuation.json [manifest.csv]
+#    要核对战略持股金额的出处，先导出财报全文，再把后三个文件都传给引擎：
+#    python valuation\extract_sections.py --text-out filings_text.json sections.json A.htm B.htm
+#    python valuation\engine.py config.json facts.json valuation.json manifest.csv sections.json filings_text.json
+python valuation\engine.py config.json facts.json valuation.json [manifest.csv [sections.json [filings_text.json]]]
 
 # 4. 生成六表 Excel（默认 reports/{T}_valuation_{date}.xlsx）
 python valuation\build_report.py valuation.json
@@ -33,6 +36,7 @@ python valuation\verify_report.py valuation.json reports\NVDA_valuation_2026-07-
   "strategic_holdings": [                  // 必填（判断层输出时）；没有写 []。手写 config 可省略
     {"name": "某私营公司优先股", "kind": "private",   // private 打 20% 折价 / public 不打折
      "carrying_value_musd": 5000,          // 资产负债表账面值 $M，不是 持股比例×估值
+     "carrying_components_musd": [4200, 800],  // 可选：账面值由几行原数加减而来时逐项写
      "cost_basis_musd": 1000,              // 可选；缺省按全额计 21% 未实现收益税
      "in_net_cash": false, "income_in_operating_income": false,   // 显式 false 才计入
      "source": "10-Q Note 4"}
@@ -197,6 +201,12 @@ AMZN 的 Anthropic/OpenAI 持股（2026-09-24 面板审计估约 $18.7/股税后
 - **拿不准一律不计入**：两个布尔必须显式 false；XBRL 没有投资类科目可核对 → 黄旗、
   不计入；申报账面值合计超过 XBRL 投资类科目合计（`holdings_xbrl_cap`，只当上限，科目时效
   以 `data_latest` 为锚）→ 红旗打回判断层一次，仍超则不计入。
+- **金额要有出处**（`holdings_evidence.py`，2026-12-15）：服务里跑的估值会把财报全文传给引擎，
+  每笔账面值必须对上 XBRL 投资类科目的最新一期，或出现在全文里且挨着投资类字眼（带单位的约数
+  按它的精度比，最多差 1%；表格数按「in millions / in thousands」换算）。找不到、或只对上 XBRL
+  往期的数 → 该项不计入 + 红旗打回一次。加减出来的账面值用 `carrying_components_musd` 逐项核对；
+  期后追加投资只认原文，找不到 → 期后部分不计入 + 黄旗。`cost_basis_musd` **不核对**（多为推算）。
+  核不出的：抄了同一张表里另一笔投资的数；XBRL 没标而原文并列了两期时抄了上期的数。
 - **成本从 XBRL 推**（0034）：计量替代法的累计上调/下调/减值有标准标签，FACTS 直接给
   「非上市股权成本 ≈ 账面值 − 累计上调 + 累计下调/减值」（三项须同一期末；下调与减值取较大值
   不相加）。GOOG 推出 47,642，与附注「Total initial cost」一致；没标累计上调的（AMZN）不推。

@@ -12,7 +12,7 @@
 | 🔍 v0.4.1 — 「XBRL 算得出、附注才解释得清」的盲区（2026-09-19 立项） | [valuation](docs/todo/valuation.md) | 1 |
 | 📐 v0.4.2 — PE 带滞后（2026-09-19 查清，下一个 PR） | [valuation](docs/todo/valuation.md) | 2 |
 | 🧾 v0.4.3 — IBM 暴露的数据缺口（2026-09-23） | [valuation](docs/todo/valuation.md) | 6 |
-| 🧾 v0.4.4 — AMZN 面板审计（2026-09-24） | [valuation](docs/todo/valuation.md) | 7 |
+| 🧾 v0.4.4 — AMZN 面板审计（2026-09-24） | [valuation](docs/todo/valuation.md) | 8 |
 | 📋 watchlist PE 分位批量表（`valuation/pe_rank.py`，2026-09-24） | [valuation](docs/todo/valuation.md) | 7 |
 | 🧮 XBRL 股数量纲错（MCD，2026-09-29，见 LESSONS.md） | [valuation](docs/todo/valuation.md) | 3 |
 | 🌐 ADR 比例标定（2026-09-30，SKM/GOTU/HDB 核 20-F 封面） | [valuation](docs/todo/valuation.md) | 4 |

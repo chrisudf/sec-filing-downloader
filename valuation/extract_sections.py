@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """从 10-K/10-Q HTML 里定位估值判断层需要的关键章节，输出精简 JSON。
 
-用法: python extract_sections.py OUT.json FILE1.htm [FILE2.htm ...]
+用法: python extract_sections.py [--text-out TEXT.json] OUT.json FILE1.htm [FILE2.htm ...]
+（--text-out：另存每份财报的全文纯文本，引擎拿它核对战略持股金额的出处）
 关键词由代码固定——分部表、税率、资本开支指引、流动性、其他收益（一次性项目线索）。
 每个命中只保留前后一段文本，控制总量（LLM 判断层不需要全文）。
 """
@@ -159,8 +160,13 @@ def html_to_text(html):
 
 
 out = {}
+texts = {}
 total = 0
-files = sys.argv[2:]
+args = sys.argv[1:]
+text_out = None
+if args[:1] == ["--text-out"]:
+    text_out, args = args[1], args[2:]
+files = args[1:]
 # 预算按文件平分（总量不变）：全局先到先得会让排序靠前的文件挤占后面的——
 # 两份财报打不满 45k，但 6-K 多附件场景（最多 1+8 个文件）会让后面的文件拿不到配额，
 # 而判断层的净现金规则恰恰优先要最新 10-Q 的流动性章节
@@ -170,7 +176,12 @@ for path in files:
         text = html_to_text(f.read())
     hits, file_total = collect_hits(text, per_file)
     total += file_total
-    out[path.replace("\\", "/").rsplit("/", 1)[-1]] = hits
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    out[name] = hits
+    texts[name] = text
 
-json.dump(out, open(sys.argv[1], "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-print(f"sections -> {sys.argv[1]} ({total:,} chars from {len(sys.argv) - 2} files)")
+json.dump(out, open(args[0], "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+if text_out:
+    with open(text_out, "w", encoding="utf-8") as f:
+        json.dump(texts, f, ensure_ascii=False)
+print(f"sections -> {args[0]} ({total:,} chars from {len(files)} files)")
