@@ -21,7 +21,8 @@ _SRC = (Path(__file__).resolve().parents[2] / "valuation"
 _TREE = ast.parse(_SRC)
 _NEEDED = {"KEYWORDS", "KEYWORDS_RISK", "KEYWORDS_SUBSEQ", "CTX_BEFORE", "CTX_AFTER",
            "MAX_HITS", "MAX_TOTAL", "CTX_AFTER_SUBSEQ", "SUBSEQ_RESERVE", "RISK_RESERVE",
-           "FACT_MIN"}
+           "FACT_MIN", "OTHER_INFO_MAX", "_SENT_MIN", "OTHER_INFO_MIN", "_OTHER_INFO_HEAD",
+           "_OTHER_INFO_END", "_OTHER_INFO_SPAN", "_INSIDER_PLAN"}
 _SEGS = []
 for _n in _TREE.body:
     if isinstance(_n, ast.Assign) and any(
@@ -30,7 +31,8 @@ for _n in _TREE.body:
     elif isinstance(_n, ast.Assign) and isinstance(_n.targets[0], ast.Tuple) and any(
             isinstance(e, ast.Name) and e.id in _NEEDED for e in _n.targets[0].elts):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
-    elif isinstance(_n, ast.FunctionDef) and _n.name in ("collect_hits", "html_to_text"):
+    elif isinstance(_n, ast.FunctionDef) and _n.name in (
+            "collect_hits", "html_to_text", "other_information"):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
 _NS = {"re": re, "BeautifulSoup": BeautifulSoup}
 exec("\n".join(_SEGS), _NS)
@@ -229,3 +231,58 @@ def test_wellformed_ix_hidden_still_stripped():
             f"<div>{prose}</div></body></html>")
     text = html_to_text(html)
     assert "msft:Member" not in text and "repurchase program" in text
+
+
+# ---- other_info 通道（2026-12-17）----
+other_information = _NS["other_information"]
+# TSLA 10-Q 2026-09-30 Item 5 原文
+TSLA_ITEM5 = (
+    "Table of Contents Item 5. Other Information 41 Item 6. Exhibits 42 "
+    "ITEM 4. MINE SAFETY DISCLOSURES Not applicable. ITEM 5. OTHER INFORMATION "
+    "Rule 10b5-1 Trading Arrangements None of the Company’s directors or officers adopted , "
+    "modified or terminated a Rule 10b5-1 trading arrangement or a non-Rule 10b5-1 trading "
+    "arrangement during the Company’s fiscal quarter ended September 30, 2026, as such terms "
+    "are defined under Item 408(a) of Regulation S-K. The Tesla board of directors has formed "
+    "a special committee (the “Special Committee”) comprising disinterested directors to "
+    "explore deepening Tesla’s relationship with SpaceX, which could be through certain "
+    "arrangements including without limitation a business combination (a “Transaction”). "
+    "ITEM 6. EXHIBITS See Index to Exhibits")
+
+
+def test_other_information_reaches_the_judgment_layer():
+    got = other_information(TSLA_ITEM5)
+    assert got.startswith("The Tesla board") and "business combination" in got
+    assert "10b5-1" not in got
+    hits, n = collect_hits(TSLA_ITEM5, 22_500)
+    assert hits[0]["channel"] == "other_info" and n >= len(got)
+
+
+@pytest.mark.parametrize("body", [
+    "None.",
+    # 高管减持计划的例行披露：MSFT / RKLB / META 的真实句式
+    "On June 1, 2026, Amy E. Hood adopted a Rule 10b5-1 trading plan to sell (i) up to 48,700 "
+    "shares of our common stock. The plan will terminate on February 20, 2027, subject to early "
+    "termination for certain specified events set forth in the plan. The actual number of shares "
+    "that may be sold will be calculated as RSU vesting and satisfaction of tax withholding "
+    "obligations occur.",
+])
+def test_routine_other_information_is_left_out(body):
+    assert other_information(f"ITEM 5. OTHER INFORMATION {body} ITEM 6. EXHIBITS") == ""
+
+
+def test_other_information_cross_reference_without_a_section_end_is_ignored():
+    assert other_information("see Item 9B. Other Information " + "for details. " * 2_000) == ""
+
+
+def test_other_information_does_not_displace_other_channels():
+    """另加而不是占用预算：其余摘录必须和没有这一节时一模一样。"""
+    body = " ".join(f"capital expenditures {i} " + "c" * 1_200 + " impairment " + "r" * 1_200
+                    for i in range(30))
+    plain, n0 = collect_hits(body, 15_000)
+    event = ("ITEM 5. OTHER INFORMATION " + "The Company entered into a merger agreement with X. "
+             * 100 + "ITEM 6. EXHIBITS")
+    hits, n1 = collect_hits(body + event, 15_000)
+    assert [h for h in hits if h["channel"] != "other_info"] == plain
+    other = hits[0]["text"]
+    assert other.endswith("已截断]") and n1 == n0 + len(other)
+    assert len(other) < _NS["OTHER_INFO_MAX"] + 20

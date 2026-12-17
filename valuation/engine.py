@@ -1212,6 +1212,7 @@ def ps_reference(psb, rev1, fwd_shares, scen_name, ddiag):
 # 未实现收益按 21% 计税。PE 腿不动——other_income 可能已含权益法损益、历史倍数也
 # 已含部分市场对持股的定价，加进去有重复计算风险；只在诊断里给一个参考数。
 HOLD_DISCOUNT = {"private": 0.20, "public": 0.0}
+HOLD_KIND_CN = {"private": "非上市", "public": "上市"}
 HOLD_GAIN_TAX = 0.21
 # 上限核对用的 XBRL 投资类科目：**只当上限**，不当数用——几个科目之间可能互相包含
 # （LongTermInvestments 常含权益法与非上市股权），加总只会让上限更松，不会误杀。
@@ -1263,12 +1264,13 @@ def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_
       上限核对只看报告期末账面值——XBRL 里本来就没有期后的钱。
     - evidence（holdings_evidence.check_holding 的结果，与 items 逐项对应；None = 没核对）：
       账面值在 XBRL 和财报全文里都找不到 → 该项不计入（红旗，打回一次）；期后金额找不到
-      → 期后部分不计入（黄旗）
+      → 期后部分不计入（黄旗）；公允价值层级表显示的上市状态和申报的 kind 相反 → 按财报的
+      算（黄旗）。后者不打回：财报原文已经给了答案，不值得再花一次判断层调用
     计入的每项：(账面值 + 期后追加) × (1 − 折价) − 21% × max(0, 折价后 − 成本 − 期后追加)；
     没给成本按账面值全额计税（期后追加是刚投的现金，按成本处理）。"""
     if not items:
         return 0.0, None, []
-    rows, warns, no_source, post_missing, older = [], [], [], [], []
+    rows, warns, no_source, post_missing, older, rekind = [], [], [], [], [], []
 
     def _net(cv, pp, kind, basis):
         v = (cv + pp) * (1 - HOLD_DISCOUNT[kind])
@@ -1307,6 +1309,10 @@ def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_
                     row["post_period_musd"] = 0.0
                 if ev["ok"] and ev.get("older"):
                     older.append(f"{name} {row['carrying_musd']:,.0f}M（{ev['detail']}）")
+                if ev.get("listing") and ev["listing"] != kind:
+                    row.update(kind=ev["listing"], declared_kind=kind)
+                    rekind.append(f"{name} 申报{HOLD_KIND_CN[kind]}，财报显示"
+                                  f"{HOLD_KIND_CN[ev['listing']]}（{ev['listing_detail']}）")
                 if not ev["ok"]:
                     row.update(counted=False, reason="金额找不到出处")
                     no_source.append(f"{name} {row['carrying_musd']:,.0f}M（{ev['detail']}）")
@@ -1331,6 +1337,9 @@ def strategic_holdings_value(items, cap, shares, cap_parts=None, tol=0.02, ppce_
     if older:
         warns.append(["yellow", "战略持股金额只在较早的财报里找到，最新一期里没有，可能是上期余额"
                       "（仍计入，请核对）——" + "；".join(older)])
+    if rekind:
+        warns.append(["yellow", "战略持股的上市状态和财报公允价值层级表不一致，折价已按财报的算"
+                      "（Level 1 = 上市，Level 3 = 非上市）——" + "；".join(rekind)])
     if post_missing:
         warns.append(["yellow", "期后追加投资的金额在财报原文里找不到，期后部分未计入——"
                       + "、".join(post_missing)])

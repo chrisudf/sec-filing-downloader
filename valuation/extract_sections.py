@@ -77,13 +77,48 @@ RISK_RESERVE = 2_500
 # per_file 太小时宁可牺牲 subsequent（它本就是可选段落，0 条是合法输出）。
 FACT_MIN = 2_000
 
+# other_info 通道（2026-12-17）：10-Q Item 5 / 10-K Item 9B「Other Information」是公司把
+# 没单发 8-K 的重大事项写进定期报告的地方，没有固定关键词可抓。TSLA 10-Q 2026-09-30 实测：
+# 董事会成立特别委员会研究与 SpaceX 的关系（含可能合并）只写在这里，判断层完全没看到。
+# 这一节多数时候只有高管 10b5-1 减持计划的例行披露，按句滤掉，剩不下内容就不出这一条。
+# 在 per_file **之外**另加：占用原预算的话，AMZN / TSLA 的 capital expenditures 摘录会被挤掉
+# （实测），而 24 份 10-K/10-Q 里只有 5 份这一节有实质内容，prompt 最多长 2.5k 字符/份。
+OTHER_INFO_MAX, OTHER_INFO_MIN = 2_500, 120
+_OTHER_INFO_HEAD = re.compile(r"item\s*(?:5|9B)\s*[.:—–-]?\s*other\s+information\b\.?", re.I)
+_OTHER_INFO_END = re.compile(r"\bitem\s*(?:6|9C)\b(?!\.\d)", re.I)
+_OTHER_INFO_SPAN = 12_000       # 找不到下一节标题就不当作这一节（正文里的交叉引用）
+_INSIDER_PLAN = re.compile(
+    r"10b5-1|trading\s+(?:arrangement|plan|agreement)|affirmative\s+defense|Section\s+16\b|"
+    r"Rule\s+16a-1|sell[- ]to[- ]cover|plan\s+participant|\bRSUs?\b|\bvest(?:s|ed|ing)?\b|"
+    r"shares\s+(?:that\s+may|to)\s+be\s+sold|(?:sale|sell)\b.{0,60}\bup\s+to\b|"
+    r"\bnet\s+shares\b|plan(?:[’']s)?\s+(?:will|provides|specifies|maximum|participant)|"
+    r"arrangement[’']s\s+expiration|first\s+trade|\bAdoption\s+\d", re.I)
+_SENT_MIN = 40      # 「Mr.」「Andrew R.」这类断句碎片
+
+
+def other_information(text):
+    """Other Information 一节里除高管减持计划之外的内容；没有就返回空串。
+
+    标题会出现好几次（目录、正文），取滤完后最长的那一段。"""
+    best = ""
+    for m in _OTHER_INFO_HEAD.finditer(text):
+        end = _OTHER_INFO_END.search(text, m.end(), m.end() + _OTHER_INFO_SPAN)
+        if not end:
+            continue
+        sents = re.split(r"(?<=[.;•])\s+(?=[A-Z“\"(])", text[m.end():end.start()].strip())
+        kept = " ".join(x for x in sents
+                        if len(x) >= _SENT_MIN and not _INSIDER_PLAN.search(x))
+        if len(kept) > len(best):
+            best = kept
+    return best if len(best) >= OTHER_INFO_MIN else ""
+
 
 def collect_hits(text, per_file):
     """在一份财报正文里按通道抓摘录 -> (hits, 已用字符数)。
 
-    通道顺序即优先级：subsequent 先行且**自带预留配额**（它是必填字段
-    post_period_capital_events 的唯一来源，被 fact/risk 挤掉就等于那个字段没数据），
-    然后 fact（财务事实），最后 risk（多为模板披露）。
+    other_info 是整节内容（通常为空），不占 per_file，放在最前；其余通道顺序即优先级：
+    subsequent 先行且**自带预留配额**（它是必填字段 post_period_capital_events 的唯一来源，
+    被 fact/risk 挤掉就等于那个字段没数据），然后 fact（财务事实），最后 risk（多为模板披露）。
     抽成函数是为了能直接单测——此前整段逻辑写在模块级，改动只能靠跑真财报验证。
     """
     hits, file_total, full = [], 0, False
@@ -131,6 +166,12 @@ def collect_hits(text, per_file):
         full = False if channel in ("subsequent", "fact") else full
         if full:
             break
+    other = other_information(text)
+    if other:
+        if len(other) > OTHER_INFO_MAX:
+            other = other[:OTHER_INFO_MAX] + "…[本节未完，已截断]"
+        hits.insert(0, {"keyword": "Other Information", "channel": "other_info", "text": other})
+        file_total += len(other)
     return hits, file_total
 
 

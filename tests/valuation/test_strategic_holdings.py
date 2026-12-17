@@ -43,7 +43,7 @@ _NODES = [n for n in ast.parse(_SRC).body
               and n.name in ("_isnum", "holdings_xbrl_cap", "strategic_holdings_value"))
           or (isinstance(n, ast.Assign)
               and any(getattr(t, "id", "").startswith("HOLD_") for t in n.targets))]
-assert len(_NODES) == 6, [getattr(n, "name", None) for n in _NODES]
+assert len(_NODES) == 7, [getattr(n, "name", None) for n in _NODES]
 _NS = {"date": date}
 exec("\n".join(ast.get_source_segment(_SRC, n) for n in _NODES), _NS)
 cap_fn = _NS["holdings_xbrl_cap"]
