@@ -17,6 +17,7 @@ from tests.valuation.test_prompt_contract import _mk
 from tests.valuation.test_strategic_holdings import (BUILD, ENGINE, ENV, PROMPT, ROOT, _hold_facts,
                                                      _item, value_fn)
 from valuation.holdings_evidence import (check_amount, check_holding, component_error,
+                                         listing_from_levels,
                                          find_in_text, table_multiplier)
 
 KEYS = ("inv_nonmarketable_equity_instant", "inv_equity_method_instant")
@@ -275,3 +276,76 @@ def test_service_and_prompt_are_wired():
     svc = (ROOT / "app" / "services" / "valuation_service.py").read_text(encoding="utf-8")
     assert svc.count('wd / "filings_text.json"') == 2      # 抽取时写、引擎时读
     assert '"carrying_components_musd"' in PROMPT
+
+
+# ---- 上市状态（2026-12-17）：折价按财报的公允价值层级，不按判断层的说法 ----
+# TSLA 10-Q 2026-09-30 原文：SpaceX 已 IPO，列在 Level I；判断层标了 private
+TSLA_LEVELS = (
+    "as follows (in millions): September 30, 2026 December 31, 2025 Fair Value Level I Level II "
+    "Level III Fair Value Level I Level II Level III U.S. government securities $ 8,826 $ — "
+    "$ 8,826 $ — $ 7,321 $ — $ 7,321 $ — Commercial paper 6,623 — 6,623 — 5,617 — 5,617 — "
+    "SpaceX equity investment (1) 2,865 2,865 — — — — — — Certificates of deposit 12,145 — "
+    "12,145 — 14,600 — 14,600 — ")
+# TSM 20-F 的列序：合计在最后，空格用连字符（数字改成百万表）
+TSM_LEVELS = (
+    "(In Millions) Level 1 Level 2 Level 3 Total Financial assets at FVTPL Convertible preferred "
+    "stocks $ - $ - $ 13,608.8 $ 13,608.8 Mutual funds - - 1,297.5 1,297.5 Equity instruments "
+    "Non-publicly traded equity investments - - 8,797.2 8,797.2 Publicly traded stocks 3,956.1 "
+    "- - 3,956.1 Notes and accounts receivable, net - 6,000.0 - 6,000.0 ")
+
+
+@pytest.mark.parametrize("value,text,kind", [
+    (2865, TSLA_LEVELS, "public"),
+    (8797.2, TSM_LEVELS, "private"),
+    (13608.8, TSM_LEVELS, "private"),
+    (3956.1, TSM_LEVELS, "public"),
+    (8826, TSLA_LEVELS, None),          # 国债：行名不是投资类
+    (6000, TSM_LEVELS, None),           # Level 2 不判
+    (1297.5, TSM_LEVELS, None),         # 基金：行名不能借上一行的 preferred stocks
+    (2865, TSLA_LEVELS.replace("Level I Level II Level III", ""), None),    # 没有层级表头
+    (2865, TSLA_LEVELS.replace("2,865 2,865 —", "2,865 1,865 1,000"), None),  # 跨两层
+])
+def test_listing_from_fair_value_levels(value, text, kind):
+    got = listing_from_levels(value, text)
+    assert (got and got[0]) == kind
+
+
+def test_listing_uses_only_the_newest_filing():
+    item = {"carrying_value_musd": 2865, "kind": "private"}
+    old = TSLA_LEVELS
+    new = "(in millions) SpaceX equity investment 2,865 at period end."
+    r = check_holding(item, {}, (), {"T_10-K_2025-12-31.htm": old, "T_10-Q_2026-09-30.htm": new})
+    assert r["ok"] and r["listing"] is None
+    r = check_holding(item, {}, (), {"T_10-Q_2026-09-30.htm": old})
+    assert r["listing"] == "public" and "SpaceX" in r["listing_detail"]
+
+
+def test_listing_skips_the_earnings_8k_even_though_it_is_newer():
+    item = {"carrying_value_musd": 2865, "kind": "private"}
+    r = check_holding(item, {}, (), {
+        "T_10-Q_2026-09-30.htm": TSLA_LEVELS,
+        "T_8-K_2027-01-27_ex_a.htm": "(in millions) SpaceX equity investment 2,865 gain"})
+    assert r["listing"] == "public"
+
+
+def test_listing_converts_local_currency():
+    fx = 0.03125
+    assert listing_from_levels(8797.2 * fx, TSM_LEVELS, fx)[0] == "private"
+    assert listing_from_levels(8797.2, TSM_LEVELS, fx) is None
+
+
+def test_engine_discounts_by_the_filing_not_by_the_declared_kind(tmp_path):
+    h = _item(name="SpaceX", kind="private", carrying_value_musd=300, cost_basis_musd=200)
+    text = {"T_10-Q_2026-09-30.htm": TSLA_LEVELS.replace("2,865 2,865", "300 300")}
+    out = _engine(tmp_path, [h], text, "listed")
+    sh = out["meta"]["strategic_holdings"]
+    it = sh["items"][0]
+    assert (it["kind"], it["declared_kind"], it["after_discount_musd"]) == ("public", "private", 300.0)
+    assert sh["value_musd"] == pytest.approx(300 - 0.21 * 100, abs=0.1)
+    w = [m for lv, m in out["warnings_global"] if lv == "yellow" and "上市状态" in m]
+    assert len(w) == 1 and "SpaceX" in w[0]
+    assert not [m for lv, m in out["warnings_global"] if lv == "red" and "战略持股" in m]
+    # 申报对了就不出旗，明细里也没有 declared_kind
+    out = _engine(tmp_path, [dict(h, kind="public")], text, "same")
+    assert "declared_kind" not in out["meta"]["strategic_holdings"]["items"][0]
+    assert not [m for _, m in out["warnings_global"] if "上市状态" in m]

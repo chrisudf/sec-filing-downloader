@@ -126,16 +126,22 @@ _running = False
 JOB_TTL = 3 * 24 * 3600  # 任务留 3 天供回看，之后连工作目录一起清
 
 
+# create_valuation 建的工作目录：TICKER_<uuid 前 12 位>
+_JOB_DIR_RE = re.compile(r"[A-Z.\-]{1,10}_[0-9a-f]{12}")
+
+
 def _cleanup_jobs() -> None:
     """jobs/ 目录与 _jobs 字典此前无限增长；每次新任务前清一次过期任务。
-    按目录 mtime 清理也能带走服务重启后失去登记的孤儿目录。"""
+    按目录 mtime 清理也能带走服务重启后失去登记的孤儿目录。
+    只删名字是估值任务的目录：jobs/ 下还有手机后端的数据库（mobile/）和几个缓存目录，
+    它们 3 天没动过就会被一起删掉（2026-12-17 TSLA 实跑前发现）。"""
     cutoff = time.time() - JOB_TTL
     for jid, job in list(_jobs.items()):
         if job.get("status") in ("done", "failed") and job.get("created", 0) < cutoff:
             _jobs.pop(jid, None)
     if JOBS.exists():
         for d in JOBS.iterdir():
-            if d.is_dir() and d.stat().st_mtime < cutoff:
+            if d.is_dir() and _JOB_DIR_RE.fullmatch(d.name) and d.stat().st_mtime < cutoff:
                 shutil.rmtree(d, ignore_errors=True)
 
 

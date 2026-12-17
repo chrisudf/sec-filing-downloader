@@ -77,13 +77,58 @@ RISK_RESERVE = 2_500
 # per_file 太小时宁可牺牲 subsequent（它本就是可选段落，0 条是合法输出）。
 FACT_MIN = 2_000
 
+# other_info 通道（2026-12-17）：10-Q Item 5 / 10-K Item 9B「Other Information」是公司把
+# 没单发 8-K 的重大事项写进定期报告的地方，没有固定关键词可抓。TSLA 10-Q 2026-09-30 实测：
+# 董事会成立特别委员会研究与 SpaceX 的关系（含可能合并）只写在这里，判断层完全没看到。
+# 这一节多数时候只有高管 10b5-1 减持计划的例行披露，按句滤掉，剩不下内容就不出这一条。
+# 在 per_file **之外**另加：占用原预算的话，AMZN / TSLA 的 capital expenditures 摘录会被挤掉
+# （实测），而 24 份 10-K/10-Q 里只有 5 份这一节有实质内容，prompt 最多长 2.5k 字符/份。
+OTHER_INFO_MAX, OTHER_INFO_MIN = 2_500, 120
+_OTHER_INFO_HEAD = re.compile(r"item\s*(?:5|9B)\s*[.:—–-]?\s*other\s+information\b\.?", re.I)
+_OTHER_INFO_END = re.compile(r"\bitem\s*(?:6|9C)\b(?!\.\d)", re.I)
+_OTHER_INFO_SPAN = 40_000       # 找不到下一节标题就不当作这一节（正文里的交叉引用）
+_INSIDER_PLAN = re.compile(
+    r"10b5-1|trading\s+(?:arrangement|plan)|affirmative\s+defense|Section\s+16\b|"
+    r"Rule\s+16a-1|sell[- ]to[- ]cover|plan\s+participant", re.I)
+# 减持计划的后续句子不再提 10b5-1，只能靠这些松一点的说法认；增发（ATM）和并购条款也会用到
+# 它们，所以句子里有发行/并购字眼时不滤
+_INSIDER_PLAN_LOOSE = re.compile(
+    r"\bRSUs?\b|\bvest(?:s|ed|ing)?\b|shares\s+(?:that\s+may|to)\s+be\s+sold|"
+    r"(?:sale|sell)\b.{0,60}\bup\s+to\b|\bnet\s+shares\b|aggregate\s+(?:number|of\s+up)|"
+    r"plan(?:[’']s)?\s+(?:will|provides|specifies|maximum)|"
+    r"arrangement[’']s\s+expiration|first\s+trade|\bAdoption\s+\d", re.I)
+_DEAL = re.compile(
+    r"at[- ]the[- ]market|sales\s+agent|(?:sales|purchase|merger|credit|loan)\s+agreement|offering|"
+    r"underwrit|merger|acqui(?:re|sition)|business\s+combination|private\s+placement|"
+    r"\$\s*[\d.,]+\s*(?:billion|million)", re.I)
+_SENT_MIN = 40      # 「Mr.」「Andrew R.」这类断句碎片
+
+
+def _is_insider_plan(sentence):
+    return bool(_INSIDER_PLAN.search(sentence)
+                or _INSIDER_PLAN_LOOSE.search(sentence) and not _DEAL.search(sentence))
+
+
+def other_information(text):
+    """Other Information 一节里除高管减持计划之外的内容；没有就返回空串。
+
+    标题会出现好几次（目录、正文里的交叉引用、正文），真正的那一节在最后。"""
+    body = ""
+    for m in _OTHER_INFO_HEAD.finditer(text):
+        end = _OTHER_INFO_END.search(text, m.end(), min(len(text), m.end() + _OTHER_INFO_SPAN))
+        if end:
+            body = text[m.end():end.start()].strip()
+    kept = " ".join(x for x in re.split(r"(?<=[.;•])\s+(?=[A-Z“\"(])", body)
+                    if len(x) >= _SENT_MIN and not _is_insider_plan(x))
+    return kept if len(kept) >= OTHER_INFO_MIN else ""
+
 
 def collect_hits(text, per_file):
     """在一份财报正文里按通道抓摘录 -> (hits, 已用字符数)。
 
-    通道顺序即优先级：subsequent 先行且**自带预留配额**（它是必填字段
-    post_period_capital_events 的唯一来源，被 fact/risk 挤掉就等于那个字段没数据），
-    然后 fact（财务事实），最后 risk（多为模板披露）。
+    other_info 是整节内容（通常为空），不占 per_file，放在最前；其余通道顺序即优先级：
+    subsequent 先行且**自带预留配额**（它是必填字段 post_period_capital_events 的唯一来源，
+    被 fact/risk 挤掉就等于那个字段没数据），然后 fact（财务事实），最后 risk（多为模板披露）。
     抽成函数是为了能直接单测——此前整段逻辑写在模块级，改动只能靠跑真财报验证。
     """
     hits, file_total, full = [], 0, False
@@ -131,6 +176,12 @@ def collect_hits(text, per_file):
         full = False if channel in ("subsequent", "fact") else full
         if full:
             break
+    other = other_information(text)
+    if other:
+        if len(other) > OTHER_INFO_MAX:
+            other = other[:OTHER_INFO_MAX] + "…[本节未完，已截断]"
+        hits.insert(0, {"keyword": "Other Information", "channel": "other_info", "text": other})
+        file_total += len(other)
     return hits, file_total
 
 

@@ -1017,7 +1017,9 @@ _SH_STATUS = {"counted": "已计入 DCF 与 SOTP",
               "none_eligible": "申报项均已在净现金或营业利润里，未另加"}
 _sh_rows = ([("战略持股", _SH_STATUS.get(_SH.get("status"), "") + "："
               + "；".join(f"{it['name']}（{it.get('reason') or '计入'}"
-                         + (f"，核对：{it['evidence']}" if it.get("evidence") else "") + "）"
+                         + (f"，核对：{it['evidence']}" if it.get("evidence") else "")
+                         + (f"，上市状态按财报改为{'上市' if it['kind'] == 'public' else '非上市'}"
+                            if it.get("declared_kind") else "") + "）"
                          for it in _SH.get("items") or []))] if _SH else [])
 sources = [
     ("下载器 manifest", d["manifest"].strip()),

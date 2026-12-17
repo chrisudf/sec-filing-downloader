@@ -88,6 +88,74 @@ def find_in_text(value_musd, text, fx=1.0):
     return None
 
 
+# 公允价值层级表的表头：Level 1/2/3（TSLA 写 Level I/II/III）三列挨着
+_LEVEL_HEAD_RE = re.compile(
+    r"Level\s*(?:1|I)\b.{0,40}?Level\s*(?:2|II)\b.{0,40}?Level\s*(?:3|III)\b", re.I)
+_LISTING_ROW_RE = re.compile(_CTX_RE.pattern + r"|publicly[- ]traded", re.I)
+_TOTAL_WORD = r"(?:fair\s+value|total|carrying\s+(?:value|amount)|balance)"
+_CELL = r"(?:\$\s*)?(\d[\d,]*(?:\.\d+)?|[—–-])(?![\w.,])"
+_HEAD_REACH = 3000      # 表头离持股那一行最远多少字符
+
+
+def listing_from_levels(value_musd, text, fx=1.0):
+    """公允价值层级表里这一行落在哪一层 -> ("public"|"private", 原文片段) | None（判不了）。
+
+    Level 1 = 有活跃市场报价，也就是已上市；Level 3 = 不可观察输入，按非上市。Level 2 不判：
+    锁定期里的上市股和有可比交易的非上市股都可能在这一层。
+    起因（2026-12-17 TSLA 实跑）：SpaceX 已 IPO，10-Q 列在 Level I，判断层仍标 private，
+    被多打 20% 折价。只认「合计 + 三层」四格齐全、且只有一层非空的行，其余一律不判。"""
+    mult = table_multiplier(text or "")
+    if mult is None:
+        return None
+    want, heads = value_musd * 1e6, list(_LEVEL_HEAD_RE.finditer(text))
+    for m in _NUM_RE.finditer(text):
+        raw = m.group(1)
+        if m.group(2) or len(raw.replace(",", "").partition(".")[0]) < 3:
+            continue
+        got = float(raw.replace(",", "")) * mult
+        # 非美元申报的表格是本币，同 find_in_text：折算后只差舍入才算
+        if abs(got * fx - want) > (0.5e6 + 1 if abs(fx - 1) < 1e-9 else FX_TOL * want):
+            continue
+        near = [h for h in heads if h.end() <= m.start() <= h.end() + _HEAD_REACH]
+        if not near or not _LISTING_ROW_RE.search(_row_label(text, m.start())):
+            continue
+        # 一张表常并排两期（表头里 Level 1~3 出现两遍），列序看离得最近的那张表的第一组
+        head = near[-1]
+        for h in reversed(near[:-1]):
+            if head.start() - h.end() > 60:
+                break
+            head = h
+        total_first = re.search(_TOTAL_WORD + r"\s*$", text[max(0, head.start() - 30):head.start()], re.I)
+        total_last = re.match(r"\s*" + _TOTAL_WORD, text[head.end():head.end() + 30], re.I)
+        if not total_first and not total_last:
+            continue
+        # 从行名后的第一格读起：合计在后时，命中的数可能是某一层也可能是合计，只认第一次命中
+        row = re.match(r"\s*".join([_CELL] * 4), text[_cell_start(text, m.start()):])
+        if not row:
+            continue
+        cells = [None if c in "—–-" else float(c.replace(",", "")) for c in row.groups()]
+        total, levels = (cells[0], cells[1:]) if total_first else (cells[3], cells[:3])
+        filled = [i for i, c in enumerate(levels) if c]
+        if len(filled) != 1 or total is None or levels[filled[0]] != total:
+            continue
+        kind = {0: "public", 2: "private"}.get(filled[0])
+        if kind:
+            return kind, text[max(0, m.start() - 60):m.end() + 20].strip()
+    return None
+
+
+def _row_label(text, pos):
+    """pos 处那个数所在行的行名：上一行最后一格之后的文字（脚注号 (1) 不算一格）。"""
+    before = re.sub(r"\(\s*\d{1,2}\s*\)", "", text[max(0, pos - 150):_cell_start(text, pos)])
+    return re.split(r"\d[\d,.]*|(?<!\S)[—–-](?!\S)", before)[-1]
+
+
+def _cell_start(text, pos):
+    """pos 处的数往左退过同一行里紧挨着的空格（— 或 $），退到这一行的第一格。"""
+    lead = re.search(r"(?:(?<!\S)(?:\$\s*)?[—–-]\s+)*(?:\$\s*)?$", text[max(0, pos - 30):pos])
+    return pos - len(lead.group(0))
+
+
 def find_in_xbrl(value_musd, facts, keys):
     """和 XBRL 投资类科目对 -> (科目, 期末, 是不是该科目的最新一期) | None。
 
@@ -151,11 +219,12 @@ def component_error(item):
 
 
 def check_holding(item, facts, keys, texts, fx=1.0):
-    """一笔持股申报的出处 -> dict(ok, detail, older, post_ok, post_detail)。
+    """一笔持股申报的出处 -> dict(ok, detail, older, listing, listing_detail, post_ok, post_detail)。
 
     先按整数找；找不到而判断层给了 carrying_components_musd（账面值是附注里几行加减出来
     的，例如 Level 1 + Level 2），就要求每一项都找得到、合计对得上。
-    older：只在较早的那份财报里找到。post_ok：没报期后追加投资时为 None。"""
+    older：只在较早的那份财报里找到。listing：最新一份财报的公允价值层级表显示它是
+    public 还是 private，判不了为 None（见 listing_from_levels）。post_ok：没报期后追加投资时为 None。"""
     r = check_amount(item.get("carrying_value_musd"), facts, keys, texts, fx)
     if not r["ok"] and item.get("carrying_components_musd") is not None:
         err = component_error(item)
@@ -168,7 +237,16 @@ def check_holding(item, facts, keys, texts, fx=1.0):
             r = (dict(ok=False, where=None, detail="拆项里 " + "；".join(bad)) if bad else
                  dict(ok=True, where="components", older=any(c.get("older") for _, c in parts),
                       detail="拆项 " + "；".join(f"{p:+,.0f}M（{_src(c)}）" for p, c in parts)))
-    out = dict(ok=r["ok"], detail=_src(r), older=bool(r.get("older")), post_ok=None, post_detail=None)
+    out = dict(ok=r["ok"], detail=_src(r), older=bool(r.get("older")), listing=None,
+               listing_detail=None, post_ok=None, post_detail=None)
+    # 上市状态会变（IPO），只看最新一份；8-K 业绩稿没有层级表，日期又常比 10-Q 新，跳过它。
+    # 金额都没对上就不用判了
+    reports = [f for f in texts or {} if "_8-K_" not in f]
+    if r["ok"] and reports:
+        fn = max(reports, key=_file_date)
+        hit = listing_from_levels(item["carrying_value_musd"], texts[fn], fx)
+        if hit:
+            out.update(listing=hit[0], listing_detail=f"{fn}：「…{hit[1]}…」")
     pp = item.get("post_period_investment_musd")
     if _isnum(pp) and pp > 0:
         # 期后投的钱不可能在报告期末的 XBRL 科目里，只认原文
