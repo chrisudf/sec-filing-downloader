@@ -151,4 +151,17 @@ if _cors:
                        allow_headers=["Authorization", "Content-Type"])
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+
+
+class RevalidatedStaticFiles(StaticFiles):
+    """静态文件每次先向服务器核对再用（no-cache = 可以存，用前必须核对）。
+    不写 Cache-Control 时浏览器按 Last-Modified 自己估有效期：部署后新 HTML 配旧 JS，
+    要强制刷新才对（2026-12-17 watchlist 页）。没变的文件回 304，不重传。"""
+
+    def file_response(self, *args, **kwargs) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/", RevalidatedStaticFiles(directory=str(STATIC_DIR), html=True), name="static")
