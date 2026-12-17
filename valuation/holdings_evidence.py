@@ -97,7 +97,7 @@ _CELL = r"(?:\$\s*)?(\d[\d,]*(?:\.\d+)?|[—–-])(?![\w.,])"
 _HEAD_REACH = 3000      # 表头离持股那一行最远多少字符
 
 
-def listing_from_levels(value_musd, text):
+def listing_from_levels(value_musd, text, fx=1.0):
     """公允价值层级表里这一行落在哪一层 -> ("public"|"private", 原文片段) | None（判不了）。
 
     Level 1 = 有活跃市场报价，也就是已上市；Level 3 = 不可观察输入，按非上市。Level 2 不判：
@@ -112,7 +112,9 @@ def listing_from_levels(value_musd, text):
         raw = m.group(1)
         if m.group(2) or len(raw.replace(",", "").partition(".")[0]) < 3:
             continue
-        if abs(float(raw.replace(",", "")) * mult - want) > 0.5e6 + 1:
+        got = float(raw.replace(",", "")) * mult
+        # 非美元申报的表格是本币，同 find_in_text：折算后只差舍入才算
+        if abs(got * fx - want) > (0.5e6 + 1 if abs(fx - 1) < 1e-9 else FX_TOL * want):
             continue
         near = [h for h in heads if h.end() <= m.start() <= h.end() + _HEAD_REACH]
         if not near or not _LISTING_ROW_RE.search(_row_label(text, m.start())):
@@ -237,10 +239,12 @@ def check_holding(item, facts, keys, texts, fx=1.0):
                       detail="拆项 " + "；".join(f"{p:+,.0f}M（{_src(c)}）" for p, c in parts)))
     out = dict(ok=r["ok"], detail=_src(r), older=bool(r.get("older")), listing=None,
                listing_detail=None, post_ok=None, post_detail=None)
-    # 上市状态会变（IPO），只看最新一份；金额都没对上就不用判了
-    if r["ok"] and texts:
-        fn = max(texts, key=_file_date)
-        hit = listing_from_levels(item["carrying_value_musd"], texts[fn])
+    # 上市状态会变（IPO），只看最新一份；8-K 业绩稿没有层级表，日期又常比 10-Q 新，跳过它。
+    # 金额都没对上就不用判了
+    reports = [f for f in texts or {} if "_8-K_" not in f]
+    if r["ok"] and reports:
+        fn = max(reports, key=_file_date)
+        hit = listing_from_levels(item["carrying_value_musd"], texts[fn], fx)
         if hit:
             out.update(listing=hit[0], listing_detail=f"{fn}：「…{hit[1]}…」")
     pp = item.get("post_period_investment_musd")

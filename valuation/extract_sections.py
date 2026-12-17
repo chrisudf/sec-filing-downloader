@@ -86,31 +86,41 @@ FACT_MIN = 2_000
 OTHER_INFO_MAX, OTHER_INFO_MIN = 2_500, 120
 _OTHER_INFO_HEAD = re.compile(r"item\s*(?:5|9B)\s*[.:—–-]?\s*other\s+information\b\.?", re.I)
 _OTHER_INFO_END = re.compile(r"\bitem\s*(?:6|9C)\b(?!\.\d)", re.I)
-_OTHER_INFO_SPAN = 12_000       # 找不到下一节标题就不当作这一节（正文里的交叉引用）
+_OTHER_INFO_SPAN = 40_000       # 找不到下一节标题就不当作这一节（正文里的交叉引用）
 _INSIDER_PLAN = re.compile(
-    r"10b5-1|trading\s+(?:arrangement|plan|agreement)|affirmative\s+defense|Section\s+16\b|"
-    r"Rule\s+16a-1|sell[- ]to[- ]cover|plan\s+participant|\bRSUs?\b|\bvest(?:s|ed|ing)?\b|"
-    r"shares\s+(?:that\s+may|to)\s+be\s+sold|(?:sale|sell)\b.{0,60}\bup\s+to\b|"
-    r"\bnet\s+shares\b|plan(?:[’']s)?\s+(?:will|provides|specifies|maximum|participant)|"
+    r"10b5-1|trading\s+(?:arrangement|plan)|affirmative\s+defense|Section\s+16\b|"
+    r"Rule\s+16a-1|sell[- ]to[- ]cover|plan\s+participant", re.I)
+# 减持计划的后续句子不再提 10b5-1，只能靠这些松一点的说法认；增发（ATM）和并购条款也会用到
+# 它们，所以句子里有发行/并购字眼时不滤
+_INSIDER_PLAN_LOOSE = re.compile(
+    r"\bRSUs?\b|\bvest(?:s|ed|ing)?\b|shares\s+(?:that\s+may|to)\s+be\s+sold|"
+    r"(?:sale|sell)\b.{0,60}\bup\s+to\b|\bnet\s+shares\b|aggregate\s+(?:number|of\s+up)|"
+    r"plan(?:[’']s)?\s+(?:will|provides|specifies|maximum)|"
     r"arrangement[’']s\s+expiration|first\s+trade|\bAdoption\s+\d", re.I)
+_DEAL = re.compile(
+    r"at[- ]the[- ]market|sales\s+agent|(?:sales|purchase|merger|credit|loan)\s+agreement|offering|"
+    r"underwrit|merger|acqui(?:re|sition)|business\s+combination|private\s+placement|"
+    r"\$\s*[\d.,]+\s*(?:billion|million)", re.I)
 _SENT_MIN = 40      # 「Mr.」「Andrew R.」这类断句碎片
+
+
+def _is_insider_plan(sentence):
+    return bool(_INSIDER_PLAN.search(sentence)
+                or _INSIDER_PLAN_LOOSE.search(sentence) and not _DEAL.search(sentence))
 
 
 def other_information(text):
     """Other Information 一节里除高管减持计划之外的内容；没有就返回空串。
 
-    标题会出现好几次（目录、正文），取滤完后最长的那一段。"""
-    best = ""
+    标题会出现好几次（目录、正文里的交叉引用、正文），真正的那一节在最后。"""
+    body = ""
     for m in _OTHER_INFO_HEAD.finditer(text):
-        end = _OTHER_INFO_END.search(text, m.end(), m.end() + _OTHER_INFO_SPAN)
-        if not end:
-            continue
-        sents = re.split(r"(?<=[.;•])\s+(?=[A-Z“\"(])", text[m.end():end.start()].strip())
-        kept = " ".join(x for x in sents
-                        if len(x) >= _SENT_MIN and not _INSIDER_PLAN.search(x))
-        if len(kept) > len(best):
-            best = kept
-    return best if len(best) >= OTHER_INFO_MIN else ""
+        end = _OTHER_INFO_END.search(text, m.end(), min(len(text), m.end() + _OTHER_INFO_SPAN))
+        if end:
+            body = text[m.end():end.start()].strip()
+    kept = " ".join(x for x in re.split(r"(?<=[.;•])\s+(?=[A-Z“\"(])", body)
+                    if len(x) >= _SENT_MIN and not _is_insider_plan(x))
+    return kept if len(kept) >= OTHER_INFO_MIN else ""
 
 
 def collect_hits(text, per_file):

@@ -22,7 +22,8 @@ _TREE = ast.parse(_SRC)
 _NEEDED = {"KEYWORDS", "KEYWORDS_RISK", "KEYWORDS_SUBSEQ", "CTX_BEFORE", "CTX_AFTER",
            "MAX_HITS", "MAX_TOTAL", "CTX_AFTER_SUBSEQ", "SUBSEQ_RESERVE", "RISK_RESERVE",
            "FACT_MIN", "OTHER_INFO_MAX", "_SENT_MIN", "OTHER_INFO_MIN", "_OTHER_INFO_HEAD",
-           "_OTHER_INFO_END", "_OTHER_INFO_SPAN", "_INSIDER_PLAN"}
+           "_OTHER_INFO_END", "_OTHER_INFO_SPAN", "_INSIDER_PLAN", "_INSIDER_PLAN_LOOSE",
+           "_DEAL"}
 _SEGS = []
 for _n in _TREE.body:
     if isinstance(_n, ast.Assign) and any(
@@ -32,7 +33,7 @@ for _n in _TREE.body:
             isinstance(e, ast.Name) and e.id in _NEEDED for e in _n.targets[0].elts):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
     elif isinstance(_n, ast.FunctionDef) and _n.name in (
-            "collect_hits", "html_to_text", "other_information"):
+            "collect_hits", "html_to_text", "other_information", "_is_insider_plan"):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
 _NS = {"re": re, "BeautifulSoup": BeautifulSoup}
 exec("\n".join(_SEGS), _NS)
@@ -270,8 +271,30 @@ def test_routine_other_information_is_left_out(body):
     assert other_information(f"ITEM 5. OTHER INFORMATION {body} ITEM 6. EXHIBITS") == ""
 
 
+@pytest.mark.parametrize("body", [
+    # 增发和并购条款会用到「sell up to」「vest」，不能当减持计划滤掉
+    "On May 1, 2026, we entered into a sales agreement with X Securities under which we may sell "
+    "up to $500 million of our common stock from time to time through the agent.",
+    "Under the merger agreement, each unvested award will vest at closing and holders will "
+    "receive an aggregate number of shares equal to the exchange ratio of 0.5 per share.",
+])
+def test_deals_are_not_mistaken_for_insider_plans(body):
+    assert other_information(f"ITEM 5. OTHER INFORMATION {body} ITEM 6. EXHIBITS") == body
+
+
+def test_long_section_is_kept_and_the_real_section_beats_earlier_references():
+    deal = "The Company entered into a merger agreement with X Corp. " * 300     # 约 17k 字符
+    text = ("as discussed in Item 5. Other Information " + "see the liquidity discussion above. " * 50
+            + f"ITEM 5. OTHER INFORMATION {deal}ITEM 6. EXHIBITS")
+    assert other_information(text) == deal.strip()
+    # 真正的那一节写 None 时，不能拿前面交叉引用后面的正文顶上
+    text = ("as discussed in Item 5. Other Information " + "see the liquidity discussion above. " * 50
+            + "ITEM 5. OTHER INFORMATION None. ITEM 6. EXHIBITS")
+    assert other_information(text) == ""
+
+
 def test_other_information_cross_reference_without_a_section_end_is_ignored():
-    assert other_information("see Item 9B. Other Information " + "for details. " * 2_000) == ""
+    assert other_information("see Item 9B. Other Information " + "for details. " * 4_000) == ""
 
 
 def test_other_information_does_not_displace_other_channels():

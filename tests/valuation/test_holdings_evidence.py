@@ -320,6 +320,20 @@ def test_listing_uses_only_the_newest_filing():
     assert r["listing"] == "public" and "SpaceX" in r["listing_detail"]
 
 
+def test_listing_skips_the_earnings_8k_even_though_it_is_newer():
+    item = {"carrying_value_musd": 2865, "kind": "private"}
+    r = check_holding(item, {}, (), {
+        "T_10-Q_2026-09-30.htm": TSLA_LEVELS,
+        "T_8-K_2027-01-27_ex_a.htm": "(in millions) SpaceX equity investment 2,865 gain"})
+    assert r["listing"] == "public"
+
+
+def test_listing_converts_local_currency():
+    fx = 0.03125
+    assert listing_from_levels(8797.2 * fx, TSM_LEVELS, fx)[0] == "private"
+    assert listing_from_levels(8797.2, TSM_LEVELS, fx) is None
+
+
 def test_engine_discounts_by_the_filing_not_by_the_declared_kind(tmp_path):
     h = _item(name="SpaceX", kind="private", carrying_value_musd=300, cost_basis_musd=200)
     text = {"T_10-Q_2026-09-30.htm": TSLA_LEVELS.replace("2,865 2,865", "300 300")}
