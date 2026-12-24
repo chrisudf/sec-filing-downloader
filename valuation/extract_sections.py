@@ -123,6 +123,47 @@ def other_information(text):
     return kept if len(kept) >= OTHER_INFO_MIN else ""
 
 
+# segment 通道（2026-12-25）：分部利润表。MSFT 10-Q 2026-09-30 实测：表在 Note 16 和 MD&A 里各有
+# 一张，"reportable segments" 的前 3 次命中都没扫到它，两个模型都只能猜 seg1_share（88% / 92%，
+# 实际 88.3%）。表头用词各家不同，不靠关键词，靠财报自己的 iXBRL 标签：某张表里有「分部」轴上的
+# 利润类事实，就是这张表。和 other_info 一样在 per_file **之外**另加，不挤别的摘录。
+SEGMENT_MAX, SEGMENT_TABLES = 3_000, 2
+_SEG_PROFIT = re.compile(r"Profit|OperatingIncome|IncomeLoss|Contribution", re.I)
+_SEG_NOT_PROFIT = re.compile(r"Comprehensive|Tax", re.I)
+
+
+def segment_tables(soup):
+    """财报里至少两个分部报了利润的表（按出现顺序）-> 纯文本列表。没有 iXBRL 标签就返回空。
+
+    要在摘掉 ix:header 之前调用：分部轴写在那里面的 context 里。"""
+    members = {}
+    for c in soup.find_all(re.compile(r"(?:^|:)context$")):
+        for m in c.find_all(re.compile(r"(?:^|:)explicitmember$")):
+            if (m.get("dimension") or "").endswith("StatementBusinessSegmentsAxis"):
+                members[c.get("id")] = m.get_text(strip=True)
+    tables = {}
+    for x in soup.find_all("ix:nonfraction") if members else ():
+        member, name = members.get(x.get("contextref")), x.get("name") or ""
+        if not member or not _SEG_PROFIT.search(name) or _SEG_NOT_PROFIT.search(name):
+            continue
+        table = x.find_parent("table")
+        if table is not None:
+            tables.setdefault(id(table), (table, set()))[1].add(member)
+    out, used = [], 0
+    for table, found in tables.values():
+        if len(found) < 2 or len(out) == SEGMENT_TABLES:
+            continue
+        text = re.sub(r"\s+", " ", table.get_text(" ", strip=True))
+        if out and used + len(text) > SEGMENT_MAX:
+            break
+        if len(text) > SEGMENT_MAX:
+            text = text[:SEGMENT_MAX] + "…[表未完，已截断]"
+        if text not in out:
+            out.append(text)
+            used += len(text)
+    return out
+
+
 def collect_hits(text, per_file):
     """在一份财报正文里按通道抓摘录 -> (hits, 已用字符数)。
 
@@ -185,7 +226,7 @@ def collect_hits(text, per_file):
     return hits, file_total
 
 
-def html_to_text(html):
+def html_to_text(html, soup=None):
     """HTML -> 平文本。先摘除 iXBRL 的 ix:hidden / ix:header 子树再 get_text：
     里面是 XBRL context/unit/隐藏事实的标签汤，成员名与期间日期会被 get_text
     拍成 "msft:ShareRepurchaseProgram... 2026-04-01 2026-06-30" 这类文本——
@@ -197,7 +238,7 @@ def html_to_text(html):
     判断层拿到的 SECTIONS 是空的还不报错。合法的 ix 容器只是页头一小块元数据，
     摘除量不可能过半：摘除后文本少于原文一半即回退不摘除（接受标签汤污染假命中
     的已知代价，好过整份财报消失）。"""
-    soup = BeautifulSoup(html, "lxml")
+    soup = soup or BeautifulSoup(html, "lxml")
     ix = soup.find_all(re.compile(r"^ix:(hidden|header)$", re.I))
     if not ix:
         return re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
@@ -224,8 +265,13 @@ files = args[1:]
 per_file = MAX_TOTAL // max(1, len(files))
 for path in files:
     with open(path, encoding="utf-8", errors="ignore") as f:
-        text = html_to_text(f.read())
+        soup = BeautifulSoup(f.read(), "lxml")
+    segments = segment_tables(soup)      # 先于 html_to_text：它会摘掉 ix:header
+    text = html_to_text(None, soup)
     hits, file_total = collect_hits(text, per_file)
+    hits[:0] = [{"keyword": "Segment profit table", "channel": "segment", "text": t}
+                for t in segments]
+    file_total += sum(map(len, segments))
     total += file_total
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
     out[name] = hits

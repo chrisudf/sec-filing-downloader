@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.core import edgar
+from app.services import judge_settings
 from app.services.adr_cover import cover_text, parse_ads_ratio
 from app.services.valuation_adr import (
     _ADR_RATIO_MAX,
@@ -250,6 +251,12 @@ def _login_argv() -> list[str] | None:
     return None
 
 
+def _uses_cli() -> bool:
+    """判断层是不是走本机 claude CLI（只有它才需要登录）。"""
+    return (not os.environ.get("VALUATION_JUDGMENT_CMD")
+            and judge_settings.load()["provider"] == "cli")
+
+
 async def _claude(prompt: str) -> str:
     # VALUATION_JUDGMENT_CMD 可替换判断层命令（测试注入 / 将来切 Anthropic API）
     # VALUATION_MODEL 可换判断层模型：opus(默认) / sonnet / fable，或完整模型 ID。
@@ -258,16 +265,20 @@ async def _claude(prompt: str) -> str:
     # 频次低（每标的每季 1-3 次调用），用最强模型的成本可忽略；与 judge_openai_compat
     # 的默认（claude-opus-5-6）对齐。要快可显式 VALUATION_MODEL=sonnet
     cmd = os.environ.get("VALUATION_JUDGMENT_CMD")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    api = None if cmd else judge_settings.api_command()     # 页面「设置」里选的 API 模型
+    if api:
+        cmd, env = api
     custom = bool(cmd)
     if not cmd:
-        model = os.environ.get("VALUATION_MODEL", "opus")
+        model = judge_settings.load()["model"]
         cmd = f'"{_find_claude()}" -p --model {model}'
-    label = "判断层命令（VALUATION_JUDGMENT_CMD）" if custom else "claude -p"
+    label = (f"模型 API（{judge_settings.label()}）" if api
+             else "判断层命令（VALUATION_JUDGMENT_CMD）" if custom else "claude -p")
     timeout = _claude_timeout()
     proc = await asyncio.create_subprocess_shell(
         cmd, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
     try:
         out, err = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout)
     except asyncio.TimeoutError:
@@ -313,7 +324,8 @@ def _prev_core(prev: dict) -> dict:
 
 
 def _prev_stale_reason(prev: dict, *, ticker: str, mode: str, latest_report: str,
-                       price: float, adr_multiple: float) -> str | None:
+                       price: float, adr_multiple: float,
+                       judge: str | None = None) -> str | None:
     """上次运行的 config 还能不能当连续性基准 -> 失效原因|None。纯函数。
 
     ADR 折算口径那条（2026-09-30）：fwd_shares/net_cash 等是 ADR 等效口径的数，折算
@@ -325,6 +337,9 @@ def _prev_stale_reason(prev: dict, *, ticker: str, mode: str, latest_report: str
         return "标的不符"
     if prev.get("semantics_version", 1) != sem:
         return f"语义版本 v{prev.get('semantics_version', 1)} != v{sem}"
+    # 换了模型还沿用上次的数，得到的是新模型给旧模型背书；老留档没记模型的不追究
+    if judge and prev.get("judge") and prev["judge"] != judge:
+        return f"换了判断层模型（上次 {prev['judge']}，本次 {judge}）"
     if prev.get("manifest_latest") and latest_report and prev["manifest_latest"] != latest_report:
         return f"出现新报告期 {latest_report}（上次基于 {prev['manifest_latest']}）"
     if prev.get("price") and abs(price / prev["price"] - 1) > 0.15:
@@ -364,7 +379,10 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
     # VALUATION_JUDGMENT_CMD 下整个预检跳过（0016）：判断层不经本机 claude CLI，
     # 本机凭证过期与任务无关——照跑会让一份陈旧的 .credentials.json 拦死所有任务
     job["step"] = "preflight"
-    if not os.environ.get("VALUATION_JUDGMENT_CMD"):
+    judge = judge_settings.label()
+    if judge_settings.problem():
+        raise RuntimeError(judge_settings.problem())
+    if _uses_cli():
         _auth = _auth_state()
         if not _auth["ok"]:
             raise JudgmentAuthError(f"判断层未登录（{_auth['reason']}）")
@@ -552,7 +570,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                 prev = json.loads(Path(prev_path).read_text(encoding="utf-8"))
                 stale = _prev_stale_reason(prev, ticker=ticker, mode=mode,
                                            latest_report=latest_report, price=price,
-                                           adr_multiple=adr_multiple)
+                                           judge=judge, adr_multiple=adr_multiple)
                 if stale:
                     prev_section = (f"\n\n# 假设连续性说明\n上次运行（{prev.get('date')}）的假设"
                                     f"已失效：{stale}。本次独立重建全部假设。")
@@ -702,7 +720,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                  mode=mode, adr_multiple=adr_multiple,
                  currency=facts.get("currency", "USD"),
                  semantics_version=4 if mode == "standard" else 3,
-                 manifest_latest=latest_report,
+                 manifest_latest=latest_report, judge=judge,
                  # PENDING_10Q 标记进 cfg：engine 据此把 vintage 归档键前滚到 8-K
                  # 覆盖的季度（fwd_window 已 +3 个月），否则这次运行会归进旧
                  # report_end 的格子，趋势视图把"最新业绩下的估值"错当旧季度样本
@@ -882,6 +900,10 @@ async def valuation_auth():
     # 不给 cli/can_popup——「登录」按钮在这个模式下什么也修不了
     if os.environ.get("VALUATION_JUDGMENT_CMD"):
         return {"ok": True, "reason": "判断层=自定义命令（VALUATION_JUDGMENT_CMD），无需本机登录",
+                "cli": None, "can_popup": False}
+    if not _uses_cli():
+        return {"ok": not judge_settings.problem(),
+                "reason": judge_settings.problem() or f"判断层={judge_settings.label()}",
                 "cli": None, "can_popup": False}
     st = _auth_state()
     try:

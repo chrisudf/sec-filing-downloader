@@ -13,4 +13,7 @@ vintages/
 ref_snapshots/
 ref_table_overrides.json
 .env
+.env.tmp
+.judge_settings.json
+.judge_settings.json.tmp
 deploy/secrets/
