@@ -12,6 +12,7 @@ claude CLI 看到 ANTHROPIC_API_KEY 会不声不响地从订阅改成按 API 计
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import re
@@ -38,6 +39,9 @@ _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,79}")
 _KEY_RE = re.compile(r"[A-Za-z0-9_\-]{20,400}")
 _LOCAL = {"127.0.0.1", "::1", "localhost"}
 TEST_TIMEOUT = 90
+# 本次估值任务开跑时的选择。只在那个任务自己的 asyncio 上下文里有值：跑到一半在页面上
+# 换模型，影响的是下一次，不会让一份报告出自两个模型
+_pinned: contextvars.ContextVar[dict | None] = contextvars.ContextVar("judge", default=None)
 
 router = APIRouter()
 
@@ -46,8 +50,14 @@ def locked() -> bool:
     return bool(os.environ.get("VALUATION_JUDGMENT_CMD"))
 
 
+def pin() -> None:
+    _pinned.set(load())
+
+
 def load() -> dict:
     """-> {provider, model}。没存过、文件坏了都退回本机 Claude Code。"""
+    if _pinned.get():
+        return dict(_pinned.get())
     try:
         d = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if d["provider"] in MODELS and _MODEL_RE.fullmatch(d["model"]):
@@ -65,8 +75,12 @@ def _env_line(name: str) -> re.Pattern:
 def _read_env() -> str:
     try:
         return ENV_FILE.read_text(encoding="utf-8-sig")
-    except OSError:
+    except FileNotFoundError:
         return ""
+    except (OSError, UnicodeDecodeError) as e:
+        # 不能当成空文件：接下来的保存会把里面别的内容全冲掉
+        raise edgar.EdgarError(500, f".env 读不了（{type(e).__name__}）：检查它是不是被占用，"
+                                    "编码是不是 UTF-8") from e
 
 
 def api_key(provider: str) -> str:
@@ -112,7 +126,7 @@ def problem() -> str | None:
     return f"选了 {s['provider']} 的 {s['model']}，但还没填 {KEY_ENV[s['provider']]}：点「设置」填好再跑"
 
 
-def api_command() -> tuple[str, dict] | None:
+def api_command() -> tuple[list[str], dict] | None:
     """选了 API 时返回（命令, 环境变量）；用本机 Claude Code 时返回 None。
 
     只把选中那一家的 key 交给子进程；JUDGE_* 全部重设，残留的 JUDGE_BASE_URL
@@ -124,7 +138,7 @@ def api_command() -> tuple[str, dict] | None:
     env = {k: v for k, v in os.environ.items() if k not in drop}
     env.update(JUDGE_PROVIDER=s["provider"], JUDGE_MODEL=s["model"], PYTHONIOENCODING="utf-8")
     env[KEY_ENV[s["provider"]]] = api_key(s["provider"])
-    return f'"{sys.executable}" "{SCRIPT}"', env
+    return [sys.executable, str(SCRIPT)], env
 
 
 def _view() -> dict:
@@ -137,7 +151,10 @@ def _local_only(request: Request) -> None:
     解析到 127.0.0.1（DNS rebinding），那时来源地址看着也是本机。"""
     client = request.client.host if request.client else ""
     host = urlsplit("//" + request.headers.get("host", "")).hostname or ""
-    if client not in _LOCAL or host not in _LOCAL:
+    # 没有请求体的 POST 跨站也能直接发：带了 Origin 就必须是本页面自己
+    origin = request.headers.get("origin")
+    same = not origin or urlsplit(origin).netloc == request.headers.get("host")
+    if client not in _LOCAL or host not in _LOCAL or not same:
         raise edgar.EdgarError(403, "模型设置只能在运行本服务的电脑上打开")
 
 
@@ -183,8 +200,8 @@ async def test_settings(request: Request):
     if api is None:
         raise edgar.EdgarError(400, "本机 Claude Code 不用 key，直接生成报告就行")
     cmd, env = api
-    proc = await asyncio.create_subprocess_shell(
-        cmd, env=env, stdin=asyncio.subprocess.PIPE,
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, env=env, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await asyncio.wait_for(proc.communicate(b"Reply with only: ok"), TEST_TIMEOUT)

@@ -268,17 +268,19 @@ async def _claude(prompt: str) -> str:
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     api = None if cmd else judge_settings.api_command()     # 页面「设置」里选的 API 模型
     if api:
-        cmd, env = api
-    custom = bool(cmd)
-    if not cmd:
+        env = api[1]
+    custom = bool(cmd or api)
+    if not custom:
         model = judge_settings.load()["model"]
         cmd = f'"{_find_claude()}" -p --model {model}'
     label = (f"模型 API（{judge_settings.label()}）" if api
              else "判断层命令（VALUATION_JUDGMENT_CMD）" if custom else "claude -p")
     timeout = _claude_timeout()
-    proc = await asyncio.create_subprocess_shell(
-        cmd, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
+    pipes = dict(stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                 stderr=asyncio.subprocess.PIPE, env=env)
+    # API 脚本不经过 shell：超时时 kill 的才是它本身，不会留一个还在计费的子进程
+    proc = await (asyncio.create_subprocess_exec(*api[0], **pipes) if api
+                  else asyncio.create_subprocess_shell(cmd, **pipes))
     try:
         out, err = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout)
     except asyncio.TimeoutError:
@@ -337,9 +339,11 @@ def _prev_stale_reason(prev: dict, *, ticker: str, mode: str, latest_report: str
         return "标的不符"
     if prev.get("semantics_version", 1) != sem:
         return f"语义版本 v{prev.get('semantics_version', 1)} != v{sem}"
-    # 换了模型还沿用上次的数，得到的是新模型给旧模型背书；老留档没记模型的不追究
-    if judge and prev.get("judge") and prev["judge"] != judge:
-        return f"换了判断层模型（上次 {prev['judge']}，本次 {judge}）"
+    # 换了模型还沿用上次的数，得到的是新模型给旧模型背书。
+    # 2026-12-25 之前的留档没记模型，那时的默认就是本机 opus
+    old_judge = prev.get("judge") or "cli:opus"
+    if judge and old_judge != judge:
+        return f"换了判断层模型（上次 {old_judge}，本次 {judge}）"
     if prev.get("manifest_latest") and latest_report and prev["manifest_latest"] != latest_report:
         return f"出现新报告期 {latest_report}（上次基于 {prev['manifest_latest']}）"
     if prev.get("price") and abs(price / prev["price"] - 1) > 0.15:
@@ -379,6 +383,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
     # VALUATION_JUDGMENT_CMD 下整个预检跳过（0016）：判断层不经本机 claude CLI，
     # 本机凭证过期与任务无关——照跑会让一份陈旧的 .credentials.json 拦死所有任务
     job["step"] = "preflight"
+    judge_settings.pin()
     judge = judge_settings.label()
     if judge_settings.problem():
         raise RuntimeError(judge_settings.problem())

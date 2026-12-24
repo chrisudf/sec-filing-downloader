@@ -123,5 +123,31 @@ def test_new_model_does_not_inherit_old_assumptions():
     kw = dict(ticker="T", mode="standard", latest_report="", price=1.0, adr_multiple=1.0)
     assert vs._prev_stale_reason(prev, **kw, judge="cli:opus") is None
     assert "换了判断层模型" in vs._prev_stale_reason(prev, **kw, judge="openai:m")
-    assert vs._prev_stale_reason({k: v for k, v in prev.items() if k != "judge"}, **kw,
-                                 judge="openai:m") is None
+    # 12/25 之前的留档没有 judge 字段：都是本机 opus 跑的
+    old = {k: v for k, v in prev.items() if k != "judge"}
+    assert vs._prev_stale_reason(old, **kw, judge="cli:opus") is None
+    assert "换了判断层模型" in vs._prev_stale_reason(old, **kw, judge="openai:m")
+
+
+def test_changing_the_model_mid_run_affects_only_the_next_run(web):
+    async def job():
+        js.pin()
+        _put(web, "openai", "m2", api_key=KEY)
+        return js.label()
+    assert asyncio.run(job()) == "cli:opus"
+    assert js.label() == "openai:m2"
+
+
+def test_unreadable_env_is_never_overwritten(web):
+    raw = "OPENAI_API_KEY=旧\nOTHER=1\n".encode("utf-16")
+    js.ENV_FILE.write_bytes(raw)
+    r = _put(web, api_key=KEY)
+    assert r.status_code == 500 and "UTF-8" in r.text
+    assert js.ENV_FILE.read_bytes() == raw
+
+
+def test_other_websites_cannot_call_it(web):
+    _put(web, api_key=KEY)
+    for origin in ("https://evil.example", "http://127.0.0.1:9999", "null"):
+        assert web.post(URL + "/test", headers={"Origin": origin}).status_code == 403
+    assert web.get(URL, headers={"Origin": "http://127.0.0.1:8756"}).status_code == 200

@@ -346,6 +346,11 @@ def test_segment_table_needs_two_segments_and_the_segment_axis():
     assert _tables(_table("T", "us-gaap:IncomeTaxExpenseBenefit", ("a", 1), ("b", 2))) == []
 
 
+def test_segment_profit_may_be_pretax():
+    tag = "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
+    assert len(_tables(_table("T", tag, ("a", 1), ("b", 2)))) == 1
+
+
 def test_segment_tables_respect_the_cap():
     big = _table("x" * 5000, "us-gaap:GrossProfit", ("a", 1), ("b", 2))
     small = _table("s", "us-gaap:GrossProfit", ("a", 1), ("b", 2))

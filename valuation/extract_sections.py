@@ -129,7 +129,7 @@ def other_information(text):
 # 利润类事实，就是这张表。和 other_info 一样在 per_file **之外**另加，不挤别的摘录。
 SEGMENT_MAX, SEGMENT_TABLES = 3_000, 2
 _SEG_PROFIT = re.compile(r"Profit|OperatingIncome|IncomeLoss|Contribution", re.I)
-_SEG_NOT_PROFIT = re.compile(r"Comprehensive|Tax", re.I)
+_SEG_NOT_PROFIT = re.compile(r"Comprehensive", re.I)     # 别加 Tax：税前利润的标签里就有它
 
 
 def segment_tables(soup):
