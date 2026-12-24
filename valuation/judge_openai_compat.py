@@ -6,16 +6,25 @@
 
     export VALUATION_JUDGMENT_CMD="python valuation/judge_openai_compat.py"
 
-    # Anthropic（原生 Messages API，推荐）
-    export JUDGE_PROVIDER=anthropic
-    export JUDGE_API_KEY=sk-ant-...
-    export JUDGE_MODEL=claude-opus-4-8        # 默认
+    # Claude（原生 Messages API）
+    export JUDGE_PROVIDER=anthropic           # 默认
+    export ANTHROPIC_API_KEY=...              # 或 JUDGE_API_KEY
+    export JUDGE_MODEL=claude-opus-5-6        # 默认
+
+    # OpenAI（Chat Completions）
+    export JUDGE_PROVIDER=openai
+    export OPENAI_API_KEY=...                 # 或 JUDGE_API_KEY
+    export JUDGE_MODEL=gpt-6.2-sol            # 必须设
 
     # 或任何 OpenAI 兼容端点（DeepSeek / Qwen / Kimi / GLM ...）
     export JUDGE_PROVIDER=openai-compat
     export JUDGE_BASE_URL=https://api.deepseek.com/v1
     export JUDGE_API_KEY=sk-...
     export JUDGE_MODEL=deepseek-chat
+
+两把 key 可以同时放在 .env 里，靠 JUDGE_PROVIDER 选用哪把。其余可选变量：
+JUDGE_EFFORT（思考力度，不设用模型默认）、JUDGE_MAX_TOKENS（回答上限，含思考，默认 32000）、
+JUDGE_TIMEOUT（秒，默认 540）、JUDGE_USAGE_LOG（每次调用把模型名和 token 数追加进这个 jsonl）。
 
 schema 校验与重试在 valuation_service 里对所有 provider 通用，这里只负责一问一答。
 """
@@ -26,50 +35,96 @@ import time
 
 import httpx
 
-PROVIDER = os.environ.get("JUDGE_PROVIDER", "anthropic")
-API_KEY = os.environ.get("JUDGE_API_KEY", "")
-MODEL = os.environ.get("JUDGE_MODEL", "claude-opus-4-8")
-TIMEOUT = float(os.environ.get("JUDGE_TIMEOUT", "420"))
-MAX_TOKENS = int(os.environ.get("JUDGE_MAX_TOKENS", "16000"))
+PROVIDER = os.environ.get("JUDGE_PROVIDER", "").strip().lower() or "anthropic"
+_KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+API_KEY = (os.environ.get("JUDGE_API_KEY", "").strip()
+           or os.environ.get(_KEY_ENV.get(PROVIDER, ""), "").strip())
+MODEL = (os.environ.get("JUDGE_MODEL", "").strip()
+         or ("claude-opus-5-6" if PROVIDER == "anthropic" else ""))
+EFFORT = os.environ.get("JUDGE_EFFORT", "").strip().lower()
+TIMEOUT = float(os.environ.get("JUDGE_TIMEOUT", "540"))
+MAX_TOKENS = int(os.environ.get("JUDGE_MAX_TOKENS", "32000"))
 
-if not API_KEY:
-    raise SystemExit("缺少 JUDGE_API_KEY 环境变量")
+
+def check_config() -> None:
+    if PROVIDER not in ("anthropic", "openai", "openai-compat"):
+        raise SystemExit(f"不认识的 JUDGE_PROVIDER {PROVIDER!r}，"
+                         "只能是 anthropic / openai / openai-compat")
+    if not API_KEY:
+        extra = f" 或 {_KEY_ENV[PROVIDER]}" if PROVIDER in _KEY_ENV else ""
+        raise SystemExit(f"缺少 JUDGE_API_KEY{extra} 环境变量")
+    if not MODEL:
+        raise SystemExit(f"{PROVIDER} 要设模型名（JUDGE_MODEL）")
+    if PROVIDER == "openai-compat" and not os.environ.get("JUDGE_BASE_URL", "").strip():
+        raise SystemExit("openai-compat 模式需要 JUDGE_BASE_URL（如 https://api.deepseek.com/v1）")
+
+
+def _log_usage(model: str, tokens_in, tokens_out) -> None:
+    """记账失败不许影响已经付过钱的回答。"""
+    path = os.environ.get("JUDGE_USAGE_LOG", "").strip()
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "provider": PROVIDER,
+                                "model": model, "input_tokens": tokens_in,
+                                "output_tokens": tokens_out}) + "\n")
+    except OSError as e:
+        print(f"用量没记上：{e}", file=sys.stderr)
 
 
 def call_anthropic(prompt: str) -> str:
-    base = os.environ.get("JUDGE_BASE_URL", "https://api.anthropic.com").rstrip("/")
+    base = (os.environ.get("JUDGE_BASE_URL", "").strip() or "https://api.anthropic.com").rstrip("/")
+    body = {"model": MODEL, "max_tokens": MAX_TOKENS,
+            "messages": [{"role": "user", "content": prompt}]}
+    if EFFORT:
+        body["output_config"] = {"effort": EFFORT}
     resp = httpx.post(
         f"{base}/v1/messages",
         headers={"x-api-key": API_KEY, "anthropic-version": "2023-06-01"},
-        json={"model": MODEL, "max_tokens": MAX_TOKENS,
-              "messages": [{"role": "user", "content": prompt}]},
-        timeout=TIMEOUT,
+        json=body, timeout=TIMEOUT,
     )
     resp.raise_for_status()
     d = resp.json()
+    u = d.get("usage") or {}
+    _log_usage(d.get("model") or MODEL, u.get("input_tokens"), u.get("output_tokens"))
     if d.get("stop_reason") == "refusal":
         raise SystemExit("判断层请求被模型安全策略拒绝（stop_reason=refusal）")
+    if d.get("stop_reason") == "max_tokens":
+        raise SystemExit(f"模型的回答被截断（JUDGE_MAX_TOKENS={MAX_TOKENS} 不够）")
     return "".join(b.get("text", "") for b in d["content"] if b.get("type") == "text")
 
 
-def call_openai_compat(prompt: str) -> str:
-    base = os.environ.get("JUDGE_BASE_URL", "").rstrip("/")
-    if not base:
-        raise SystemExit("openai-compat 模式需要 JUDGE_BASE_URL（如 https://api.deepseek.com/v1）")
+def call_openai(prompt: str) -> str:
+    base = (os.environ.get("JUDGE_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
+    # OpenAI 自己的新模型只认 max_completion_tokens；兼容端点大多只认老的 max_tokens
+    limit = "max_completion_tokens" if PROVIDER == "openai" else "max_tokens"
+    body = {"model": MODEL, limit: MAX_TOKENS,
+            "messages": [{"role": "user", "content": prompt}]}
+    if EFFORT:
+        body["reasoning_effort"] = EFFORT
     resp = httpx.post(
         f"{base}/chat/completions",
         headers={"Authorization": f"Bearer {API_KEY}"},
-        json={"model": MODEL, "max_tokens": MAX_TOKENS,
-              "messages": [{"role": "user", "content": prompt}]},
-        timeout=TIMEOUT,
+        json=body, timeout=TIMEOUT,
     )
     resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"]
+    d = resp.json()
+    u = d.get("usage") or {}
+    _log_usage(d.get("model") or MODEL, u.get("prompt_tokens"), u.get("completion_tokens"))
+    choice = d["choices"][0]
+    if choice["message"].get("refusal"):
+        raise SystemExit("判断层请求被模型拒绝")
+    if choice.get("finish_reason") == "length":
+        raise SystemExit(f"模型的回答被截断（JUDGE_MAX_TOKENS={MAX_TOKENS} 不够）")
+    return choice["message"].get("content") or ""
 
 
 def main() -> None:
-    prompt = sys.stdin.read()
-    call = call_anthropic if PROVIDER == "anthropic" else call_openai_compat
+    check_config()
+    # 服务端按 UTF-8 写入；Windows 上 stdin 默认是本地代码页，直接 read() 会把中文读坏
+    prompt = sys.stdin.buffer.read().decode("utf-8")
+    call = call_anthropic if PROVIDER == "anthropic" else call_openai
     last_err = None
     for attempt in range(3):
         try:
