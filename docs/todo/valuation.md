@@ -243,6 +243,7 @@ PE 法 268.4 vs 285.8/304.6，三个目标价不可比。MSFT 因报告期恰是
 - [ ] 现状：`VALUATION_JUDGMENT_CMD` 钩子已支持任何「stdin 进 prompt、stdout 出 JSON」的命令，
       `VALUATION_MODEL` 可切 claude 的 sonnet/opus/fable；schema 硬校验 + 自动重试对所有模型通用
 - [ ] 接入 Codex CLI（`codex exec` 无头模式）、Gemini CLI（`gemini -p`）
+- [x] Claude / OpenAI 官方 API：`JUDGE_PROVIDER=anthropic|openai`，两把 key 同放 `.env`（2026-12-25）
 - [ ] 接入中国模型：DeepSeek / Qwen / Kimi / GLM 均有 OpenAI 兼容 API，写通用包装脚本
       `judge_openai_compat.py`（base_url / api_key / model 三个参数），一个脚本通吃
 - [ ] 正式化：`VALUATION_PROVIDER` 配置（claude-cli | openai-compatible | 自定义命令）+
