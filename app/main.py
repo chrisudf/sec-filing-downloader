@@ -130,7 +130,9 @@ from app.mobile import legal as mobile_legal  # noqa: E402
 from app.mobile import earnings as mobile_earnings  # noqa: E402
 
 if VALUATION_ENABLED:
-    from app.services import valuation_service  # noqa: E402
+    from app.services import judge_settings, valuation_service  # noqa: E402
+    # 先于估值路由：/api/valuation/{job_id} 会把 settings 当成任务号
+    app.include_router(judge_settings.router)
     app.include_router(valuation_service.router)
 app.include_router(financials_service.router)
 app.include_router(segments_service.router)

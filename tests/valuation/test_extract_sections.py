@@ -23,7 +23,7 @@ _NEEDED = {"KEYWORDS", "KEYWORDS_RISK", "KEYWORDS_SUBSEQ", "CTX_BEFORE", "CTX_AF
            "MAX_HITS", "MAX_TOTAL", "CTX_AFTER_SUBSEQ", "SUBSEQ_RESERVE", "RISK_RESERVE",
            "FACT_MIN", "OTHER_INFO_MAX", "_SENT_MIN", "OTHER_INFO_MIN", "_OTHER_INFO_HEAD",
            "_OTHER_INFO_END", "_OTHER_INFO_SPAN", "_INSIDER_PLAN", "_INSIDER_PLAN_LOOSE",
-           "_DEAL"}
+           "_DEAL", "SEGMENT_MAX", "SEGMENT_TABLES", "_SEG_PROFIT", "_SEG_NOT_PROFIT"}
 _SEGS = []
 for _n in _TREE.body:
     if isinstance(_n, ast.Assign) and any(
@@ -33,7 +33,8 @@ for _n in _TREE.body:
             isinstance(e, ast.Name) and e.id in _NEEDED for e in _n.targets[0].elts):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
     elif isinstance(_n, ast.FunctionDef) and _n.name in (
-            "collect_hits", "html_to_text", "other_information", "_is_insider_plan"):
+            "collect_hits", "html_to_text", "other_information", "_is_insider_plan",
+            "segment_tables"):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
 _NS = {"re": re, "BeautifulSoup": BeautifulSoup}
 exec("\n".join(_SEGS), _NS)
@@ -309,3 +310,56 @@ def test_other_information_does_not_displace_other_channels():
     other = hits[0]["text"]
     assert other.endswith("已截断]") and n1 == n0 + len(other)
     assert len(other) < _NS["OTHER_INFO_MAX"] + 20
+
+
+# ---------- segment 通道：靠 iXBRL 标签找分部利润表 ----------
+
+def _ctx(i, member, axis="us-gaap:StatementBusinessSegmentsAxis"):
+    return (f'<xbrli:context id="{i}"><xbrli:entity><xbrli:segment><xbrldi:explicitMember '
+            f'dimension="{axis}">{member}</xbrldi:explicitMember></xbrli:segment></xbrli:entity>'
+            "</xbrli:context>")
+
+
+def _table(title, name, *cells):
+    return "<table>" + title + "".join(
+        f'<tr><td>{c}</td><td><ix:nonFraction name="{name}" contextRef="{c}">{v}</ix:nonFraction>'
+        "</td></tr>" for c, v in cells) + "</table>"
+
+
+_HEAD = ("<html><body><ix:header>" + _ctx("a", "x:CloudMember") + _ctx("b", "x:DevicesMember")
+         + _ctx("p", "x:PhoneMember", "srt:ProductOrServiceAxis") + "</ix:header>")
+
+
+def _tables(body):
+    return _NS["segment_tables"](BeautifulSoup(_HEAD + body + "</body></html>", "lxml"))
+
+
+def test_segment_profit_table_is_found_by_tags_not_words():
+    got = _tables(_table("REV", "us-gaap:Revenues", ("a", 9), ("b", 8))
+                  + _table("OP", "us-gaap:OperatingIncomeLoss", ("a", 40558), ("b", 5357)))
+    assert len(got) == 1 and "40558" in got[0] and "REV" not in got[0]
+
+
+def test_segment_table_needs_two_segments_and_the_segment_axis():
+    assert _tables(_table("T", "us-gaap:OperatingIncomeLoss", ("a", 1))) == []
+    assert _tables(_table("T", "us-gaap:OperatingIncomeLoss", ("a", 1), ("p", 2))) == []
+    assert _tables(_table("T", "us-gaap:IncomeTaxExpenseBenefit", ("a", 1), ("b", 2))) == []
+
+
+def test_segment_profit_may_be_pretax():
+    tag = "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
+    assert len(_tables(_table("T", tag, ("a", 1), ("b", 2)))) == 1
+
+
+def test_segment_tables_respect_the_cap():
+    big = _table("x" * 5000, "us-gaap:GrossProfit", ("a", 1), ("b", 2))
+    small = _table("s", "us-gaap:GrossProfit", ("a", 1), ("b", 2))
+    got = _tables(big + small)
+    assert len(got) == 1 and got[0].endswith("[表未完，已截断]")
+    many = "".join(_table(f"t{i}", "us-gaap:GrossProfit", ("a", 1), ("b", 2)) for i in range(5))
+    assert len(_tables(many)) == _NS["SEGMENT_TABLES"]
+
+
+def test_html_to_text_same_with_prebuilt_soup():
+    html = _HEAD + "<p>正文</p></body></html>"
+    assert _NS["html_to_text"](None, BeautifulSoup(html, "lxml")) == _NS["html_to_text"](html)

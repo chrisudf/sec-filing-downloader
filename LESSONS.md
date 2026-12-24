@@ -47,3 +47,4 @@
 | 2026-12-10（再续）· 利润爬升被当成一次性畸变剔掉；本财年预期含一次性项让增速变负 | [valuation](docs/lessons/valuation.md) |
 | 2026-12-15 · 战略持股金额只有上限核对；「让模型抄原文」这个直觉修法会误杀对的数 | [valuation](docs/lessons/valuation.md) |
 | 2026-12-17 · 首次实跑就露出三个洞：旗全绿不等于判断对 | [valuation](docs/lessons/valuation.md) |
+| 2026-12-25 · 分部利润表就在财报里，两个模型却都在猜 | [valuation](docs/lessons/valuation.md) |

@@ -18,6 +18,7 @@
     --ok: #7cf3a8;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  [hidden] { display: none !important; }   /* 否则写了 display 的类会把 hidden 盖掉 */
   body {
     background: var(--bg);
     color: var(--text);
@@ -148,6 +149,24 @@
   }
   .inline-act:hover:not(:disabled) { border-color: var(--muted); }
   .inline-act:disabled { opacity: .5; cursor: default; }
+  .judge-row { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+               color: var(--muted); font-size: 13px; }
+  .judge-row .inline-act { margin: 0; flex: none; }
+  dialog {
+    margin: auto; width: calc(100% - 32px); max-width: 440px; padding: 24px;
+    color: var(--text); background: var(--card);
+    border: 1px solid var(--border); border-radius: 16px;
+  }
+  dialog::backdrop { background: rgba(0, 0, 0, .6); }
+  dialog h2 { font-size: 18px; }
+  dialog label.section { margin-top: 16px; }
+  dialog input[type=password] {
+    width: 100%; background: var(--card2); border: 1px solid var(--border); border-radius: 10px;
+    color: var(--text); font-size: 15px; padding: 12px 14px; outline: none;
+  }
+  .dlg-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+  .dlg-acts .inline-act { margin: 0; padding: 9px 14px; font-size: 13px; }
+  .dlg-acts .primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
   .foot { color: var(--muted); font-size: 12px; margin-top: 24px; text-align: center; }
   .foot a { color: var(--muted); }
 </style>
@@ -216,6 +235,10 @@
 
   <div id="valSection">
   <label class="section">估值报告（AI 定假设 · 引擎算数字）</label>
+  <div class="judge-row" id="judgeRow" hidden>
+    <span>模型：<span id="judgeNow"></span></span>
+    <button type="button" class="inline-act" id="judgeOpen">⚙️ 设置</button>
+  </div>
   <button class="download val" id="valBtn">📊 生成三情景估值报告 (Excel)</button>
   <div class="status" id="valStatus"></div>
   <div class="hint">bear/base/bull 三情景：PE 法 + 十年 DCF + SOTP + 反向 DCF。AI 只负责定假设并注明财报出处，
@@ -227,6 +250,34 @@
     文件自动重命名为 代码_表单_报告期，并附 manifest.csv
   </div>
 </div>
+
+<dialog id="judgeDlg" aria-labelledby="judgeTitle">
+  <form id="judgeForm">
+    <h2 id="judgeTitle">估值用哪个模型</h2>
+    <label class="section" for="judgeProvider">来源</label>
+    <select id="judgeProvider">
+      <option value="cli">本机 Claude Code（用订阅，不用 key）</option>
+      <option value="anthropic">Claude API</option>
+      <option value="openai">OpenAI API</option>
+    </select>
+    <label class="section" for="judgeModel">模型</label>
+    <select id="judgeModel"></select>
+    <input type="text" id="judgeCustom" aria-label="自定义模型名" placeholder="模型名，例如 claude-opus-5-6"
+           autocomplete="off" spellcheck="false" style="margin-top:8px" hidden>
+    <div id="judgeKeyBox">
+      <label class="section" for="judgeKey">API key</label>
+      <input type="password" id="judgeKey" autocomplete="off" spellcheck="false">
+      <div class="hint">只存在这台电脑的 .env 文件里，页面不会再显示它。每次估值会把财报摘录发给这家模型，费用记在你的 API 账户上。</div>
+    </div>
+    <div class="status" id="judgeStatus" role="status"></div>
+    <div class="dlg-acts">
+      <button type="submit" class="inline-act primary" id="judgeSave">保存</button>
+      <button type="button" class="inline-act" id="judgeTest">保存并测试</button>
+      <button type="button" class="inline-act" id="judgeClear">删除 key</button>
+      <button type="button" class="inline-act" id="judgeClose">关闭</button>
+    </div>
+  </form>
+</dialog>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -561,6 +612,116 @@ async function pollAuth(detail) {
   }
   detail.textContent = "登录状态仍未恢复。请确认终端里的登录流程已走完，或手动运行 claude /login。";
 }
+
+// ---- 模型设置弹窗 ----
+const PROVIDER_NAME = { cli: "本机 Claude Code", anthropic: "Claude API", openai: "OpenAI API" };
+let judge = null;   // GET /api/valuation/settings 的结果
+
+function judgeStatus(cls, msg) {
+  $("judgeStatus").className = "status " + cls;
+  $("judgeStatus").textContent = msg;
+}
+
+function showJudge(s) {
+  judge = s;
+  $("judgeNow").textContent = s.locked ? "由启动参数指定"
+    : `${PROVIDER_NAME[s.provider]} · ${s.model}${s.problem ? "（还没填 key）" : ""}`;
+  $("judgeOpen").hidden = s.locked;
+  $("judgeRow").hidden = false;
+}
+
+async function judgeCall(path, method, body) {
+  const r = await fetch("/api/valuation/settings" + path, {
+    method, headers: { "Content-Type": "application/json" },
+    body: body && JSON.stringify(body),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof d.detail === "string" ? d.detail : `HTTP ${r.status}`);
+  return d;
+}
+
+// 取不到就不显示这一行（线上关掉估值，或不是在本机打开）
+judgeCall("", "GET").then(showJudge).catch(() => {});
+
+function fillModels(model) {
+  const p = $("judgeProvider").value, list = judge.models[p];
+  $("judgeModel").replaceChildren(...list.map(m => new Option(m, m)), new Option("自己填…", ""));
+  const known = !model || list.includes(model);
+  $("judgeModel").value = known ? (model || list[0]) : "";
+  $("judgeCustom").value = known ? "" : model;
+  $("judgeCustom").hidden = known;
+  refreshKeyBox();
+}
+
+function refreshKeyBox() {
+  const p = $("judgeProvider").value, has = !!judge.has_key[p];
+  $("judgeKeyBox").hidden = $("judgeTest").hidden = p === "cli";
+  $("judgeClear").hidden = !has;
+  $("judgeKey").value = "";
+  $("judgeKey").placeholder = has ? "已保存，留空就继续用" : "粘贴 API key";
+}
+
+$("judgeOpen").addEventListener("click", () => {
+  $("judgeProvider").value = judge.provider;
+  fillModels(judge.model);
+  judgeStatus("", "");
+  $("judgeDlg").showModal();
+});
+$("judgeProvider").addEventListener("change", () => {
+  const p = $("judgeProvider").value;
+  fillModels(p === judge.provider ? judge.model : "");
+  judgeStatus("", "");
+});
+$("judgeModel").addEventListener("change", () => {
+  $("judgeCustom").hidden = $("judgeModel").value !== "";
+  if (!$("judgeCustom").hidden) $("judgeCustom").focus();
+});
+$("judgeClose").addEventListener("click", () => $("judgeDlg").close());
+// 没保存的 key 不留在页面里
+$("judgeDlg").addEventListener("close", () => { $("judgeKey").value = ""; });
+
+async function judgeRun(work) {
+  const btns = $("judgeDlg").querySelectorAll("button");
+  btns.forEach(b => { b.disabled = true; });
+  try {
+    await work();
+  } catch (e) {
+    judgeStatus("err", (e && e.message) || String(e));
+  } finally {
+    btns.forEach(b => { b.disabled = false; });
+  }
+}
+
+async function saveJudge(extra) {
+  showJudge(await judgeCall("", "PUT", {
+    provider: $("judgeProvider").value,
+    model: $("judgeModel").value || $("judgeCustom").value.trim(),
+    api_key: $("judgeKey").value.trim(), ...extra,
+  }));
+  refreshKeyBox();
+}
+
+$("judgeForm").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  judgeRun(async () => {
+    await saveJudge();
+    if (judge.problem) judgeStatus("err", "已保存，但还没填 key，暂时不能生成报告");
+    else $("judgeDlg").close();
+  });
+});
+$("judgeTest").addEventListener("click", () => judgeRun(async () => {
+  await saveJudge();
+  judgeStatus("busy", "已保存，正在问模型一句…");
+  await judgeCall("/test", "POST");
+  judgeStatus("ok", "✅ 能用");
+}));
+$("judgeClear").addEventListener("click", () => {
+  if (!confirm("从这台电脑的 .env 里删除这把 key？删除后要重新粘贴才能用。")) return;
+  judgeRun(async () => {
+    await saveJudge({ api_key: "", clear_key: true });
+    judgeStatus("ok", "key 已删除");
+  });
+});
 
 refreshRange();
 </script>

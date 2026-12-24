@@ -6,6 +6,9 @@
 *.pyc
 .sec_email
 .env
+.env.tmp
+.judge_settings.json
+.judge_settings.json.tmp
 jobs/
 reports/
 prev_configs/

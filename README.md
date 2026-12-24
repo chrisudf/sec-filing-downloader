@@ -176,7 +176,11 @@ $env:SEC_EMAIL = "you@example.com"                       # 或环境变量（仅
 > 整个判断层命令可用 `VALUATION_JUDGMENT_CMD` 换成任意"stdin 收 prompt、stdout 出 JSON"的程序。
 > 只用"下载财报"功能则**不需要** claude CLI。
 >
-> 走 API（Claude 或 OpenAI）：把 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 写进项目根目录的 `.env`（已 gitignore），
+> 想用 API 模型：在首页「估值报告」那一行点「⚙️ 设置」，选 Claude 或 OpenAI、填 key、选模型即可
+> （key 写进项目根目录的 `.env`，选择写进 `.judge_settings.json`，都已 gitignore；只能在本机打开）。
+> 换了模型后，上次的假设不再当连续性基准。
+>
+> 不用页面、用环境变量指定（优先于页面设置）：把 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 写进项目根目录的 `.env`（已 gitignore），
 > 设 `VALUATION_JUDGMENT_CMD=.venv\Scripts\python valuation/judge_openai_compat.py`、`JUDGE_PROVIDER=anthropic|openai`
 > 和 `JUDGE_MODEL`，启动时加 `--env-file .env`。变量说明见该脚本开头。
 > 只加载了 `.env` 却没设 `VALUATION_JUDGMENT_CMD` 时，`claude -p` 也会读到 `ANTHROPIC_API_KEY`，改按 API 计费。
