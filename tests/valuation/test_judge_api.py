@@ -41,7 +41,7 @@ BOTH = {"ANTHROPIC_API_KEY": "ka", "OPENAI_API_KEY": "ko"}
 def test_openai_uses_own_key_and_new_token_param(monkeypatch, tmp_path):
     log = tmp_path / "u.jsonl"
     j = _load(monkeypatch, JUDGE_PROVIDER="openai", JUDGE_MODEL="m",
-              JUDGE_USAGE_LOG=str(log), **BOTH)
+              JUDGE_USAGE_LOG=str(log), JUDGE_API_KEY="other-vendor", **BOTH)
     seen = _reply(monkeypatch, j, _openai_body())
     assert j.call_openai("hi") == "{}"
     assert seen["url"] == "https://api.openai.com/v1/chat/completions"
@@ -56,7 +56,7 @@ def test_compat_keeps_old_token_param(monkeypatch):
     seen = _reply(monkeypatch, j, _openai_body())
     j.call_openai("hi")
     assert seen["url"] == "http://x/v1/chat/completions"
-    assert "max_tokens" in seen["body"] and "max_completion_tokens" not in seen["body"]
+    assert seen["body"]["max_tokens"] == 16000 and "max_completion_tokens" not in seen["body"]
 
 
 def test_anthropic_uses_own_key_and_skips_thinking(monkeypatch):
@@ -89,6 +89,20 @@ def test_bad_config_says_what_is_missing(monkeypatch, env, msg):
     j = _load(monkeypatch, **env)
     with pytest.raises(SystemExit, match=msg):
         j.check_config()
+
+
+def test_read_timeout_is_not_resent(monkeypatch):
+    j = _load(monkeypatch, **BOTH)
+    calls = []
+
+    def slow(prompt):
+        calls.append(1)
+        raise httpx.ReadTimeout("slow")
+    monkeypatch.setattr(j.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"hi")))
+    monkeypatch.setattr(j, "call_anthropic", slow)
+    with pytest.raises(SystemExit, match="JUDGE_TIMEOUT"):
+        j.main()
+    assert len(calls) == 1
 
 
 def test_prompt_is_read_as_utf8(monkeypatch, capsys):

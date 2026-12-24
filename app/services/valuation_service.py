@@ -256,7 +256,7 @@ async def _claude(prompt: str) -> str:
     # 默认 opus（v2, 2026-07-22）：A/B 实测 sonnet 判断层同输入 4 次采样 base 目标价
     # 全距 25.7%（CV 11.2%），强模型 CV≈3.5%——假设质量是这条管线的地板，判断层
     # 频次低（每标的每季 1-3 次调用），用最强模型的成本可忽略；与 judge_openai_compat
-    # 的默认（claude-opus-4-8）对齐。要快可显式 VALUATION_MODEL=sonnet
+    # 的默认（claude-opus-5-6）对齐。要快可显式 VALUATION_MODEL=sonnet
     cmd = os.environ.get("VALUATION_JUDGMENT_CMD")
     custom = bool(cmd)
     if not cmd:

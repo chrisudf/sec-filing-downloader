@@ -23,7 +23,7 @@
     export JUDGE_MODEL=deepseek-chat
 
 两把 key 可以同时放在 .env 里，靠 JUDGE_PROVIDER 选用哪把。其余可选变量：
-JUDGE_EFFORT（思考力度，不设用模型默认）、JUDGE_MAX_TOKENS（回答上限，含思考，默认 32000）、
+JUDGE_EFFORT（思考力度，不设用模型默认）、JUDGE_MAX_TOKENS（回答上限，含思考，默认 32000，兼容端点 16000）、
 JUDGE_TIMEOUT（秒，默认 540）、JUDGE_USAGE_LOG（每次调用把模型名和 token 数追加进这个 jsonl）。
 
 schema 校验与重试在 valuation_service 里对所有 provider 通用，这里只负责一问一答。
@@ -37,13 +37,16 @@ import httpx
 
 PROVIDER = os.environ.get("JUDGE_PROVIDER", "").strip().lower() or "anthropic"
 _KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
-API_KEY = (os.environ.get("JUDGE_API_KEY", "").strip()
-           or os.environ.get(_KEY_ENV.get(PROVIDER, ""), "").strip())
+# 先认这一家自己的变量：JUDGE_API_KEY 里可能留着另一家的 key，不能发错地方
+API_KEY = (os.environ.get(_KEY_ENV.get(PROVIDER, ""), "").strip()
+           or os.environ.get("JUDGE_API_KEY", "").strip())
 MODEL = (os.environ.get("JUDGE_MODEL", "").strip()
          or ("claude-opus-5-6" if PROVIDER == "anthropic" else ""))
 EFFORT = os.environ.get("JUDGE_EFFORT", "").strip().lower()
 TIMEOUT = float(os.environ.get("JUDGE_TIMEOUT", "540"))
-MAX_TOKENS = int(os.environ.get("JUDGE_MAX_TOKENS", "32000"))
+# 兼容端点的输出上限普遍低一些，超过就回 400，所以默认值保守
+MAX_TOKENS = int(os.environ.get("JUDGE_MAX_TOKENS")
+                 or ("16000" if PROVIDER == "openai-compat" else "32000"))
 
 
 def check_config() -> None:
@@ -137,6 +140,10 @@ def main() -> None:
                 time.sleep(2 ** attempt * 5)
                 continue
             raise SystemExit(f"判断层 API 错误 {e.response.status_code}: {e.response.text[:300]}")
+        except httpx.ReadTimeout:
+            # 请求已经在计费，外层 VALUATION_CLAUDE_TIMEOUT 也快到了：重发只会多付一次钱
+            raise SystemExit(f"模型 {TIMEOUT:.0f}s 没答完（JUDGE_TIMEOUT；"
+                             "调大时 VALUATION_CLAUDE_TIMEOUT 也要跟着调）") from None
         except httpx.TransportError as e:
             last_err = e
             time.sleep(2 ** attempt * 5)
