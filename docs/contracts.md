@@ -117,6 +117,10 @@ basic auth 后面，和 IBKR 面板同一层。
 | `jobs/mobile/`（账号库、`feed-history/`） | 服务本身 | 服务本身；`python -m app.mobile.store backup` 每日备份 |
 | `jobs/earnings/` | 财报速看的轮询 | 同上 |
 
+PE 表（前三个文件）里一行除了读数，还可能有这几个键：`skip`（没有读数，值是原因）、`nodata`（SEC 本来就没有
+这只票的数，不用重试）、`carried` + `asof`（最近一次没取到，这一行是 `asof` 那天算的，`carried` 是原因）。
+一只个股都没取到时 `pe_rank.py` 不写新文件、退出码非 0，读的一方继续用上一份。
+
 定时任务的命令写在 README「部署到 droplet」一节。改上面的文件名或命令时，droplet 上的 crontab 要一起改。
 
 ## 6. 拷贝到 scanner 的代码

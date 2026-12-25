@@ -130,7 +130,9 @@ def valuation_from(d: dict | None, ticker: str) -> dict | None:
         "fy2_lo": fwd.get("fy2_pe_lo"), "fy2_hi": fwd.get("fy2_pe_hi"),
         "fy_labels": row.get("fy_labels"),
         "rev": row.get("rev"),
-        "notes": row.get("notes") or [],
+        # 这次没取到数、沿用上一份的行（pe_rank.carry_over）：asof 是那天的日期，再说一句为什么
+        "notes": ([f"最近一次没取到数（{row['carried']}），这些是 {row.get('asof')} 算的"]
+                  if row.get("carried") else []) + (row.get("notes") or []),
     }
 
 

@@ -306,8 +306,11 @@ GET /api/m/feed?days=14
 **PE 分位** 是另一条线：`valuation/pe_rank.py` 跑完主表之后，接着给这些票算（直接读用户库，
 不走上面的接口；最多 80 只，看的人多的在前），结果单独写 `reports/pe_rank/pe_rank_extra_日期.json`。
 主表 `pe_rank_日期.json` 不变 —— 那是网页 `/watchlist.html` 那张，别人加的票不出现在上面。
-手机接口读的时候把两份并起来（`mobile_service.merge_pe`，同一个代码以主表为准）。
-`--no-extras` 关掉；`--tickers` 的手工跑法不带。ETF 在这份里是一条「取不到」的说明。
+手机接口读的时候把两份并起来（`app/mobile/context.py` 的 `merge_pe`：同一个代码以主表为准，主表那行只是一句
+「取不到」而另一份有数时用有数的）。
+`--no-extras` 关掉；`--tickers` 的手工跑法不带。ETF 和 SEC 代码表里没有的代码，在这份里是一条说明原因的
+`skip` 行。限流、断网这类「这次没取到」的票沿用上一份的行（`valuation.asof` 是那天的日期，`notes` 第一条
+写明原因，最多沿用 7 天）；上一份里也没有的写一条原因，但现算过、有数的结果优先于它。
 PE 每个交易日收盘后更新一次。新加的票不用等：取名单、改名单、看自己名单里的个股卡片时，
 表里（主表 + extra + 现算那份）还没有的票立刻排进后台现算（`app/services/pe_ondemand.py`：后台线程一次
 起一个 `pe_rank.py --ondemand A,B` 子进程，每只约 5–10 秒），结果并进

@@ -9,6 +9,8 @@
 结果写 reports/pe_rank/pe_rank_YYYY-MM-DD.{md,csv,json}（reports/ 已 gitignore），同时打印到终端；
 json 供网页 /watchlist.html 读（app/services/pe_rank_service.py），原子写入。--tickers 的部分表写
 pe_rank_YYYY-MM-DD-manual.*，网页不读，也不会覆盖当天的整表。
+这次没取到数的票，json 里沿用上一份的那一行（带自己的 asof，carry_over）；一只个股都没取到就不写新表、
+退出码非 0。
 节奏：美股每个交易日收盘后跑一次（scripts/pe_rank_daily.ps1）。分母一季度才跳一次，但分子是
 日收盘，当前 PE 和分位天天在动；按周跑的话急跌时分位最多落后 5 个交易日。
 美股盘中跑的话 yfinance 末根是未收盘 K 线，「收盘」其实是盘中价——报告头会标出来。
@@ -67,6 +69,7 @@ import math
 import os
 import sys
 import tomllib
+import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from statistics import median
@@ -77,7 +80,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT))
 import pe_band as pb  # noqa: E402
 import foreign_band as fb  # noqa: E402
-from ref_table import fetch_consensus, fy_labels, one_time_warning  # noqa: E402
+from ref_table import (fetch_consensus, fy_labels, next_year, one_time_warning,  # noqa: E402
+                       year_labels)
 from app.core.edgar import contact_email  # noqa: E402
 
 DEFAULT_WATCHLIST = ROOT.parent / "watchlist-scanner" / "watchlist.toml"
@@ -420,13 +424,7 @@ def band_reading(t, email, inputs, metric, key, last_px_date, series=False):
 
 def fy1_end_of(last_fy_end):
     """Yahoo lastFiscalYearEnd（ISO）-> 本财年（0y）的截止日 = 上个财年截止 + 1 年。纯函数。"""
-    if not last_fy_end:
-        return None
-    d = date.fromisoformat(last_fy_end)
-    try:
-        return d.replace(year=d.year + 1)
-    except ValueError:          # 2/29
-        return d.replace(year=d.year + 1, day=28)
+    return next_year(date.fromisoformat(last_fy_end)) if last_fy_end else None
 
 
 def _ok(v):
@@ -678,7 +676,8 @@ def yahoo_info(t):
         return {}
     fye = i.get("lastFiscalYearEnd")
     # tPE 只做对账（Yahoo 的 GAAP TTM，一次性项全在里面）。PEG 已删，见 docs/lessons/valuation.md 2026-10-12
-    return {"tpe": i.get("trailingPE"),
+    # _num：盈利刚好是 0 时 Yahoo 回的是字符串 "Infinity"，不能直接拿去比大小，按没有数处理
+    return {"tpe": _num(i.get("trailingPE")),
             "last_fy_end": date.fromtimestamp(fye).isoformat() if fye else None}
 
 
@@ -694,16 +693,41 @@ def last_close(hist):
     return float(px.iloc[-1]), px.index[-1].date()
 
 
+def why(e):
+    """异常 -> 一行给人看的原因。没有文字的异常给类名（取第一行时不能再抛一次）。"""
+    lines = str(e).strip().splitlines()
+    return (lines[0] if lines else type(e).__name__)[:100]
+
+
+def failed(row):
+    """这一行是「这次没取到」（限流、断网、出错），过一会儿再试可能就有。
+    ETF/指数和 SEC 本来就没有数的票（nodata）不算：再试也没有。纯函数。"""
+    return "skip" in row and not row.get("nodata") and row.get("kind") not in SKIP_KINDS
+
+
 def collect(t, kind, email):
-    """一只票的全部读数（联网）。异常逐项兜住，一票失败不拖垮整张表。"""
+    """一只票的全部读数（联网）。一票失败不拖垮整张表：什么异常都在这里变成一行
+    {"ticker", "skip": 原因}，包括没料到的和 SystemExit（它不是 Exception 的子类）。
+    SEC 本来就没有数的另带 nodata=True，见 failed()。"""
     if kind in SKIP_KINDS:
         return {"ticker": t, "kind": kind, "skip": ETF_SKIP}
-    row = {"ticker": t, "notes": []}
     try:
         inputs = pb.load_inputs(t, email, 10)
-        row["close"], row["px_date"] = last_close(inputs["hist"])
-    except Exception as e:
-        return {"ticker": t, "skip": str(e).splitlines()[0][:100]}
+        close, px_date = last_close(inputs["hist"])
+    except pb.NoSecData as e:
+        return {"ticker": t, "skip": why(e), "nodata": True}
+    except (SystemExit, Exception) as e:
+        return {"ticker": t, "skip": why(e)}
+    try:
+        return readings(t, email, inputs, close, px_date)
+    except (SystemExit, Exception) as e:            # 没料到的（数据形状变了之类）：日志里留全
+        traceback.print_exc()
+        return {"ticker": t, "skip": f"计算出错：{why(e)}"}
+
+
+def readings(t, email, inputs, close, px_date):
+    """取到 SEC 数据和价格之后的部分：历史带、前瞻 PE、修正、压力测试、脚注。"""
+    row = {"ticker": t, "notes": [], "close": close, "px_date": px_date}
     b10_eps = None
     for name, metric, key in METRICS:
         # GAAP 带要逐日序列：一次性项还原口径的分位要逐窗还原整段历史（clean_band）
@@ -716,10 +740,11 @@ def collect(t, kind, email):
             if ot:
                 row[name]["onetime"] = ot
                 row["notes"].append(onetime_note(ot, row[name]))
-    row["yh"] = yahoo_info(t)
+    sym = pb.hyphenated(t)
+    row["yh"] = yahoo_info(sym)
     import yfinance as yf
     # 一致预期与下财年修正共用一个实例：earningsTrend 按实例缓存，一只票只请求一次
-    tk = yf.Ticker(t)
+    tk = yf.Ticker(sym)
     if "err" in row["gaap"] and fb.foreign_shape(inputs):
         # 外国发行人兜底：只认形态（ifrs / 有年无季），取数失败等其它原因照旧报错
         m = fb.foreign_reading(t, inputs, tk, row["px_date"], STALE_DAYS, MIN_DAYS)
@@ -731,9 +756,9 @@ def collect(t, kind, email):
             row["notes"].append(m["src_note"])
     try:
         cons, trend, _ = fetch_consensus(t, tk)
-        cons, trend, why = consensus_in_usd(row, cons, trend, foreign=fb.foreign_shape(inputs))
-        if why:
-            row["notes"].append(why)
+        cons, trend, note = consensus_in_usd(row, cons, trend, foreign=fb.foreign_shape(inputs))
+        if note:
+            row["notes"].append(note)
         row["fwd"] = (forward(row["close"], cons, fy1_end_of(row["yh"].get("last_fy_end")),
                               row["px_date"]) if cons is not None else {})
         adj = fy1_onetime(row["gaap"], row["close"], row["fwd"],
@@ -746,7 +771,7 @@ def collect(t, kind, email):
             row["notes"].append(one_time_note(flag))
     except (SystemExit, Exception) as e:   # fetch_consensus 取不到时 raise SystemExit
         row["fwd"] = {}
-        row["notes"].append(f"一致预期取不到：{str(e).splitlines()[0][:80]}")
+        row["notes"].append(f"一致预期取不到：{why(e)[:80]}")
     rev = revisions(t, tk)
     x = (row["gaap"].get("xcheck") or {}) if row["gaap"].get("src") == "yahoo" else {}
     if x.get("eps_ccy") not in (None, "USD") and x.get("fx_now") and "err" not in rev:
@@ -763,10 +788,11 @@ def collect(t, kind, email):
     if hg:
         row["fwd"]["hg_low"] = hg
         row["notes"].append(growth_note(hg))
-    # 财年标签：Yahoo 的 lastFiscalYearEnd 覆盖所有票（XBRL 带缺席的 TSM/RKLB 也有）
-    lfy = row["yh"].get("last_fy_end")
-    src = {"fiscal_years": [{"fy_end": lfy}]} if lfy else (b10_eps or {})
-    row["fy_labels"] = fy_labels(src)
+    # 财年标签：Yahoo 的 lastFiscalYearEnd 覆盖所有票（XBRL 带缺席的 TSM/RKLB 也有），而且和一致预期
+    # 同一天换年（出业绩那天），所以直接加一年、两年，不看今天：财年刚结束、业绩还没出的几周里，
+    # 0y 仍是刚结束的那个财年（2026-10 的 AAPL、V；每年 1 月到 2 月中的所有 12 月结账公司）
+    fy1_end = fy1_end_of(row["yh"].get("last_fy_end"))
+    row["fy_labels"] = year_labels(fy1_end) if fy1_end else fy_labels(b10_eps or {})
     return row
 
 
@@ -991,7 +1017,7 @@ def _jsonable(o):
 
 def payload(rows, notes, asof, generated_at, intraday, watchlist):
     """网页读的 JSON（纯函数）。px_date = 各票最新价格日的最大值（=「数据截至」）。"""
-    px = [r["px_date"] for r in rows if r.get("px_date")]
+    px = [str(r["px_date"]) for r in rows if r.get("px_date")]
     return _jsonable({"asof": asof, "generated_at": generated_at, "intraday": intraday,
                       "px_date": max(px) if px else None, "watchlist": str(watchlist),
                       "header": HEADER, "rows": rows, "notes": notes,
@@ -1044,39 +1070,37 @@ def merge_ondemand(old, new_rows, asof, generated_at, keep_days=ONDEMAND_KEEP_DA
 FUND_TYPES = ("ETF", "INDEX", "MUTUALFUND")    # Yahoo quoteType：这些没有 EPS，按 ETF_SKIP 记
 
 
-def ondemand_keep(row, quote_type=None):
-    """现算的一行要不要落盘。算出来的、ETF/指数（票单标的，或 Yahoo 说是基金）的要；
-    取数失败的不要——落盘就挡住重试，让 pe_ondemand 冷却后再排。返回要写的行或 None。纯函数。"""
-    if "skip" not in row or row["skip"] == ETF_SKIP:
-        return row
-    if quote_type in FUND_TYPES:
-        return {"ticker": row["ticker"], "kind": "etf", "skip": ETF_SKIP}
-    return None
-
-
 def _quote_type(t):
     import yfinance as yf
     try:
-        return (yf.Ticker(t).info or {}).get("quoteType")
+        return (yf.Ticker(pb.hyphenated(t)).info or {}).get("quoteType")
     except Exception:                                   # noqa: BLE001
         return None
+
+
+def collect_added(t, kind, email):
+    """手机用户自己加的一只票。比 collect 多一步：取不到数时问一句 Yahoo 是不是基金 —— 用户加票时
+    不会标 ETF，SEC 查不到的多半就是。现算（run_ondemand）和每日的 extras 共用。"""
+    row = collect(t, kind, email)
+    if "skip" in row and row["skip"] != ETF_SKIP and _quote_type(t) in FUND_TYPES:
+        return {"ticker": t, "kind": "etf", "skip": ETF_SKIP}
+    return row
 
 
 def run_ondemand(tickers, out, email, watchlist=DEFAULT_WATCHLIST):
     """手机用户刚加进名单、表里还没有的票：只算这几只，并进 ONDEMAND_FILE。
     由 app/services/pe_ondemand.py 起子进程调用（--ondemand A,B），不写 md/csv、不碰主表和 extra。
     有票取数失败时返回非 0（算出来的照样写），让调用方冷却后重试。"""
-    rows, failed = [], []
+    rows, missed = [], []
     # kind 从票单查（标了 etf/index 的直接 skip，不去 SEC 白跑），查不到当 stock
     for i, (t, kind) in enumerate(load_watchlist(watchlist, ",".join(tickers)), 1):
         print(f"[{i}/{len(tickers)}] {t}", file=sys.stderr, flush=True)
-        row = collect(t, kind, email)
-        keep = ondemand_keep(row) if "skip" not in row or row["skip"] == ETF_SKIP             else ondemand_keep(row, _quote_type(t))
-        if keep is None:
-            failed.append(t)
-            print(f"{t} 取数失败，不落盘：{row.get('skip')}", file=sys.stderr)
+        row = collect_added(t, kind, email)
+        if failed(row):         # 落盘就挡住重试：不写，让 pe_ondemand 冷却后再排
+            missed.append(t)
+            print(f"{t} 取数失败，不落盘：{row['skip']}", file=sys.stderr)
         else:
-            rows.append(keep)
+            rows.append(row)
     if rows:
         out.mkdir(parents=True, exist_ok=True)
         path = out / ONDEMAND_FILE
@@ -1088,7 +1112,43 @@ def run_ondemand(tickers, out, email, watchlist=DEFAULT_WATCHLIST):
         merged = merge_ondemand(old, rows, date.today().isoformat(), gen)
         write_atomic(path, json.dumps(_jsonable(merged), ensure_ascii=False))
         print(f"现算 {len(rows)} 只，已并进 {path}", file=sys.stderr)
-    return 3 if failed else 0
+    return 3 if missed else 0
+
+
+CARRY_DAYS = 7
+
+
+def last_table(out, stem):
+    """out 里最近一份 stem(日期).json 的内容 —— 网页和手机现在读的那份（文件名即日期，字典序 = 时间序）。
+    没有、读不出来是 None：上一份坏了不能挡住这一份。"""
+    files = sorted(out.glob(f"{stem('????-??-??')}.json"))
+    try:
+        return json.loads(files[-1].read_text(encoding="utf-8")) if files else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def carry_over(rows, prev, asof, days=CARRY_DAYS):
+    """这次没取到的票，沿用上一份里同一只票的那一行，最多用 days 天前算的。纯函数。
+
+    网页和手机只读最新的那份文件：不沿用的话，Yahoo 限流的那天，昨天算好的行会被一行「取不到」盖住。
+    沿用的行带自己的 asof（哪天算的）和 carried（这次为什么没取到），页面据此标出来，不能当成今天的数。"""
+    if not prev:
+        return rows
+    cutoff = (date.fromisoformat(asof) - timedelta(days=days)).isoformat()
+    old = {r["ticker"]: {**r, "asof": r.get("asof") or prev.get("asof") or ""}
+           for r in prev.get("rows", []) if "skip" not in r}
+    out = []
+    for r in rows:
+        o = old.get(r["ticker"]) if failed(r) else None
+        out.append({**o, "carried": r["skip"]} if o and o["asof"] >= cutoff else r)
+    return out
+
+
+def carried_notes(rows):
+    """沿用的行的脚注：先说明是哪天算的，再带上它自己的（一次性项之类）—— render 只看这次取到的行。"""
+    return [f"{r['ticker']}: {n}" for r in rows if r.get("carried")
+            for n in (f"这次没取到数（{r['carried']}），这一行是 {r['asof']} 算的", *r.get("notes", []))]
 
 
 def out_stem(asof, manual):
@@ -1103,6 +1163,22 @@ def write_atomic(path, text):
     tmp = path.with_name(f".{path.name}.tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def write_table(rows, out, stem, asof, gen, intraday, watchlist, prev=None):
+    """主表落盘。md / csv 是这次真正取到的；json（网页和手机读）里没取到的票沿用上一份的行。"""
+    text, notes = render(rows, asof, intraday)
+    (out / f"{stem}.md").write_text(text, encoding="utf-8")
+    recs = csv_rows(rows)
+    with open(out / f"{stem}.csv", "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(recs[0]))
+        w.writeheader()
+        w.writerows(recs)
+    rows = carry_over(rows, prev, asof)
+    write_atomic(out / f"{stem}.json", json.dumps(
+        payload(rows, notes + carried_notes(rows), asof, gen, intraday, watchlist),
+        ensure_ascii=False))
+    print(text)
 
 
 def main():
@@ -1136,37 +1212,39 @@ def main():
         rows.append(collect(t, kind, email))
 
     asof = date.today().isoformat()
-    text, notes = render(rows, asof, intraday)
+    gen = datetime.now().astimezone().isoformat(timespec="seconds")
     out = Path(a.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     stem = out_stem(asof, manual=bool(a.tickers))
-    (out / f"{stem}.md").write_text(text, encoding="utf-8")
-    recs = csv_rows(rows)
-    with open(out / f"{stem}.csv", "w", newline="", encoding="utf-8-sig") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(recs[0]))
-        w.writeheader()
-        w.writerows(recs)
-    gen = datetime.now().astimezone().isoformat(timespec="seconds")
-    write_atomic(out / f"{stem}.json", json.dumps(
-        payload(rows, notes, asof, gen, intraday, a.watchlist), ensure_ascii=False))
-    print(text)
-    print(f"已写出 {out / stem}.md / .csv / .json"
-          + ("（--tickers 部分表，网页不读）" if a.tickers else ""), file=sys.stderr)
+    lost = None
+    if not a.tickers and any(map(failed, rows)) and all("skip" in r for r in rows):
+        # Yahoo 或 SEC 整体出故障：写一张全空的新表会把上一份好的顶掉
+        lost = (f"一只个股都没取到（{next(r['skip'] for r in rows if failed(r))}）："
+                "没有写新表，网页和手机继续用上一份")
+    else:
+        write_table(rows, out, stem, asof, gen, intraday, a.watchlist,
+                    None if a.tickers else last_table(out, lambda d: out_stem(d, manual=False)))
+        print(f"已写出 {out / stem}.md / .csv / .json"
+              + ("（--tickers 部分表，网页不读）" if a.tickers else ""), file=sys.stderr)
 
     # 额外的票排在主表写完之后：它们再慢、再出错，主表也已经在盘上了
     if extras:
         xrows = []
         for j, t in enumerate(extras, len(tickers) + 1):
             print(f"[{j}/{total}] {t}", file=sys.stderr, flush=True)
-            xrows.append(collect(t, "stock", email))     # 不知道是不是 ETF：是的话 collect 自己会回 skip
+            xrows.append(collect_added(t, "stock", email))
         try:
             _text, xnotes = render(xrows, asof, intraday)
         except Exception:                                # noqa: BLE001 — 脚注做不出来不影响数
             xnotes = []
+        # 没取到、上一份里也没有的，照写一行原因：不写的话，永远取不到的票（Yahoo 没有价格的）手机端
+        # 每小时都会重排一次现算。它盖不住现算过的结果，手机端并表时有数的行优先（context.merge_pe）
+        xrows = carry_over(xrows, last_table(out, extra_stem), asof)
         write_atomic(out / f"{extra_stem(asof)}.json", json.dumps(
-            payload(xrows, xnotes, asof, gen, intraday, a.watchlist), ensure_ascii=False))
-        print(f"额外的票 {len(xrows)} 只，已写出 {out / extra_stem(asof)}.json（只有手机接口读）",
-              file=sys.stderr)
+            payload(xrows, xnotes + carried_notes(xrows), asof, gen, intraday, a.watchlist),
+            ensure_ascii=False))
+        print(f"额外的票 {len(xrows)} 只（{sum(map(failed, xrows))} 只没取到），"
+              f"已写出 {out / extra_stem(asof)}.json（只有手机接口读）", file=sys.stderr)
 
     # SPY/QQQ 成分股合成排在最后：600 只成分股的请求不拖主表和额外的票；失败不影响前面已写的文件
     if not (a.tickers or a.no_etf or os.environ.get("PE_RANK_ETF") == "0"):
@@ -1176,6 +1254,9 @@ def main():
             print(f"ETF 成分股合成：{p or '一只都没算出来，沿用上一份'}", file=sys.stderr)
         except Exception as e:                           # noqa: BLE001
             print(f"ETF 成分股合成失败：{e}", file=sys.stderr)
+
+    if lost:        # 退出码非 0：网页的「刷新」报失败，定时任务那边也看得出来
+        sys.exit(lost)
 
 
 if __name__ == "__main__":

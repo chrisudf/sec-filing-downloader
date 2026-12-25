@@ -29,11 +29,12 @@ def _run(monkeypatch, tmp_path, *argv, capsys=None):
         if kind in pr.SKIP_KINDS:
             return {"ticker": t, "kind": kind, "skip": pr.ETF_SKIP}
         if t == "BAD":
-            return {"ticker": t, "skip": "SEC 没有这个代码"}          # 额外的票里混进了 ETF / 写错的代码
+            return {"ticker": t, "skip": "SEC 没有这个代码", "nodata": True}    # 混进了写错的代码
         return {"ticker": t, "notes": [], "close": 10.0, "px_date": "2026-12-02",
                 "gaap": {"err": "x"}, "op": {"err": "x"}, "fwd": {}, "yh": {}, "fy_labels": None}
 
     monkeypatch.setattr(pr, "collect", collect)
+    monkeypatch.setattr(pr, "_quote_type", lambda t: "EQUITY")
     monkeypatch.setattr(pr, "render", lambda rows, asof, intraday=False: ("", []))
     monkeypatch.setattr(pr, "csv_rows", lambda rows: [{"ticker": r["ticker"]} for r in rows])
     monkeypatch.setattr(pr, "contact_email", lambda: "test@example.com")
