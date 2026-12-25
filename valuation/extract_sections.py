@@ -164,6 +164,34 @@ def segment_tables(soup):
     return out
 
 
+# lease 通道（2026-12-25）：已签约、尚未开始的租约不在资产负债表上，XBRL 也常没有，只写在附注里。
+# MSFT 10-Q 2026-09-30 有 $364.6B，摘录完全没扫到。各家都用「not (yet) commenced」；同一个数在 MD&A
+# 和附注各写一次，还有无关的小额预付款，所以按窗口里最大的金额排，取前 LEASE_HITS 段。也不占 per_file。
+LEASE_HITS, LEASE_BEFORE, LEASE_AFTER = 2, 250, 400
+_LEASE_FUTURE = re.compile(r"\bnot\s+(?:yet\s+)?commenced\b", re.I)
+_LEASE_AMOUNT = re.compile(r"\$\s*([\d,.]*\d)\s*(billion|million)|(?<![\d.,$])(\d{1,3}(?:,\d{3})+)(?![\d.])", re.I)
+
+
+def future_leases(text):
+    """尚未开始的租约段落（带金额的），最多 LEASE_HITS 段。"""
+    found = []
+    for m in _LEASE_FUTURE.finditer(text):
+        a, b = max(0, m.start() - LEASE_BEFORE), min(len(text), m.end() + LEASE_AFTER)
+        snippet = text[a:b]
+        if not re.search(r"\bleases?\b", snippet, re.I):
+            continue
+        size = max((float(n.replace(",", "")) * (1000 if unit.lower() == "billion" else 1) if n
+                    else float(bare.replace(",", ""))
+                    for n, unit, bare in _LEASE_AMOUNT.findall(snippet)), default=0)
+        if size:
+            found.append((size, a, b, snippet))
+    out = []
+    for size, a, b, snippet in sorted(found, key=lambda x: -x[0]):
+        if len(out) < LEASE_HITS and all(b <= x or a >= y for x, y, _ in out):
+            out.append((a, b, snippet))
+    return [s for _, _, s in out]
+
+
 def collect_hits(text, per_file):
     """在一份财报正文里按通道抓摘录 -> (hits, 已用字符数)。
 
@@ -271,7 +299,9 @@ for path in files:
     hits, file_total = collect_hits(text, per_file)
     hits[:0] = [{"keyword": "Segment profit table", "channel": "segment", "text": t}
                 for t in segments]
-    file_total += sum(map(len, segments))
+    leases = future_leases(text)
+    hits += [{"keyword": "Leases not yet commenced", "channel": "lease", "text": t} for t in leases]
+    file_total += sum(map(len, segments)) + sum(map(len, leases))
     total += file_total
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
     out[name] = hits

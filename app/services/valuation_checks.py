@@ -176,6 +176,8 @@ def _validate_judgment(d: dict, mode: str = "standard",
                     "必须是布尔 true/false（不接受字符串）")
             if not str(e.get("note") or "").strip():
                 raise ValueError(f"post_period_capital_events[{i}].note 必填（原文出处）")
+    if not isinstance(d.get("finance_lease_in_net_cash", False), bool):
+        raise ValueError("finance_lease_in_net_cash 必须是布尔值（没扣就不写）")
     # accounting_estimate_changes（0025，**必填**）：会计估计变更（服务器折旧年限最
     # 典型）既不动「净利 vs 营业利润」比值（在营业线之内）、也不动 FCF（非现金），
     # 一次性探测器与 PE 带的 ANOM_K 季度离群检测**两个都看不见**——它是永久平滑的

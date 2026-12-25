@@ -968,6 +968,40 @@ def fcf_caliber_warnings(facts, gap_pp_gate=0.5):
              "口径漂移不是经营变化"]], diag
 
 
+FL_GATE = 0.01          # 融资租赁负债达到市值这个比例才打旗
+FL_MAX_LAG = 400        # 只在年报里标的公司，最多容许余额比最新数据旧这么多天
+
+
+def finance_lease_check(facts, shares, mcap, in_net_cash, blend_methods, weights):
+    """融资租赁负债没从净现金里扣 -> ([[level, msg]], diag|None)。
+
+    它常放在「其他负债」里，不在债务科目，只看债务会漏掉整笔（MSFT 2026-09-30：$71.0B，
+    两年前 $31.4B）。只列影响、不改目标价：真要扣，未来 FCF 也得按同一口径把新增租赁设备
+    算进资本开支，只改一头就是重复扣或漏扣。"""
+    series = (facts or {}).get("finance_lease_liability_instant") or {}
+    series = {k: v for k, v in series.items() if _isnum(v)}
+    if not series or not shares:
+        return [], None
+    end = max(series)
+    latest = facts.get("data_latest") or end
+    if (date.fromisoformat(latest) - date.fromisoformat(end)).days > FL_MAX_LAG:
+        return [], None
+    amt = series[end] / 1e6
+    ps = amt / shares
+    # 净现金进 DCF 和 SOTP；PE 法不含净现金
+    wsum = sum(weights[m] for m in blend_methods)
+    hit = sum(weights[m] for m in blend_methods if m in ("dcf", "sotp"))
+    blend_ps = ps * hit / wsum if wsum else 0.0
+    diag = {"asof": end, "liability_musd": round(amt), "per_share": round(ps, 2),
+            "blend_per_share": round(blend_ps, 2), "in_net_cash": in_net_cash is True}
+    if in_net_cash is True or not mcap or amt < FL_GATE * mcap:
+        return [], diag
+    return [["yellow",
+             f"净现金没有扣融资租赁负债 {amt:,.0f}M（{end}，占市值 {amt / mcap:.1%}）：扣掉的话 DCF 每股少 "
+             f"{ps:.1f}，base 综合目标价约少 {blend_ps:.1f}。目标价未改——要扣，未来 FCF 也得把新增"
+             "租赁设备算进资本开支，口径才一致"]], diag
+
+
 def dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0):
     """DCF 腿的 n.m. 闸（对称补齐 pe_nm / sotp_nm）-> (nm: bool, reason: str|None)。
 
@@ -1828,6 +1862,11 @@ out["scenarios"]["base"]["warnings"] += other_income_crosscheck(
 _fcfw, _fcfd = fcf_caliber_warnings(facts)
 out["warnings_global"] += _fcfw
 out["fcf_caliber"] = _fcfd
+_flw, _fld = finance_lease_check(
+    facts, cfg["shares"], cfg["mcap"], cfg.get("finance_lease_in_net_cash"),
+    out["scenarios"]["base"]["blend_methods"], BLEND_W)
+out["warnings_global"] += _flw
+out["finance_lease"] = _fld
 # 会计估计变更的申报 vs 原文证据（0025）：走全局通道——与情景假设无关
 out["warnings_global"] += estimate_change_evidence(
     SECTIONS_RAW, bool(cfg.get("accounting_estimate_changes")))

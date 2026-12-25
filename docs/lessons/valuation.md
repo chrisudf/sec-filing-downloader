@@ -1466,3 +1466,22 @@ xAI 投资当成另一笔，其实换股后就是这一笔。② 董事会成立
 **教训**：模型写「摘录里没有 X」时先去原文查 X，那是在报取数的缺口。能靠标签定位的表，不要靠关键词碰运气。
 
 已固化为：tests/valuation/test_extract_sections.py。
+
+---
+
+## 2026-12-25（续）· 数早就取到了，没人递给判断层
+
+**现象**：MSFT 有 $71.0B 融资租赁负债（每股 $9.5）和 $364.6B 尚未开始的租约，两份估值都没算；期后发债 $25B 被写成
+金额 0。Claude 在 net_cash_note 里写了「摘录中无余额，此口径偏乐观」，没有触发任何旗。
+
+**机制**：三处各断一环。① `finance_lease_liability` 已在 facts.json 里，只有图表端读；MSFT 把它放在「其他负债」，
+看债务科目看不到。② 未开始的租约只写在附注里，关键词表没有租赁。③ 期后文件只给日期和类型，不给正文。
+
+**改了什么**：① 余额进 FACTS；占市值 ≥1% 且没扣时打黄旗，写明每股影响，**不改目标价**（只扣负债、不同步改未来 FCF
+口径会算错）。② 新增 `lease` 通道，按窗口里最大的金额取，不占原预算。③ 新增 postperiod_service，下载期后 8-K 和
+招股书正文。注意 EDGAR 的 primaryDocument 可能是缴费表附件（MSFT 定稿 424B2），要回索引页找正文。
+
+**教训**：facts 里新增一个科目时，同时想清楚谁读它：图表、判断层、引擎各自要不要。模型在 note 里承认的缺口，
+要当成待办去查。
+
+已固化为：tests/services/test_postperiod_service.py、tests/valuation/test_finance_lease.py、test_extract_sections.py。

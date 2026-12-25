@@ -274,7 +274,7 @@ def test_extract_sections_writes_full_text(tmp_path):
 
 def test_service_and_prompt_are_wired():
     svc = (ROOT / "app" / "services" / "valuation_service.py").read_text(encoding="utf-8")
-    assert svc.count('wd / "filings_text.json"') == 2      # 抽取时写、引擎时读
+    assert svc.count('wd / "filings_text.json"') == 3      # 抽取时写、并入期后 8-K、交给引擎      # 抽取时写、引擎时读
     assert '"carrying_components_musd"' in PROMPT
 
 
