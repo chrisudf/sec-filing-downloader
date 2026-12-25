@@ -189,17 +189,21 @@ def search_companies(q: str, limit: int = 10) -> list[dict]:
 
 
 def merge_pe(main: dict | None, extra: dict | None) -> dict | None:
-    """主表 + 手机用户自己加的票的那份 -> 一张表。同一个代码两边都有时以主表为准；
+    """主表 + 手机用户自己加的票的那份 -> 一张表。同一个代码两边都有时以主表为准，
+    除非主表那行只是一句「取不到」（skip）而这份有数；
     并进来的行各自带上那份文件的日期（两份不一定是同一天算的）。"""
     if not extra:
         return main
-    have = {r.get("ticker") for r in (main or {}).get("rows", [])}
     # 现算那份（pe_rank_ondemand.json）是多次攒起来的，每行自带日期
-    added = [{**r, "asof": r.get("asof") or extra.get("asof")} for r in extra.get("rows", [])
-             if r.get("ticker") not in have]
+    add = {r.get("ticker"): {**r, "asof": r.get("asof") or extra.get("asof")}
+           for r in extra.get("rows", [])}
     if not main:
-        return {"asof": extra.get("asof"), "rows": added}
-    return {**main, "rows": list(main.get("rows", [])) + added}
+        return {"asof": extra.get("asof"), "rows": list(add.values())}
+    rows = []
+    for r in main.get("rows", []):
+        o = add.pop(r.get("ticker"), None)
+        rows.append(o if o and "skip" in r and "skip" not in o else r)
+    return {**main, "rows": rows + list(add.values())}
 
 
 # 网页上那句「不在 watchlist PE 表里」是给看得到那张表的人说的；手机上的用户不知道有这张表

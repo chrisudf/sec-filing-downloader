@@ -1237,16 +1237,14 @@ def main():
             _text, xnotes = render(xrows, asof, intraday)
         except Exception:                                # noqa: BLE001 — 脚注做不出来不影响数
             xnotes = []
-        # 没取到、上一份里也没有的票不写进来：写一行「取不到」会盖住现算过的结果
-        # （merge_pe：extra 排在现算那份前面），手机端也不会再去现算
-        kept = [r for r in carry_over(xrows, last_table(out, extra_stem), asof) if not failed(r)]
-        if kept:
-            write_atomic(out / f"{extra_stem(asof)}.json", json.dumps(
-                payload(kept, xnotes + carried_notes(kept), asof, gen, intraday, a.watchlist),
-                ensure_ascii=False))
-        print(f"额外的票 {len(kept)}/{len(xrows)} 只，"
-              + (f"已写出 {out / extra_stem(asof)}.json（只有手机接口读）" if kept else "沿用上一份"),
-              file=sys.stderr)
+        # 没取到、上一份里也没有的，照写一行原因：不写的话，永远取不到的票（Yahoo 没有价格的）手机端
+        # 每小时都会重排一次现算。它盖不住现算过的结果，手机端并表时有数的行优先（context.merge_pe）
+        xrows = carry_over(xrows, last_table(out, extra_stem), asof)
+        write_atomic(out / f"{extra_stem(asof)}.json", json.dumps(
+            payload(xrows, xnotes + carried_notes(xrows), asof, gen, intraday, a.watchlist),
+            ensure_ascii=False))
+        print(f"额外的票 {len(xrows)} 只（{sum(map(failed, xrows))} 只没取到），"
+              f"已写出 {out / extra_stem(asof)}.json（只有手机接口读）", file=sys.stderr)
 
     # SPY/QQQ 成分股合成排在最后：600 只成分股的请求不拖主表和额外的票；失败不影响前面已写的文件
     if not (a.tickers or a.no_etf or os.environ.get("PE_RANK_ETF") == "0"):

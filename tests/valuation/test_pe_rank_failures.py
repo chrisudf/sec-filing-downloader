@@ -271,23 +271,31 @@ def test_carry_over_expires_and_keeps_the_original_date():
 
 
 def test_failed_extra_does_not_hide_the_ondemand_result(net, monkeypatch, tmp_path):
-    """用户昨天加的票当场算好了；今天的定时任务没取到它 —— 不能写一行「取不到」盖住那个数。"""
+    """用户昨天加的票当场算好了；今天的定时任务没取到它 —— 那个数还得看得到。"""
     out = tmp_path / "out"
     assert pr.run_ondemand(["GOOD"], out, "test@example.com", tmp_path / "none.toml") == 0
     net.down = {"GOOD"}
     run(monkeypatch, tmp_path, watchlist=("MCD",), added=("GOOD", "ZZZZ"))
-    assert "GOOD" not in rows(ps.latest_extra_file(out))
+    assert pr.failed(rows(ps.latest_extra_file(out))["GOOD"])
     pe = ctx.Shared(scanner_dir=tmp_path, pe_dir=out).pe
     assert ctx.valuation(pe, "GOOD")["close"] == 300.0
 
 
-def test_extras_file_survives_when_none_could_be_fetched(net, monkeypatch, tmp_path):
-    out = run(monkeypatch, tmp_path, watchlist=("MCD",), added=("GOOD",))
-    age(ps.latest_extra_file(out), days=9)                  # 太旧，沿用不了
-    before = ps.latest_extra_file(out)
+def test_ticker_that_never_works_gives_a_reason_and_is_not_recomputed(net, monkeypatch, tmp_path):
+    """SEC 有、Yahoo 没有价格的票（退市的）：手机上要看得到原因，也不能每小时重排一次现算。"""
     net.down = {"GOOD"}
-    run(monkeypatch, tmp_path, watchlist=("MCD",))
-    assert ps.latest_extra_file(out) == before
+    out = run(monkeypatch, tmp_path, watchlist=("MCD",), added=("GOOD",))
+    pe = ctx.Shared(scanner_dir=tmp_path, pe_dir=out).pe
+    assert not ctx.pe_missing(pe, "GOOD")
+    assert ctx.valuation(pe, "GOOD")["missing"].startswith("Too Many Requests")
+
+
+def test_merge_prefers_a_row_with_data_over_a_skip():
+    bad, good = {"ticker": "A", "skip": "限流"}, {"ticker": "A", "close": 1.0}
+    main, extra = {"asof": "2026-12-25", "rows": [bad]}, {"asof": "2026-12-24", "rows": [good]}
+    assert ctx.merge_pe(main, extra)["rows"] == [{**good, "asof": "2026-12-24"}]
+    assert ctx.merge_pe({**main, "rows": [good]}, {**extra, "rows": [bad]})["rows"] == [good]
+    assert ctx.merge_pe(main, {**extra, "rows": [bad]})["rows"] == [bad]
 
 
 def test_last_table_reads_the_file_the_web_reads(tmp_path):
