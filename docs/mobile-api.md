@@ -641,7 +641,7 @@ docker compose exec sec-downloader python -m app.mobile.earnings NVDA  # 跑一�
 |---|---|---|
 | `state` | 跌破 20 日线（右侧止损）、状态变了、进入价值区、跌破价值区下沿 | 开 |
 | `filing` | 近 7 天 8-K 里要紧的两档 | 开 |
-| `insider` | 内部人买入汇总的笔数或人数变了 | 开 |
+| `insider` | 有新报上来的内部人买入（按「谁、哪天买的」认；老的滚出 180 天窗口、修正申报都不算） | 开 |
 | `calendar` | 财报 / 除息在 2 天内 | 关 |
 | `zone_live` | 盘中现价进入自己的价值区 / 跌破下沿（不等尾盘扫描；要服务器开 `MOBILE_ALERTS`，见「盘中提醒」） | 关 |
 | `brief` | 财报速看：业绩新闻稿一到 SEC 就推（不跟着扫描走，见「财报速看」） | 开 |

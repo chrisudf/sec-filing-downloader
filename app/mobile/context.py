@@ -372,6 +372,34 @@ def _soon(day: str | None, today: date) -> bool:
     return today <= d <= today + timedelta(days=SOON_DAYS)
 
 
+def insider_keys(ctx: Ctx, ticker: str) -> list[str]:
+    """窗口里每一笔内部人买入的编号，最近申报的在前；没有买入 = []。
+
+    编号用「谁、哪天买的」：修正申报（4/A）换了申报号，说的还是同一笔。不用汇总的笔数和人数：
+    老的一笔滚出 180 天窗口，笔数变少，看着就像又有人买了。
+    扫描里没有逐笔明细时（升级前留下的动态历史）退回笔数和人数。"""
+    ins = (ctx.results.get(ticker) or {}).get("insider") or {}
+    s = ins.get("summary") or {}
+    if not s.get("n"):
+        return []
+    try:
+        day = date.fromisoformat(((ctx.scan or {}).get("generated_et") or "")[:10])
+        start = (day - timedelta(days=s["window_days"])).isoformat()
+    except (KeyError, TypeError, ValueError):
+        start = ""
+    buys = [b for b in ins.get("buys") or [] if b.get("owner_key") and (b.get("date") or "") >= start]
+    buys.sort(key=lambda b: (b.get("filed") or "", b["date"], str(b["owner_key"])), reverse=True)
+    return (list(dict.fromkeys(f"insider:{ticker}:{b['owner_key']}:{b['date']}" for b in buys))
+            or [insider_count_key(ctx, ticker)])
+
+
+def insider_count_key(ctx: Ctx, ticker: str) -> str:
+    """2026-12 以前的编号（笔数 + 人数）。只用来认出升级前报过的，免得换编号那天整批重推一遍；
+    推送账本和动态历史里都没有旧编号之后（部署满 90 天）可以删。"""
+    s = ((ctx.results.get(ticker) or {}).get("insider") or {}).get("summary") or {}
+    return f"insider:{ticker}:{s.get('n')}:{s.get('n_buyers')}"
+
+
 def feed_items(ctx: Ctx) -> list[dict]:
     """最近一份扫描里和这个用户名单有关的事。不存历史：换一份扫描就换一批。
 
@@ -432,8 +460,8 @@ def feed_items(ctx: Ctx) -> list[dict]:
                 f"近 {ins.get('window_days')} 天 {ins.get('n_buyers')} 名内部人买入"
                 + (f"，合计 ${value / 1e6:.1f}M" if value else ""),
                 tier="important" if ins.get("cluster") else "headline",
-                # 汇总是滚动窗口，天天都在；只有笔数或人数变了才算新的一件事
-                ident=f"insider:{t}:{ins.get('n')}:{ins.get('n_buyers')}")
+                # 汇总是滚动窗口，天天都在；有新报上来的买入才算新的一件事
+                ident=insider_keys(ctx, t)[0])
 
         if _soon(row["earnings"], today):
             add("earnings", t, row["earnings"], "财报")
@@ -469,7 +497,10 @@ def feed_history(ctx: Ctx, days: int, *, now: float | None = None) -> tuple[list
         scans.sort(key=lambda s: s["ts"])
     seen: dict[str, dict] = {}
     for snap in scans:
-        for item in feed_items(ctx.at(snap)):
+        at = ctx.at(snap)
+        for item in feed_items(at):
+            if item["kind"] == "insider" and insider_count_key(at, item["ticker"]) in seen:
+                continue            # 升级前留下的那份里已经有这件事（旧编号）
             seen.setdefault(item["id"], {**item, "ts": snap["ts"], "scan": snap.get("generated_et")})
     items = list(seen.values())
     # 和 feed_items 一个排法：日期新到旧，同一天里要紧的在前；再相同的，后出现的在前

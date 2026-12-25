@@ -55,7 +55,8 @@
 
 **每行用到的字段**：`ticker` / `symbol`、`state`、`prev_state`、`state_since`、`state_label`、`zone`、
 `zone_dist_pct`、`below_floor`、`near_zone_pct`、`earnings`、`exdiv`、`insider`、`8k`，以及
-`tech.{close, change_pct, as_of, vs_sma20_pct, vs_sma200_pct, from_52w_high_pct, vp}`。
+`tech.{close, change_pct, as_of, vs_sma20_pct, vs_sma200_pct, from_52w_high_pct, vp}`。`insider` 里用
+`summary` 和 `buys[].{owner_key, date, filed}`：后者用来认出哪一笔是新报上来的。
 
 **谁读**：`app/services/ticker_card_service.py`（取较新的那份）、`app/mobile/context.py` 的 `Shared`
 （每个手机请求）、`app/mobile/history.py`（每两分钟看一眼，新的一份落一个精简副本到
