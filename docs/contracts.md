@@ -119,6 +119,8 @@ basic auth 后面，和 IBKR 面板同一层。
 
 PE 表（前三个文件）里一行除了读数，还可能有这几个键：`skip`（没有读数，值是原因）、`nodata`（SEC 本来就没有
 这只票的数，不用重试）、`carried` + `asof`（最近一次没取到，这一行是 `asof` 那天算的，`carried` 是原因）。
+`gaap`、`op`、`ps` 三组读数里：`fresh` 为假 = 停在 `date` 那天，不是现在的数；`loss_end` = 最近四季（截至那天）
+合计亏损，这时 `pe` 和分位都是空的，`date` 是上一次有 PE 的日子。
 一只个股都没取到时 `pe_rank.py` 不写新文件、退出码非 0，读的一方继续用上一份。
 
 定时任务的命令写在 README「部署到 droplet」一节。改上面的文件名或命令时，droplet 上的 crontab 要一起改。

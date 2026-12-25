@@ -22,10 +22,11 @@ pe_rank 自己的主表文件不变。
     ETF 每股 EPS = ETF 价格 ÷ PE。
   日历年 —— 各家财年按截止月 m 折算：CY_Y = m/12 × FY(Y) + (1 − m/12) × FY(Y+1)，
     FY(E) = 在 E 年 m 月结束的财年；用 Yahoo 的 0y / +1y 预期（均值、最低、最高）。
-    缺的那一年：已报完的上一财年用 Yahoo TTM（GAAP）顶，再下一年按下财年增速外推，
-    用到近似的权重记在 approx_w。所以「本财年」那列（较近的日历年）偏粗，以下一年为准。
+    缺的那一年：已报完的上一财年用 Yahoo TTM（GAAP）顶，再下一年按下财年增速外推（增速夹在
+    ±EXTRAP_CAP），用到近似的权重记在 approx_w。所以「本财年」那列（较近的日历年）偏粗，以下一年为准。
     两列取哪两个日历年：12 月结账的成分股（按市值）多数的 0y 落在哪年，就是那年和下一年——
-    和个股的「本财年 / 下财年」同步滚动。
+    和个股的「本财年 / 下财年」同步滚动。每年 2 月年报季刚滚动的几周反过来：还没出年报的公司只有
+    前两年的预期，更远那年整个是外推的，偏粗的是下一年那列。哪列的近似占比超过 APPROX_NOTE 就在脚注写明。
   区间 —— 每只成分股分别取分析师最低 / 最高预期再合成：等于假设所有公司同时最差 / 最好，偏宽。
   TTM PE —— Yahoo trailingEps（GAAP），剔除 TTM 亏损的成分股（含亏损时 MSTR 这类按市值计价的
     巨亏会把 QQQ 拉到 29，剔掉后和 Yahoo 的 ETF trailingPE 接近）。没有历史 EPS，不给分位。
@@ -68,6 +69,8 @@ INDEX_NAME = {"SPY": "S&P 500", "QQQ": "纳斯达克 100"}
 SHARE_CLASSES = (("GOOG", "GOOGL"), ("FOX", "FOXA"), ("NWS", "NWSA"))   # 前者用后者的预期
 WORKERS = 3
 MIN_COVER = 0.95        # 覆盖不到这个比例（按市值）就不出数：多半是 Yahoo 那天大面积取不到
+EXTRAP_CAP = 0.30       # 外推第三年时增速的上下限，见 extrapolate()
+APPROX_NOTE = 0.20      # 某一列有超过这个比例的市值用了近似就写脚注
 
 
 # --------------------------------------------------------------------------
@@ -339,6 +342,15 @@ def fye(ts) -> tuple[int, int] | None:
     return y, m
 
 
+def extrapolate(f0: float, f1: float) -> float:
+    """分析师只给两年，再下一年按这两年的增速外推，增速夹在 ±EXTRAP_CAP。两年不都为正时没有增速，用 f1。
+    不夹的话低基数公司会失控：SPCX 0.31 → 4.23 会推出 57 美元，占 QQQ 市值 2.5% 却占盈利约 15%，
+    把 QQQ 的 PE 从 15 倍多拉到 13 倍。"""
+    if not (f0 > 0 and f1 > 0):
+        return f1
+    return f1 * (1 + max(-EXTRAP_CAP, min(EXTRAP_CAP, f1 / f0 - 1)))
+
+
 def cal_year(v: dict, Y: int, key: str, fx: dict) -> tuple[float | None, bool]:
     """一只成分股日历年 Y 的 EPS（美元）-> (eps, 是否用了近似)。算不出回 (None, False)。"""
     est, fe = v.get("est") or {}, fye(v.get("fye"))
@@ -353,7 +365,7 @@ def cal_year(v: dict, Y: int, key: str, fx: dict) -> tuple[float | None, bool]:
     fy = {E0: f0 * k, E0 + 1: f1 * k}
     if v.get("trailing_eps") is not None:
         fy[E0 - 1] = v["trailing_eps"]                 # 已报完的上一财年 ≈ TTM（Yahoo 已是美元）
-    fy[E0 + 2] = f1 * k * (f1 / f0) if f0 > 0 and f1 > 0 else f1 * k
+    fy[E0 + 2] = extrapolate(f0, f1) * k
     need = [Y] if m == 12 else [Y, Y + 1]
     if any(e not in fy for e in need):
         return None, False
@@ -454,9 +466,13 @@ def build_row(etf: str, h: dict, data: dict, fx: dict, quote: dict) -> dict:
         notes.append(f"{'、'.join(odd)} 的盈利占比是市值占比的 2 倍以上，合成 PE 被它们明显拉低"
                      "（周期股的高峰预期要打折看）")
     fy1 = res[(Y, "avg")]
-    if fy1 and fy1["approx_w"] > 0.2:
-        notes.append(f"CY{Y} 有 {fy1['approx_w']:.0%} 的市值用了近似（财年错位、缺的月份用 TTM 顶），"
-                     f"以 CY{Y + 1} 为准")
+    rough = main["approx_w"] > APPROX_NOTE
+    if fy1 and fy1["approx_w"] > APPROX_NOTE:
+        notes.append(f"CY{Y} 有 {fy1['approx_w']:.0%} 的市值用了近似（财年错位、缺的月份用 TTM 顶）"
+                     + ("" if rough else f"，以 CY{Y + 1} 为准"))
+    if rough:
+        notes.append(f"CY{Y + 1} 有 {main['approx_w']:.0%} 的市值还没有那一年的预期，按下财年增速外推"
+                     f"（增速最多 ±{EXTRAP_CAP:.0%}）：偏粗，等这些公司出完年报才准")
     if t and t["loss_w"] > 0.005:
         notes.append(f"TTM PE 剔除了 TTM 亏损的成分股（占市值 {t['loss_w']:.1%}）")
     return {

@@ -818,7 +818,8 @@ function renderTickerCard(d) {
       parts.push(tEl("b", `TTM ${tNum(v.ttm_pe)}x`));
       parts.push(`（10 年 P${v.r10 == null ? "—" : Math.round(v.r10)} / 3 年 P${v.r3 == null ? "—" : Math.round(v.r3)}${v.ttm_clean ? "，扣一次性项" : ""}）`);
     }
-    else if (v.ttm_loss) parts.push(tEl("b", "TTM 扣一次性项后亏损"));
+    else if (v.ttm_loss) parts.push(tEl("b", v.ttm_clean ? "TTM 扣一次性项后亏损" : "TTM 亏损"));
+    else if (v.ttm_stale) parts.push(`TTM 没有当前值（上一次有效是 ${v.ttm_stale}）`);
     if (v.fy1_pe != null) parts.push(` · 本财年 ${tNum(v.fy1_pe)}x`);
     if (v.fy2_pe != null) {
       parts.push(" · ");

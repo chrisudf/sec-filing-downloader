@@ -150,6 +150,42 @@ def test_no_onetime_uses_gaap(tmp_path):
     assert (v["ttm_pe"], v["r10"], v["r3"], v["ttm_clean"], v["ttm_loss"]) == (30.0, 40.0, 20.0, False, False)
 
 
+def _val(gaap, **row):
+    return tc.valuation_from({"asof": "2026-11-27", "rows": [
+        {"ticker": "ABC", "close": 80.0, "px_date": "2026-11-25", "gaap": gaap, **row}]}, "ABC")
+
+
+def test_loss_now_is_not_an_old_pe():
+    v = _val({"pe": None, "r10": None, "date": "2020-07-27", "fresh": False, "loss_end": "2026-09-30"})
+    assert v["ttm_pe"] is None and v["ttm_loss"] and not v["ttm_clean"] and v["ttm_stale"] is None
+    assert v["notes"] == ["最近四季（至 2026-09-30）合计亏损，没有 TTM PE"]
+
+
+def test_pe_stuck_on_an_old_date_is_blank():
+    """手机和概况卡没有地方标 †：停在旧日期的 PE 和分位给空，不能当成现在的（2026-11-27 的 MSTR
+    收盘 79.96，手机写 77.0 倍 / P86，那是 2020-07-27 的数）。"""
+    old = {"pe": 28.1, "r10": 85.95, "r5": 60.0, "r3": 50.0, "date": "2020-07-27", "fresh": False,
+           "p3": {"10": 20.0, "50": 30.0, "90": 40.0}}
+    one = {"asof": "2020-07-27", "pe": 77.0, "clean": {"r10": 86.0, "r5": 1.0, "r3": 1.0}}
+    for g in (old, dict(old, onetime=one)):
+        v = _val(g)
+        assert (v["ttm_pe"], v["r10"], v["r5"], v["r3"]) == (None, None, None, None)
+        assert v["ttm_stale"] == "2020-07-27" and not v["ttm_loss"] and not v["ttm_clean"]
+        assert "2020-07-27" in v["notes"][0]
+        assert "TTM" not in tc.status_line(v, None, None)
+    assert _val(old)["p3"] == {"10": 20.0, "50": 30.0, "90": 40.0}      # 近 3 年带是历史分布，照给
+    # AMZN / GOOG 型：带子停在 7 月，但已拿最新窗口 × 当天收盘还原，就是现在的数
+    v = _val(dict(old, onetime=dict(one, asof="2026-11-25")))
+    assert v["ttm_pe"] == 77.0 and v["r10"] == 86.0 and v["ttm_clean"] and v["ttm_stale"] is None
+
+
+def test_old_ps_is_blank():
+    ps = {"pe": 4.0, "r10": 80.0, "date": "2023-05-01"}
+    v = _val({"pe": 10.0, "fresh": True}, ps=dict(ps, fresh=False))
+    assert v["ps"] is None and v["ps_r10"] is None
+    assert _val({"pe": 10.0, "fresh": True}, ps=dict(ps, fresh=True))["ps"] == 4.0
+
+
 def test_bad_option_expiry_is_isolated(tmp_path):
     (tmp_path / "U1.json").write_text(json.dumps({"options": [
         {"underlying": "ABC", "expiry": "2026-12-18", "strike": 90.0, "right": "P", "quantity": -1}]}),

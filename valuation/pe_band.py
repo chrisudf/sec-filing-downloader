@@ -1022,6 +1022,7 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
     knowns = [p["known_from"] for p in pts]
     series = []
     anom_days = {"trailing": 0, "ntm": 0}
+    now_pt = None
     stale_days = 0
     nan_close_days = 0
     # 陈旧点守卫：Q4 被 sanity gate 拒掉时 build_ttm_eps 会跳过含缺口的 4 个窗口，
@@ -1046,6 +1047,7 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
                        - date.fromisoformat(pts[i]["period_end"])).days > STALE_DAYS:
             stale_days += 1
             i = -1
+        now_pt = pts[i] if i >= 0 else None      # 循环走完 = 最新收盘那天已公布的那扇窗
         if i >= 0 and pts[i]["ttm_eps"] > 0:
             if pts[i].get("anomalous"):
                 anom_days["trailing"] += 1
@@ -1193,7 +1195,6 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
         # 要无滞后的 trailing 参照请用 trailing_nolag
         "other_basis_median": (pctile(other_pes, 50) if other_pes else None),
         "split_notes": split_notes, "dropped_fys": dropped,
-        # ttm_eps/known_from 给 pe_rank：† 行的当前窗口被剔了，还原一次性项要用它
         "anom_windows": [{"period_end": p["period_end"], "quarter": p["anom_q"],
                           "ttm_eps": p["ttm_eps"], "known_from": p["known_from"]}
                          for p in by_end if p.get("anomalous")],
@@ -1216,6 +1217,12 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
                                          ("均值 ±1.5σ", mean - 1.5 * sd_, mean + 1.5 * sd_),
                                          ("均值 ±2.0σ", mean - 2 * sd_, mean + 2 * sd_))],
     }
+    if basis == "trailing":
+        # 最新收盘那天已公布的 TTM 窗口，不管它进没进分布。current 是「末个有效点」，亏损 / 畸变 /
+        # 近零的窗口被剔以后会停在几个月甚至几年前（MSTR 停在 2020-07）；pe_rank 靠这一项分清
+        # 「现在是亏损」和「停在哪天」。数据断档（> STALE_DAYS）时是 None
+        out["latest_window"] = ({k: now_pt[k] for k in ("period_end", "known_from", "ttm_eps")}
+                                if now_pt else None)
     if include_series:
         out["series"] = series
     out["_sorted"] = sv

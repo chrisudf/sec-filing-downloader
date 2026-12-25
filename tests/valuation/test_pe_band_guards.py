@@ -189,11 +189,28 @@ def test_true_one_off_still_culled():
                         inputs=_inputs(_facts(q, vals), _hist()))
     hit = q[13].isoformat()
     assert [w["quarter"] for w in band["anom_windows"]] == [hit] * 4  # 含该季的 4 扇窗
-    # pe_rank 还原 † 行要用被剔窗口的 TTM EPS 与可知日
     assert all(w["ttm_eps"] > 0 and w["known_from"] for w in band["anom_windows"])
     assert band["seasonal_windows"] == []
     assert band["anom_days"]["trailing"] > 0
     assert band["anom_fys"] == [f"{q[13].year}-12-31"]               # FY 层同判
+
+
+def test_latest_window_tells_loss_from_old_reading():
+    """current 是末个有效点；latest_window 是最新收盘那天已公布的那扇窗，亏损 / 被剔的也在内
+    （pe_rank 靠它分清「现在是亏损」和「现在有数」）。只有 trailing 口径有这一项。"""
+    q = _quarter_ends(28)
+    inp = lambda vals: _inputs(_facts(q, vals), _hist())                  # noqa: E731
+    ok = compute_band("OK", "x@example.com", years=5, basis="trailing", inputs=inp([200.0] * 28))
+    assert ok["latest_window"]["period_end"] == ok["current"]["ttm_period"]
+    assert ok["latest_window"]["ttm_eps"] == pytest.approx(ok["current"]["ttm_eps"])
+    # 最近六季亏损：末个有效点停在一年多前
+    loss = compute_band("LOSS", "x@example.com", years=5, basis="trailing",
+                        inputs=inp([200.0] * 22 + [-300.0] * 6))
+    now = loss["latest_window"]
+    assert now["period_end"] == ok["latest_window"]["period_end"] and now["ttm_eps"] < 0
+    assert loss["current"]["ttm_period"] < now["period_end"]
+    assert "latest_window" not in compute_band("OK", "x@example.com", years=5, basis="ntm",
+                                               inputs=inp([200.0] * 28))
 
 
 # ---------------------------------------------------------------- 季节性豁免的两道收口（0022 C0/C1）

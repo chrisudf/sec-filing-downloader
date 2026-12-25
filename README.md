@@ -309,8 +309,9 @@ python valuation/pe_rank.py --tickers MSFT,NVDA   # 部分表写 *-manual.*，�
 
 `pe_rank.py` 把 pe_band（trailing 口径，GAAP 与营业线两组）和 yfinance 一致预期拼成一张表，
 写 `reports/pe_rank/pe_rank_YYYY-MM-DD.{md,csv,json}`。ETF/指数跳过（SEC 无 EPS），外国发行人与
-刚转盈的票只出前瞻列。`†` = 当前 TTM 窗口被畸变守卫剔除（AMZN/GOOG 2026Q2 私募重估型），
-此时看营业线那组；`⚠` 标在「本财年 PE」格 = 本财年一致预期疑含一次性收益。注意 Yahoo 的
+刚转盈的票只出前瞻列。最近四季合计亏损的写「亏损」，不拿以前的 PE 顶上；`†` = 当前 TTM 窗口被畸变守卫
+剔除（AMZN/GOOG 2026Q2 私募重估型），显示的是末个有效点、后面是它的日期，此时看营业线那组（概况卡和
+手机没有地方标 †，这种 PE 直接留空并说明上一次有效是哪天）；`⚠` 标在「本财年 PE」格 = 本财年一致预期疑含一次性收益。注意 Yahoo 的
 forwardPE 是**下财年**预期，不是 NTM。美股盘中跑会拿到盘中价，报告头与网页都会标出。
 「下财年修正(30天)」= Yahoo eps_revisions 近 30 天上调/下调家数 · 一致预期较 30 天前（亏损股报
 绝对值）；`↓` 标在「下财年 PE」格 = 30 天下调 ≥5 家、下调多于上调，**且**一致预期确实下降
