@@ -246,7 +246,7 @@ KDF_LEGACY = "scrypt:14:8:1"
 _KDF_GATE = threading.BoundedSemaphore(2)
 PASSWORD_MIN, PASSWORD_MAX = 8, 200
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{2,31}$")
-SEEN_KEEP_DAYS = 90
+SEEN_KEEP_DAYS = 90         # 报过的事最后一次出现之后再留这么久
 RESET_MINUTES = 15          # 重置码有效期
 REAUTH_MINUTES = 10         # 「再确认是本人」之后这么久内，管理员的写操作不用再输密码
 DISABLED_MSG = "账号已停用，找管理员"
@@ -1683,8 +1683,11 @@ def save_push_state(uid: int, *, cursor: str, snapshot: dict[str, dict] | None,
     with connect(path) as con:
         con.execute("INSERT INTO push_cursor (user_id, scan) VALUES (?, ?) "
                     "ON CONFLICT (user_id) DO UPDATE SET scan = excluded.scan", (uid, cursor))
-        con.executemany("INSERT OR IGNORE INTO push_seen (user_id, event_id, created) "
-                        "VALUES (?, ?, ?)", [(uid, e, now) for e in seen])
+        # 再见到就把时间改成现在：内部人买入在扫描里一挂 180 天，只记第一次的话满 SEEN_KEEP_DAYS
+        # 就被删掉，下一份扫描当成新事再推一遍
+        con.executemany("INSERT INTO push_seen (user_id, event_id, created) VALUES (?, ?, ?) "
+                        "ON CONFLICT (user_id, event_id) DO UPDATE SET created = excluded.created",
+                        [(uid, e, now) for e in seen])
         con.execute("DELETE FROM push_seen WHERE user_id = ? AND created < ?",
                     (uid, now - SEEN_KEEP_DAYS * 86400))
         if snapshot is not None:
