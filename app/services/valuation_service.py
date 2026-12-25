@@ -830,16 +830,17 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
             job["detail"] = f"复审输出未通过校验（{e!r:.120}），沿用原假设并保留红旗"
             break
 
-    # 连续性锚持久化：gate 与写盘见 _persist_prev_config（2026-09-06 起 financials
-    # 一并持久化——此前写路径挂 mode 门禁，fin 的自动连续性结构上是 no-op）
-    _persist_prev_config(ticker, cfg, reds, latest_report)
-
     job["step"] = "report"
     xlsx = wd / f"{ticker}_valuation_{today}.xlsx"
     await _run([PY, str(VAL / "build_report.py"), str(wd / "valuation.json"), str(xlsx)], wd)
 
     job["step"] = "verify"
     await _run([PY, str(VAL / "verify_report.py"), str(wd / "valuation.json"), str(xlsx)], wd, 600)
+
+    # 连续性锚持久化：gate 与写盘见 _persist_prev_config（2026-09-06 起 financials
+    # 一并持久化——此前写路径挂 mode 门禁，fin 的自动连续性结构上是 no-op）。
+    # 必须在复核之后：复核没过的假设存成基准，重跑会被要求沿用同一组数，接着失败
+    _persist_prev_config(ticker, cfg, reds, latest_report)
 
     job["step"] = "bundle"
     bundle = wd / f"{ticker}_valuation_bundle_{today}.zip"

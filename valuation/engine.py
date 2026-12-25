@@ -1493,6 +1493,7 @@ if MODE == "financials":
                   # 报告里标注"哪些行还停在旧窗口"必须用这个。
                   data_latest=facts.get("data_latest")),
         ttm=ttm_m, adj_ni=cfg["adj_ni"], adj_eps=round(cfg["adj_ni"] / cfg["shares"], 2),
+        rev0_musd=rev0,         # 未取整的营收基准，Excel 用它（见 standard 分支）
         rote_ttm=round(cfg["adj_ni"] / tbv, 4),
         notes=cfg["notes"], rationale=cfg["rationale"], adj_note=cfg["adj_note"],
         rev0_note=rev0_note, scenarios={}, manifest=manifest,
@@ -1689,6 +1690,9 @@ out = dict(
               adr_multiple=cfg.get("adr_multiple", 1.0), currency=cfg.get("currency", "USD"),
               vintage=VINTAGE, data_latest=facts.get("data_latest")),
     ttm=ttm_m, adj_ni=cfg["adj_ni"], adj_eps=round(cfg["adj_ni"] / cfg["shares"], 2),
+    # 未取整的营收基准（$M）。Excel 的公式从它起算：用取整到百万的 ttm.revenue 的话，股价高、营收小
+    # 的公司（几百美元 / 一两亿营收）每股差出容差，任务在最后的复核一步失败
+    rev0_musd=rev0,
     notes=cfg["notes"], rationale=cfg["rationale"],
     net_cash_note=cfg["net_cash_note"], adj_note=cfg["adj_note"],
     # other_income_note（0015）：校验层硬要求的推导口径此前在这里被丢弃，报告只能
@@ -1701,11 +1705,12 @@ out = dict(
     warnings_global=[],
 )
 
+_eps1_raw = {}      # 未取整的前瞻 EPS；out 里的 eps1 只有两位小数，不能再拿去乘倍数
 for name, s in cfg["scenarios"].items():
     rev1 = rev0 * (1 + s["g"])
     op1 = rev1 * s["opm"]
     ni1 = (op1 + cfg["other_income"]) * (1 - s["tax"])
-    eps1 = ni1 / cfg["fwd_shares"]
+    eps1 = _eps1_raw[name] = ni1 / cfg["fwd_shares"]
     pe_target = eps1 * s["pe"]
     # dcf_ps / dcf_eq 是**经营**口径（不含战略持股），只喂护栏；进综合与报告的是
     # dcf_leg = 经营 + 持股（0033）
@@ -1900,7 +1905,8 @@ out["scenarios"]["base"]["warnings"] += terminal_sensitivity(
 _band = facts.get("pe_band") or {}
 _rc = _band.get("recent") or {}
 _use = _rc.get("pctiles") or _band.get("pctiles") or {}
-_e1 = out["scenarios"]["base"]["eps1"]
+_e1 = out["scenarios"]["base"]["eps1"]         # 展示用
+_e1x = _eps1_raw["base"]                      # 计算用，和 Excel 的活公式同一个数
 # base PE 腿 n.m.（eps1<=0 或 opm<2%，与情景守卫同判据）时整块跳过：PE 分位 ×
 # 近零/负 EPS 渲染出的"交易区间"是除法事故不是估值（opm 校验只保证 op1>0，
 # other_income 无下界，op1+other_income 可以为负）。显式说原因，不静默。
@@ -1923,7 +1929,7 @@ if (not _base_pe_nm and not _band.get("thin_coverage")
     # 目标价里有多少是倍数回归。唯一的口径差：带子分母是已实现 EPS，这里是估计值。
     # 建模 NTM EPS ÷ GAAP TTM EPS —— trailing→NTM 的换算因子（理由见下方 dict 注释）
     _gaap_ttm_eps = (ttm_m["net_income"] / cfg["shares"]) if cfg.get("shares") else None
-    _ntm_eps_growth = (round(_e1 / _gaap_ttm_eps - 1, 4)
+    _ntm_eps_growth = (round(_e1x / _gaap_ttm_eps - 1, 4)
                        if _gaap_ttm_eps and _gaap_ttm_eps > 0 and _e1 else None)
     _now_pe = out["scenarios"]["base"]["fwd_pe"]
     _tgt_pe = cfg["scenarios"]["base"]["pe"]
@@ -1952,7 +1958,9 @@ if (not _base_pe_nm and not _band.get("thin_coverage")
         span=((_rc.get("span") if _sub else None) or _band.get("span")),
         eps_window=cfg["fwd_label"],
         eps1_base=_e1, pe=_tr_pe,
-        px={q: round(v * _e1, 1) for q, v in _tr_pe.items()},
+        # 不能用两位小数的 _e1：TSLA 的 P50 是 255 倍，半分钱就是 1.28 美元，超过复核的 0.5 美元容差，
+        # 约六成的假设会让任务在最后一步失败。10 美元以下的票留两位小数
+        px={q: round(v * _e1x, 1 if cfg["price"] >= 10 else 2) for q, v in _tr_pe.items()},
         full_window_p50=(round(float(_band["pctiles"]["50"]), 2)
                          if _band.get("pctiles") else None),
         fwd_pe_now=_now_pe, fwd_pe_now_pctile=_now_rank,

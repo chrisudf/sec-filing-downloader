@@ -128,7 +128,7 @@ if MODE == "financials":
 
     put(ws, "A13", "关键事实（SEC XBRL / 财报原文，勿改）", H2, border=False)
     facts_rows = [
-        ("TTM 总净收入 ($M)", d["ttm"]["revenue"],
+        ("TTM 总净收入 ($M)", d.get("rev0_musd", d["ttm"]["revenue"]),
          d.get("rev0_note") or "含净利息收入的总净收入口径"),
         ("TTM 税前利润 ($M)", d["ttm"]["pretax_income"],
          "银行不申报营业利润，以税前利润代之" + STALE),
@@ -455,7 +455,8 @@ put(ws, "E16", f"主分部={d['meta']['seg1']}；次分部={d['meta']['seg2']}",
 
 put(ws, "A18", "关键事实（SEC XBRL / 财报原文，勿改）", H2, border=False)
 facts_rows = [
-    ("TTM 营收 ($M)", d["ttm"]["revenue"],
+    # 未取整的基准（老 valuation.json 没有）；显示格式仍是整数
+    ("TTM 营收 ($M)", d.get("rev0_musd", d["ttm"]["revenue"]),
      d.get("rev0_note") or "XBRL 最近四个离散季度加总"),
     # override 生效时上一行的说明变成了营收的原文出处，"同上"会顺带宣称营业利润
     # 也来自滚动后的新闻稿——那时必须写回 XBRL 口径并标窗口
