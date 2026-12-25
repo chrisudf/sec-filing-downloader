@@ -612,3 +612,89 @@ def test_failed_sends_leave_no_tickets(phone):
     _one_event(sdir)
     _tick(expo, _utc("08:00"))
     assert store.due_tickets(_utc("23:00").timestamp(), 10) == {}
+
+
+# --------------------------------------------------------------------------
+# 内部人买入：按「谁、哪天买的」认，不按笔数
+# --------------------------------------------------------------------------
+
+def _insider(*buys, detail=True):
+    """buys = (谁, 哪天买的, 哪天申报的)。detail=False：只有汇总，没有逐笔（老数据）。"""
+    s = {"n": len(buys), "n_buyers": len({b[0] for b in buys}), "value": 3e5 * len(buys),
+         "window_days": 180, "cluster": False}
+    rows = [{"owner_key": o, "date": d, "filed": f, "acc": f"{o}-{f}", "owner": SECRET}
+            for o, d, f in buys]
+    return {"insider": {"summary": s, **({"buys": rows} if detail else {})}}
+
+
+A1, B1, B2 = ("11", "2026-06-10", "2026-06-12"), ("22", "2026-08-03", "2026-08-05"), \
+    ("22", "2026-08-20", "2026-08-21")
+
+
+def _aaa(sdir, generated, ins):
+    _quiet(sdir, generated, _row("AAA", "UPTREND", 110.0, **ins),
+           _row("BBB", "TREND", 60.0, prev="TREND"), _row("IDX", "UPTREND", 500.0))
+
+
+def _day(d):
+    return f"{d}T16:00:00-05:00"
+
+
+def test_insider_push_only_for_newly_reported_buys(phone):
+    _, _, sdir, expo = phone
+    _aaa(sdir, DAY2, _insider(A1, B1, B2))
+    assert _tick(expo) == 1 and expo.sent[-1]["body"].startswith("近 180 天 2 名内部人买入")
+    # 最早那笔满 180 天滚出窗口：3 笔变 2 笔，没有人新买
+    _aaa(sdir, _day("2026-12-08"), _insider(B1, B2))
+    assert _tick(expo) == 0
+    # 明细里还留着窗口外的那笔也一样（scanner 按申报日多留 20 天）
+    ins = _insider(B1, B2)
+    ins["insider"]["buys"].insert(0, {"owner_key": "33", "date": "2026-05-01", "filed": "2026-12-08"})
+    _aaa(sdir, _day("2026-12-09"), ins)
+    assert _tick(expo) == 0
+    # 修正申报换了申报号和申报日，还是那笔
+    _aaa(sdir, _day("2026-12-10"), _insider(B1, (*B2[:2], "2026-12-10")))
+    assert _tick(expo) == 0
+    # 笔数回到 3：这次是真的有新的一笔
+    new = ("11", "2026-12-09", "2026-12-11")
+    _aaa(sdir, _day("2026-12-11"), _insider(B1, B2, new))
+    assert _tick(expo) == 1
+    # 迟报：比已知最近那笔还早买的，也是新消息
+    _aaa(sdir, _day("2026-12-14"), _insider(B1, B2, new, ("44", "2026-07-02", "2026-12-14")))
+    assert _tick(expo) == 1
+    # 同一个人同一天的另一批，隔天才报：笔数多了，是新消息
+    late = (*new[:2], "2026-12-15")
+    _aaa(sdir, _day("2026-12-15"), _insider(B1, B2, new, ("44", "2026-07-02", "2026-12-14"), late))
+    assert _tick(expo) == 1
+    assert SECRET not in str(expo.sent)
+
+
+def test_insider_buy_is_not_pushed_again_after_seen_expiry(phone, monkeypatch):
+    """买入在扫描里一挂 180 天，账本只留 90 天：一直还在的事不能满 90 天就忘掉。"""
+    _, _, sdir, expo = phone
+    t0 = store.time.time()
+    clock = [t0]
+    monkeypatch.setattr(store.time, "time", lambda: clock[0])
+    buy = ("22", "2026-11-25", "2026-11-27")
+    for n, d in enumerate(("2026-11-30", "2026-12-30", "2027-01-29", "2027-03-02", "2027-04-01",
+                           "2027-05-01")):
+        clock[0] = t0 + n * 30 * 86400
+        _aaa(sdir, _day(d), _insider(buy))
+        assert _tick(expo) == (1 if n == 0 else 0), d
+    # 真的不再出现的，过期照删
+    clock[0] += 91 * 86400
+    _aaa(sdir, _day("2027-07-01"), {})
+    _tick(expo)
+    assert not [e for e in store.get_push_state(1)["seen"] if e.startswith("insider:")]
+
+
+def test_insider_key_change_does_not_replay_old_buys(phone):
+    """升级前按「笔数:人数」记的账：换编号后的第一轮只记不推；之后笔数凑巧又一样也照推。"""
+    _, _, sdir, expo = phone
+    _aaa(sdir, DAY2, _insider(A1, B1, detail=False))          # 没有逐笔明细 = 旧编号
+    assert _tick(expo) == 1
+    assert "insider:AAA:2:2" in store.get_push_state(1)["seen"]
+    _aaa(sdir, DAY3, _insider(A1, B1))
+    assert _tick(expo) == 0
+    _aaa(sdir, _day("2026-12-08"), _insider(B1, ("55", "2026-12-04", "2026-12-07")))   # 又是 2 笔 2 人
+    assert _tick(expo) == 1

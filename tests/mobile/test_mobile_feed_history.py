@@ -268,3 +268,51 @@ def test_background_recorder_runs_with_the_app(hist):
                 break
             _t.sleep(0.01)
     assert [p.name for p in mh.history_dir().glob("*.json")] == [f"{_ts(D30_CLOSE)}-close.json"]
+
+
+def _insider(*buys, detail=True):
+    s = {"n": len(buys), "n_buyers": len({b[0] for b in buys}), "value": 1e6, "window_days": 180}
+    rows = [{"owner_key": o, "date": d, "filed": f, "owner": SECRET, "acc": SECRET} for o, d, f in buys]
+    return {"insider": {"summary": s, **({"buys": rows} if detail else {})}}
+
+
+def test_insider_rolloff_is_not_a_new_item(hist):
+    """老的一笔滚出 180 天、笔数变少，动态里不多出一条；真有新的一笔才多。"""
+    client, login, sdir = hist
+    h = login("alice")
+    old, b, new = (("1", "2026-06-02", "2026-06-03"), ("2", "2026-09-01", "2026-09-02"),
+                   ("3", "2026-11-28", "2026-11-30"))
+    items = lambda: [i for i in _feed(client, h, days=14)["items"] if i["kind"] == "insider"]  # noqa: E731
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(old, b))], "close", D27_CLOSE)
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(b))], "open", D30_OPEN)
+    assert [i["ts"] for i in items()] == [_ts(D27_CLOSE)]
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(b, new))], "close", D30_CLOSE)
+    assert [i["ts"] for i in items()] == [_ts(D30_CLOSE), _ts(D27_CLOSE)]
+    raw = "".join(p.read_text(encoding="utf-8") for p in mh.history_dir().glob("*.json"))
+    assert SECRET not in raw                                   # 名字和申报号不落盘
+
+
+def test_insider_amendment_is_not_a_new_item(hist):
+    """老的一笔被修正申报后申报日最新、排到最前，不算新事；同一天真有新的一笔时，新的那笔要出来。"""
+    client, login, sdir = hist
+    h = login("alice")
+    a, b = ("1", "2026-08-02", "2026-08-03"), ("2", "2026-09-01", "2026-09-02")
+    fixed = (*a[:2], "2026-11-30")
+    items = lambda: [i for i in _feed(client, h, days=14)["items"] if i["kind"] == "insider"]  # noqa: E731
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(a, b))], "close", D27_CLOSE)
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(fixed, b))], "open", D30_OPEN)
+    assert [i["ts"] for i in items()] == [_ts(D27_CLOSE)]
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None,
+                      **_insider(fixed, b, ("0", "2026-07-20", "2026-11-30")))], "close", D30_CLOSE)
+    assert [i["ts"] for i in items()] == [_ts(D30_CLOSE), _ts(D27_CLOSE)]
+
+
+def test_insider_item_from_a_pre_upgrade_snapshot_is_not_doubled(hist):
+    client, login, sdir = hist
+    h = login("alice")
+    buys = (("1", "2026-08-02", "2026-08-03"), ("2", "2026-09-01", "2026-09-02"))
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(*buys, detail=False))],
+          "close", D27_CLOSE)
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(*buys))], "close", D30_CLOSE)
+    d = [i for i in _feed(client, h, days=14)["items"] if i["kind"] == "insider"]
+    assert [i["ts"] for i in d] == [_ts(D27_CLOSE)]

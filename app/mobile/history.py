@@ -42,6 +42,7 @@ _RESULT_KEYS = ("symbol", "state", "prev_state", "state_since", "error", "zone_i
 _TECH_KEYS = ("close", "as_of", "change_pct")
 _EVENT_KEYS = ("form", "labels", "filed", "snippet", "tier", "url")
 _INSIDER_KEYS = ("n", "n_buyers", "value", "window_days", "cluster")
+_BUY_KEYS = ("owner_key", "date", "filed")      # 认出是哪一笔买入要用（context.insider_keys）
 _seen: dict[str, tuple[int, int]] = {}      # latest 文件 -> 上次处理时的 (mtime_ns, size)
 
 
@@ -81,9 +82,12 @@ def slim(scan: dict) -> dict:
                       if isinstance(e, dict)]
             if events:
                 out["8k"] = {"events": events}
-            summary = _pick((r.get("insider") or {}).get("summary"), _INSIDER_KEYS)
+            ins = r.get("insider") or {}
+            summary = _pick(ins.get("summary"), _INSIDER_KEYS)
             if summary.get("n"):
-                out["insider"] = {"summary": summary}
+                out["insider"] = {"summary": summary,
+                                  "buys": [_pick(b, _BUY_KEYS) for b in ins.get("buys") or []
+                                           if isinstance(b, dict)]}
             merged[r["symbol"]] = out
     return {"generated_et": scan.get("generated_et"), "mode": scan.get("mode"),
             "manual": bool(scan.get("manual")), "results": list(merged.values())}

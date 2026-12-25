@@ -13,7 +13,7 @@
             后三样是拿这次和 snapshot 比出来的，所以用户自己填的区间也能报「进入价值区」
             （动态页做不到这一点：它不存历史）。只在尾盘扫描比 —— 开盘那份的状态是盘中价算的
   申报类    近 7 天 8-K 里要紧的两档（urgent / important），没报过的
-  内部人    买入汇总的笔数或人数变了
+  内部人    有新报上来的买入（老的滚出 180 天窗口、修正申报都不算）
   日历类    财报 / 除息在 CALENDAR_DAYS 天内。默认关
 （另有一个类别 zone_live 和价格提醒不归这里管：它们不等扫描，盘中取报价来比，见 mobile_alerts。）
 
@@ -48,7 +48,8 @@ import httpx
 
 from app.mobile import fcm
 from app.mobile import store
-from app.mobile.context import Ctx, Shared, feed_items, snapshot_row
+from app.mobile.context import (Ctx, Shared, feed_items, insider_count_key, insider_keys,
+                                snapshot_row)
 from app.mobile.view import RIGHT_SIDE, ZONE_STATES
 from app.services import ticker_card_service as tc
 
@@ -158,8 +159,12 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
             if not known and i["tier"] in ("urgent", "important"):
                 push("filing", i["ticker"], i["title"], i["tier"])
         elif kind == "insider":
-            seen.add(i["id"])
-            if not known:
+            keys = insider_keys(ctx, i["ticker"])
+            seen.update(keys)
+            # 一笔都没用新编号记过、但旧编号报过：升级后的第一轮，只记不推
+            upgraded = (not any(k in st["seen"] for k in keys)
+                        and insider_count_key(ctx, i["ticker"]) in st["seen"])
+            if not upgraded and any(k not in st["seen"] for k in keys):
                 push("insider", i["ticker"], i["title"], i["tier"])
         elif kind in ("earnings", "exdiv"):
             try:
