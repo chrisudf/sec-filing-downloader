@@ -27,7 +27,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.core import edgar
-from app.services import judge_settings
+from app.services import judge_settings, postperiod_service
 from app.services.adr_cover import cover_text, parse_ads_ratio
 from app.services.valuation_adr import (
     _ADR_RATIO_MAX,
@@ -479,14 +479,20 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
     # 期后 filing 索引（v4）：submissions 服务器本来就取过（company_info /
     # build_zip_latest），这里只再取一次清单、不下载文档。索引是辅助线索，
     # 任何失败降级为显式的"索引不可用"——绝不连累估值任务
-    filing_idx = ""
+    filing_idx, post_docs, recent = "", [], None
     if periodic_end:
         try:
-            filing_idx = _postperiod_filing_index(
-                await edgar.recent_filings(ticker, email), periodic_end)
+            recent = await edgar.recent_filings(ticker, email)
+            filing_idx = _postperiod_filing_index(recent, periodic_end)
         except Exception as e:  # noqa: BLE001 —— 线索取不到要说清原因，但不许杀任务
             filing_idx = (f"期后 filing 索引不可用（{type(e).__name__}: {e}），"
                           "按 MANIFEST 与 SECTIONS 摘录判断")
+    if recent:
+        try:
+            post_docs = await asyncio.wait_for(
+                postperiod_service.fetch(recent, int(info["cik"]), periodic_end, email), timeout=120)
+        except Exception as e:  # noqa: BLE001 —— 同上：说清原因，不杀任务
+            filing_idx += f"\n  （正文下载失败：{type(e).__name__}，只有索引）"
     # 分部申报（0023）：judgment 此前凭 SECTIONS 正文自拍 seg1_share，而它 >=0.85
     # 就会把 SOTP 腿踢出综合——注入发行人自己的分部营收结构当对照物。与 filing 索引
     # 同规格的降级：取不到就是 None（判断层照旧按 SECTIONS 判断、校验层不判罚），
@@ -505,6 +511,13 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
     await _run([PY, str(VAL / "extract_sections.py"), "--text-out", str(wd / "filings_text.json"),
                 str(wd / "sections.json"), *htms], wd)
     sections = (wd / "sections.json").read_text(encoding="utf-8")
+    # 期后 8-K 全文也进核对用的文本：期后追加投资的金额常常只写在那里
+    late = {f"{ticker}_8-K_{d['date']}_post{i}": d["full"] for i, d in enumerate(post_docs)
+            if d.get("full") and d["form"].startswith("8-K")}
+    if late:
+        _txt = wd / "filings_text.json"
+        _txt.write_text(json.dumps(json.loads(_txt.read_text(encoding="utf-8")) | late,
+                                   ensure_ascii=False), encoding="utf-8")
 
     job["step"] = "judgment"
     prompt_file = ("judgment_prompt_financials.md" if mode == "financials"
@@ -637,7 +650,8 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
             f"{filing_idx}\n"
             "  ← post_period_capital_events 的核对以此为线索（增发/发债→424B/8-K "
             "Item 1.01/3.02，回购/分红宣告→8-K Item 8.01 或新闻稿）；"
-            "索引只是线索，金额与性质仍须回到原文\n\n")
+            "索引只是线索，金额与性质仍须回到原文\n\n"
+            + postperiod_service.section(post_docs))
     prompt = (f"{base_prompt}\n\n# 服务器注入的元数据（不要输出这些字段）\n"
               f"ticker={ticker} name={info['name']} date={today} price={price:.2f} "
               f"mcap={mcap/1e6:,.0f}M$ shares={shares}M股{fwd_meta}{band_meta}{ro40_meta}{caliber}\n\n"

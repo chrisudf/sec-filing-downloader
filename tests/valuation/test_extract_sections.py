@@ -23,7 +23,8 @@ _NEEDED = {"KEYWORDS", "KEYWORDS_RISK", "KEYWORDS_SUBSEQ", "CTX_BEFORE", "CTX_AF
            "MAX_HITS", "MAX_TOTAL", "CTX_AFTER_SUBSEQ", "SUBSEQ_RESERVE", "RISK_RESERVE",
            "FACT_MIN", "OTHER_INFO_MAX", "_SENT_MIN", "OTHER_INFO_MIN", "_OTHER_INFO_HEAD",
            "_OTHER_INFO_END", "_OTHER_INFO_SPAN", "_INSIDER_PLAN", "_INSIDER_PLAN_LOOSE",
-           "_DEAL", "SEGMENT_MAX", "SEGMENT_TABLES", "_SEG_PROFIT", "_SEG_NOT_PROFIT"}
+           "_DEAL", "SEGMENT_MAX", "SEGMENT_TABLES", "_SEG_PROFIT", "_SEG_NOT_PROFIT",
+           "LEASE_HITS", "_LEASE_FUTURE", "_LEASE_AMOUNT"}
 _SEGS = []
 for _n in _TREE.body:
     if isinstance(_n, ast.Assign) and any(
@@ -34,7 +35,7 @@ for _n in _TREE.body:
         _SEGS.append(ast.get_source_segment(_SRC, _n))
     elif isinstance(_n, ast.FunctionDef) and _n.name in (
             "collect_hits", "html_to_text", "other_information", "_is_insider_plan",
-            "segment_tables"):
+            "segment_tables", "future_leases"):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
 _NS = {"re": re, "BeautifulSoup": BeautifulSoup}
 exec("\n".join(_SEGS), _NS)
@@ -363,3 +364,36 @@ def test_segment_tables_respect_the_cap():
 def test_html_to_text_same_with_prebuilt_soup():
     html = _HEAD + "<p>正文</p></body></html>"
     assert _NS["html_to_text"](None, BeautifulSoup(html, "lxml")) == _NS["html_to_text"](html)
+
+
+# ---------- lease 通道：尚未开始的租约 ----------
+_PAD = " filler text " * 80
+
+
+def test_future_leases_prefers_the_big_commitment_over_prepayments():
+    small = "we made $ 159 million of lease prepayments for leases not yet commenced, respectively."
+    big = "we have entered into leases that have not yet commenced with future lease payments of $ 130.5 billion."
+    got = _NS["future_leases"](_PAD.join(["", small, small, big, ""]))
+    assert len(got) == 2 and "130.5 billion" in got[0]
+
+
+def test_future_leases_reads_tables_and_amounts_written_before():
+    table = "Leases not yet commenced 2,590 12,448 11,477 164,922"
+    before = "had $ 523 million of payment obligations under additional leases that had not yet commenced."
+    for s in (table, before):
+        assert len(_NS["future_leases"](_PAD + s + _PAD)) == 1
+
+
+def test_future_leases_ignores_non_leases_and_missing_amounts():
+    f = _NS["future_leases"]
+    assert f(_PAD + "The trial has not yet commenced; damages of $ 5 billion are sought." + _PAD) == []
+    assert f(_PAD + "Some leases have not yet commenced." + _PAD) == []
+
+
+def test_future_leases_reads_oracle_wording():
+    s = ("we had $ 263 billion of additional lease commitments, substantially all related to data center "
+         "arrangements, that are generally expected to commence later and for terms of 15 to 19 years that "
+         "were not reflected on our condensed consolidated balance sheets.")
+    f = _NS["future_leases"]
+    assert len(f(_PAD + s + _PAD)) == 1
+    assert f(_PAD + "We paid $ 5 billion under additional lease obligations." + _PAD) == []

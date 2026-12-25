@@ -100,6 +100,10 @@
 3. **净现金**：优先用 SECTIONS 里最新 10-Q 流动性章节的原文数字（XBRL 时点数据常滞后），
    net_cash = 现金 + 短期证券 + **长期有价证券** - 总债务（**含流动部分/商业票据**）（$M），
    出处写进 net_cash_note；FACTS 里给了各项 XBRL 时点值作参考。
+   **融资租赁负债不进 net_cash**：引擎按 FACTS 的余额单独列出「扣掉后每股少多少」。只有发行人把
+   融资租赁和借款合并列示、拆不开时才会混进来，这时写 `finance_lease_in_net_cash: true` 并在
+   net_cash_note 说明。channel="lease" 的摘录是**已签约但尚未开始的租约**，不是当期负债，也不进
+   net_cash；金额相对营收很大时，在 rationale.dcf_margin 里说明 margins 路径有没有考虑它。
    ⚠ **时点一致性**：fwd_shares 是**当前/前瞻**股数，net_cash 却来自**报告期末**的资产负债表。
    报告期末之后若发生增发/回购/大额并购/分拆，只有股数会反映、现金不会——增发→系统性低估，
    回购→系统性高估。距报告期天数**自行推算**：元数据的 date= 减去「报告期后 filing 索引」
@@ -193,6 +197,7 @@
     推出的真实 TTM 营收 $M，g 的基准将以此为准>,
   "ttm_revenue_note": "<提供 override 时必填：推导口径与出处>",
   "net_cash": <净现金 $M>, "net_cash_note": "<口径与出处>",
+  "finance_lease_in_net_cash": <可选布尔：net_cash 里已经扣了融资租赁负债才写 true>,
   "strategic_holdings": [   // **必填**；没有（或合计不到市值 1%）写 []
     {"name": "<被投公司与证券类型，如 Anthropic 优先股>",
      "kind": "private|public",

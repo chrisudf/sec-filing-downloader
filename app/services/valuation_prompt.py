@@ -250,6 +250,13 @@ def _compact_facts(facts: dict) -> str:
         d = facts.get(key) or {}
         bs.append(f"{label} {list(d.items())[-1] if d else '无'}")
     lines.append("资产负债时点(XBRL,可能滞后,净现金以10-Q原文优先): " + ", ".join(bs))
+    # 融资租赁（2026-12-25）：MSFT 把 $71.0B 放在「其他负债」里，不在任何债务科目，
+    # 此前只有图表端读它，判断层和报告都不知道有这笔
+    fl = facts.get("finance_lease_liability_instant") or {}
+    if fl:
+        _e, _v = list(fl.items())[-1]
+        lines.append(f"融资租赁负债(XBRL): {_e} {_v / 1e6:,.0f}M ← 不要从 net_cash 扣，"
+                     "引擎会单独列出扣掉后的影响（见净现金一条）")
     # 战略持股（0033）：引擎拿这些科目之和当 strategic_holdings 账面值的上限核对。
     # 几个科目可能互相包含，这里只列数，不代表它们都是战略持股、更不是净现金口径
     inv = []

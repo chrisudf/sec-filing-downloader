@@ -1021,6 +1021,11 @@ _sh_rows = ([("战略持股", _SH_STATUS.get(_SH.get("status"), "") + "："
                          + (f"，上市状态按财报改为{'上市' if it['kind'] == 'public' else '非上市'}"
                             if it.get("declared_kind") else "") + "）"
                          for it in _SH.get("items") or []))] if _SH else [])
+_FL = d.get("finance_lease") or {}
+_fl_rows = ([("融资租赁负债", f"{_FL['liability_musd']:,}M（{_FL['asof']}，XBRL）。"
+              + ("已在净现金里扣除" if _FL["in_net_cash"] else
+                 f"未从净现金扣除；扣掉的话 DCF 每股少 {_FL['per_share']}，"
+                 f"base 综合目标价约少 {_FL['blend_per_share']}"))] if _FL else [])
 sources = [
     ("下载器 manifest", d["manifest"].strip()),
     ("XBRL companyfacts", f"https://data.sec.gov/api/xbrl/companyfacts/CIK*.json（{T}）—— 营收/营业利润/净利/EPS/CFO/Capex/现金/债务/股本"),
@@ -1028,6 +1033,7 @@ sources = [
     ("TTM 口径", "损益类=最近四个离散季度加总（Q4=年度-前三季）；现金流类=最新年度+本财年YTD-上年同期YTD（10-Q现金流表为累计口径）"),
     ("调整后净利", d["adj_note"]),
     ("净现金", d["net_cash_note"]),
+    *_fl_rows,
     *_sh_rows,
     # 与 adj_note/net_cash_note 同级的推导出处（0015）——老 valuation.json 缺字段时回退通用口径
     ("年化其他收益", d.get("other_income_note") or "净利息及其他（正常化）；三情景共用"),
