@@ -55,3 +55,5 @@
 | 2026-12-25（续三）· 亏损公司一直显示六年前的 PE | [valuation](docs/lessons/valuation.md) |
 | 2026-12-25（续四）· 指数 PE 里外推的那一年，被一只低基数股票带偏 | [valuation](docs/lessons/valuation.md) |
 | 2026-12-25 · 没有人买入，却会推「内部人买入」 | [mobile](docs/lessons/mobile.md) |
+| 2026-12-26 · 特斯拉的估值约六成会在最后一步失败，因为 EPS 先取了整 | [valuation](docs/lessons/valuation.md) |
+| 2026-12-26 · HOOD 的「合计」行被当成一个占 47% 的客户 | [data](docs/lessons/data.md) |
