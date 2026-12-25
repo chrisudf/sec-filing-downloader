@@ -61,6 +61,14 @@ function usMarketOpen(d = new Date()) {
   return m >= 9 * 60 + 30 && m < 16 * 60;
 }
 
+// 这组读数停在哪天；说的是现在就返回 null。与 pe_rank.stale_since 同口径：当前 TTM 窗口被剔、又没有
+// 拿最新窗口 × 当天收盘还原过（onetime.asof = 价格日）的，都算停住的
+function staleSince(m, px) {
+  if (m.fresh !== false) return null;
+  const asof = m.onetime ? m.onetime.asof : m.date;
+  return asof == null || asof === px ? null : asof;
+}
+
 // ---- DOM 小工具（服务端文本一律走 textContent）----
 function el(tag, { text, cls, title, attrs } = {}, ...kids) {
   const e = document.createElement(tag);
@@ -72,6 +80,9 @@ function el(tag, { text, cls, title, attrs } = {}, ...kids) {
   return e;
 }
 const mark = (sym, title) => el("span", { text: sym, cls: "mark", title });
+const staleMark = (d) => mark("†", `当前 TTM 窗口被剔（一次性畸变 / 亏损 / 近零 / 数据断档），显示的是 ${d} 的末个有效点`);
+// 最近四季合计亏损（pe_rank.summarize 的 loss_end）：没有 PE，也没有分位
+const lossText = (m) => `最近四季（至 ${m.loss_end}）合计亏损，没有 PE；上一次有 PE 是 ${m.date}`;
 
 function setStatus(msg, kind = "") {
   $("status").textContent = msg;
@@ -129,7 +140,7 @@ function head() {
   return el("thead", {}, r1, r2);
 }
 
-function bandCells(m, hg) {
+function bandCells(m, hg, px) {
   if (m.err) {
     return [el("td", { text: "n/a", cls: "na", title: m.err }),
             ...[0, 1, 2, 3].map(() => el("td", { text: "—", cls: "na" }))];
@@ -138,17 +149,18 @@ function bandCells(m, hg) {
   // （pe_rank.clean_band）。斜纹 = 估算口径；原值在 PE 格 ⚠ 的悬停里
   const ot = m.onetime;
   const est = ot ? (ot.clean || {}) : null;
-  const pe = el("td", { text: ot ? (ot.pe == null ? "亏损" : `≈${fmtPE(ot.pe)}`) : fmtPE(m.pe) });
+  const pe = m.loss_end ? el("td", { text: "亏损", title: lossText(m) })
+    : el("td", { text: ot ? (ot.pe == null ? "亏损" : `≈${fmtPE(ot.pe)}`) : fmtPE(m.pe) });
   // 外国发行人（20-F 无季度 XBRL）：分子换成 Yahoo 季度 EPS、经 20-F 年度数核对（foreign_band.py）
   if (m.src === "yahoo") pe.append(mark("ʸ", m.src_note || "TTM 分子 = Yahoo 季度 EPS，经 20-F 年度数核对"));
   if (ot) pe.append(mark("⚠", onetimeText(ot, m)));
-  else if (!m.fresh) {
-    pe.append(mark("†", `当前 TTM 窗口被剔（一次性畸变/亏损/近零），显示的是 ${m.date} 的末个有效点`));
-  }
+  const old = m.loss_end ? null : staleSince(m, px);
+  if (old) pe.append(staleMark(old));
   if (hg) pe.append(mark("⇡", `下财年 EPS 预期增长 ${Math.round(hg.growth * 100)}%：盈利涨得比股价快，`
                               + `TTM 分位 P${Math.round(hg.rank)} 主要来自分母变大，不等于历史级别的便宜。`
                               + "看未来 12 个月 / 下财年 PE"));
-  const why = m.etf ? "ETF：成分股合成，没有历史 EPS，不给分位"
+  const why = m.loss_end ? lossText(m)
+    : m.etf ? "ETF：成分股合成，没有历史 EPS，不给分位"
     : ot ? "还原口径有效样本不足 250 天"
     : m.thin ? `有效样本仅 ${m.days10} 天，不给分位` : "该窗口有效样本不足 250 天";
   // 斜纹叠在 background-image 上，底色只能写 background-color（background 简写会把斜纹清掉）
@@ -182,23 +194,30 @@ const OP_DIVERGE = 20;
 function opCell(r) {
   const o = r.op || {};
   if (o.err) return el("td", { text: "n/a", cls: "na", title: o.err });
+  if (o.loss_end) return el("td", { text: "亏损", title: `营业线：${lossText(o)}` });
   const p = (v) => v == null ? "—" : `P${Math.round(v)}`;
   const b = o.p3 ? ` · 近 3 年 ${[o.p3["10"], o.p3["50"], o.p3["90"]].map(Math.round).join(" / ")}` : "";
   const td = el("td", { text: fmtPE(o.pe),
                         title: `营业线分位 10y ${p(o.r10)} / 5y ${p(o.r5)} / 3y ${p(o.r3)}${b}` });
   const g = r.gaap || {};
+  const old = staleSince(o, r.px_date);
+  if (old) td.append(staleMark(old));
   const gr = g.onetime ? (g.onetime.clean || {}).r10 : g.r10;
-  if (o.r10 != null && gr != null && Math.abs(o.r10 - gr) >= OP_DIVERGE) {
+  // 任意一边停在旧日期就不比：不是同一天的分位
+  if (!old && !staleSince(g, r.px_date)
+      && o.r10 != null && gr != null && Math.abs(o.r10 - gr) >= OP_DIVERGE) {
     td.append(mark("≠", `营业线 10 年分位 ${p(o.r10)}，GAAP ${p(gr)}：差 ${Math.round(Math.abs(o.r10 - gr))} `
                         + "个百分点。营业线以下的项目（利息、投资收益、税）在拉开两者，看哪个更代表常态"));
   }
   return td;
 }
 
-function psCell(m) {
+function psCell(m, px) {
   if (!m || m.err) return el("td", { text: "—", cls: "na", title: (m && m.err) || "旧结果没有这一项" });
   const p = (v) => v == null ? "—" : `P${Math.round(v)}`;
-  return el("td", { text: fmtPE(m.pe), title: `P/S 分位 10y ${p(m.r10)} / 5y ${p(m.r5)} / 3y ${p(m.r3)}` });
+  const old = staleSince(m, px);
+  return el("td", { text: fmtPE(m.pe), title: `P/S 分位 10y ${p(m.r10)} / 5y ${p(m.r5)} / 3y ${p(m.r3)}` },
+            old && staleMark(old));
 }
 
 function fwdCells(fw, labels, rv) {
@@ -293,8 +312,8 @@ function bodyRow(r) {
   }
   const yh = r.yh || {};
   // 分组左边线按组画、不按列序号（各组格数不同）
-  const groups = [bandCells(r.gaap, (r.fwd || {}).hg_low), [opCell(r)],
-                  fwdCells(r.fwd, r.fy_labels, r.rev), [psCell(r.ps)],
+  const groups = [bandCells(r.gaap, (r.fwd || {}).hg_low, r.px_date), [opCell(r)],
+                  fwdCells(r.fwd, r.fy_labels, r.rev), [psCell(r.ps, r.px_date)],
                   [el("td", { text: fmtNum(yh.tpe) })], bearCells(r)];
   groups.forEach((g) => g[0].classList.add("gstart"));
   return el("tr", {}, tk, el("td", { text: r.close == null ? "—" : r.close.toFixed(2) }),

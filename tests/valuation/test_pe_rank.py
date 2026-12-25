@@ -52,6 +52,32 @@ def test_stale_current_is_flagged():
     assert m["r5"] is None and m["r3"] is None
 
 
+def _latest(eps, end="2026-09-30"):
+    return {"period_end": end, "known_from": "2026-10-30", "ttm_eps": eps}
+
+
+def test_loss_now_has_no_pe_and_no_rank():
+    """最新公布的四季合计是亏损：以前拿末个有效点顶上（MSTR 在 2026 年一直显示 2020-07 的 77 倍）。"""
+    vals = [float(v) for v in range(1, 301)]
+    b10 = dict(_band(vals, end=TODAY - timedelta(days=900)), latest_window=_latest(-42.3))
+    m = pr.summarize(b10, None, TODAY, KEY)
+    assert m["pe"] is None and m["eps"] is None and m["r10"] is None and not m["fresh"]
+    assert m["loss_end"] == "2026-09-30"
+    assert m["date"] == (TODAY - timedelta(days=900)).isoformat()      # 上一次有 PE 是哪天，留着
+
+
+def test_old_window_is_not_current_even_within_a_week():
+    """亏损 / 畸变的新一季刚公布两天：旧窗口的 PE 离最新收盘不到 7 天，但说的已经不是现在。"""
+    vals = [float(v) for v in range(1, 301)]
+    b10 = dict(_band(vals, end=TODAY - timedelta(days=2)), latest_window=_latest(5.0))
+    m = pr.summarize(b10, None, TODAY, KEY)
+    assert not m["fresh"] and m["pe"] == 300 and "loss_end" not in m
+    assert pr.summarize(dict(b10, latest_window=_latest(-1.0)), None, TODAY, KEY)["pe"] is None
+    # 同一扇窗口、只差几天（外汇缺一天之类）仍算现在的；没有这一项的老数据照旧只看天数
+    assert pr.summarize(dict(b10, latest_window=_latest(5.0, "2026-06-30")), None, TODAY, KEY)["fresh"]
+    assert pr.summarize(dict(b10, latest_window=None), None, TODAY, KEY)["fresh"]
+
+
 def test_thin_coverage_withholds_rank():
     m = pr.summarize(_band([20.0] * 100, thin=True), None, TODAY, KEY)
     assert m["r10"] is None and m["thin"]
@@ -147,12 +173,35 @@ def test_render_columns_align():
     assert all(ln.count("|") == len(pr.HEADER) + 1 for ln in table)
     # 汇成表格下方一行，同因合并、不同因分开
     assert f"未纳入：QQQ、GLD（{pr.ETF_SKIP}）；XYZ（yfinance 取不到 XYZ 价格）" in text
-    assert "28.5x†07-30" in text
+    assert "28.5x†2026-07-30" in text
     assert any("AMZN TTM: 当前 TTM 窗口被剔" in n for n in notes)
     assert not any("QQQ" in n or "GLD" in n for n in notes)   # 脚注也不再逐条列
     assert any("RKLB 营业线: 样本不足" in n for n in notes)
     assert pr.skipped_line([_row()]) is None
     assert "未纳入" not in pr.render([_row()], "2026-09-24")[0]
+
+
+def test_loss_and_stale_cells_in_all_three_groups():
+    """MSTR 型：TTM 和营业线都在亏损、P/S 停在旧日期。旧数不能不带标记地摆在今天的价格旁边。"""
+    base = _row()["gaap"]
+    loss = dict(base, pe=None, eps=None, r10=None, r5=None, r3=None, p3=None, fresh=False,
+                date="2020-07-27", loss_end="2026-09-30")
+    old = dict(base, pe=4.0, r10=80.0, fresh=False, date="2023-05-01")
+    r = _row(ticker="MSTR", gaap=loss, op=dict(loss, date="2018-07-25"), ps=old)
+    assert pr._band_cells(loss, TODAY) == ["亏损", "—", "—", "—", "—"]
+    assert pr._op_cell(r) == "亏损" and pr._ps_cell(old, TODAY) == "4.0x·P80†2023-05-01"
+    text, notes = pr.render([r], "2026-11-27")
+    row = next(ln for ln in text.splitlines() if ln.startswith("| MSTR"))
+    assert "2020" not in row and row.count("亏损") == 2
+    assert "MSTR TTM: 最近四季（至 2026-09-30）合计亏损，没有 PE；上一次有 PE 是 2020-07-27" in notes
+    assert any(n.startswith("MSTR P/S: ") and "2023-05-01" in n for n in notes)
+    assert pr.bear_reading(r) is None and pr.op_divergence(r) is None
+    rec = pr.csv_rows([r])[0]
+    assert rec["gaap_pe"] is None and rec["gaap_loss_end"] == "2026-09-30"
+    # 营业线停在旧日期：标 †，也不和今天的 GAAP 分位比
+    r = _row(op=dict(base, pe=37.1, r10=97.8, fresh=False, date="2018-07-25"))
+    assert pr._op_cell(r) == "37.1x†2018-07-25" and pr.op_divergence(r) is None
+    assert pr.op_divergence(_row(op=dict(base, r10=97.8))) == pytest.approx(90.8)
 
 
 def test_csv_rows_flatten_all_kinds():
@@ -348,6 +397,11 @@ def test_onetime_marks_cells_and_csv():
                     "p3": None}}
     g = dict(_row()["gaap"], fresh=False, date="2026-07-30", onetime=ot)
     assert pr._band_cells(g) == ["≈35.3x⚠", "P2", "P5", "—", "—"]
+    # 用最新窗口 × 当天收盘还原的是现在的数，不标 †；退回旧点还原的要标
+    now = dict(g, onetime=dict(ot, asof=TODAY.isoformat()))
+    assert pr._band_cells(now, TODAY)[0] == "≈35.3x⚠" and pr.stale_since(now, TODAY) is None
+    back = dict(g, onetime=dict(ot, asof="2026-07-30"))
+    assert pr._band_cells(back, TODAY)[0] == "≈35.3x⚠†2026-07-30"
     assert pr._band_cells(dict(g, onetime=dict(ot, pe=None, clean=None)))[0] == "亏损⚠"
     rec = pr.csv_rows([_row(gaap=g), _row()])
     assert rec[0]["gaap_onetime"] and rec[0]["gaap_clean_pe"] == 35.3
@@ -356,17 +410,17 @@ def test_onetime_marks_cells_and_csv():
 
 
 def test_onetime_reading_dagger_row_uses_latest_window():
-    """† 行：显示的是 7/30 旧点（截至 2026Q1、旧价格），还原要用最新那扇被剔的窗口 ×
+    """† 行：显示的是 7/30 旧点（截至 2026Q1、旧价格），还原要用最新公布的那扇窗口 ×
     当前收盘——AMZN 35.3x（旧点还原）vs 33.8x（最新窗口还原）。"""
     f = _cf("AMZN")
     g = {"fresh": False, "ttm_period": "2026-03-31", "pe": 28.13, "date": "2026-07-30"}
-    b10 = {"anom_windows": [{"period_end": "2026-06-30", "quarter": "2026-06-30",
-                             "ttm_eps": 12.454, "known_from": "2026-07-31"}]}
+    b10 = {"latest_window": {"period_end": "2026-06-30", "ttm_eps": 12.454,
+                             "known_from": "2026-07-31"}}
     ot = pr.onetime_reading(f, g, b10, 248.23, date(2026, 10, 1))
     assert ot["ttm_end"] == "2026-06-30" and ot["asof"] == "2026-10-01"
     assert ot["pe"] == pytest.approx(248.23 / 12.454 * 1.694, abs=0.05)
-    # 最新窗口还没公告（可知日在价格日之后）-> 退回旧点、旧价格
-    ot = pr.onetime_reading(f, g, b10, 235.5, date(2026, 7, 30))
+    # 没有当前窗口（数据断档）-> 退回旧点、旧价格
+    ot = pr.onetime_reading(f, g, {"latest_window": None}, 235.5, date(2026, 7, 30))
     assert ot["ttm_end"] == "2026-03-31" and ot["asof"] == "2026-07-30"
     assert ot["pe"] == pytest.approx(28.13 * 1.256, abs=0.05)
     # 新鲜行直接用显示的点
@@ -375,14 +429,26 @@ def test_onetime_reading_dagger_row_uses_latest_window():
 
 
 def test_onetime_reading_falls_back_when_latest_window_clean():
-    """最新被剔窗口还原不出偏离（畸变在营业线以内）-> 退回旧点，旧点本身仍可能含一次性项。"""
+    """最新窗口还原不出偏离（畸变在营业线以内）-> 退回旧点，旧点本身仍可能含一次性项。"""
     f, _ = _syn(ni_over={7: (31.0, 31.0 * 0.15)})       # q7 的一次性：q7~q10 四扇窗含它
     ends = sorted(pr._quarterly(f, pr.PRETAX_TAGS))
     g = {"fresh": False, "ttm_period": ends[10], "pe": 20.0, "date": ends[10]}
-    b10 = {"anom_windows": [{"period_end": ends[11], "quarter": ends[11],
-                             "ttm_eps": 5.0, "known_from": ends[11]}]}
-    ot = pr.onetime_reading(f, g, b10, 100.0, date.fromisoformat(ends[11]) + timedelta(days=60))
+    b10 = {"latest_window": {"period_end": ends[11], "ttm_eps": 5.0, "known_from": ends[11]}}
+    px = date.fromisoformat(ends[11]) + timedelta(days=60)
+    ot = pr.onetime_reading(f, g, b10, 100.0, px)
     assert ot["ttm_end"] == ends[10] and ot["pe"] == pytest.approx(20.0 * 64 / 44)
+    assert pr.stale_since(dict(g, onetime=ot), px) == ends[10]              # 旧点，表上标 †
+
+
+def test_onetime_reading_skips_loss_rows():
+    """COIN 型：最近四季亏损，两季之前那扇窗口含一次性项。以前拿它 × 今天的价格算出 48 倍、不带 †。"""
+    f, _ = _syn(ni_over={7: (31.0, 31.0 * 0.15)})
+    ends = sorted(pr._quarterly(f, pr.PRETAX_TAGS))
+    g = {"fresh": False, "ttm_period": ends[9], "pe": None, "date": ends[9], "loss_end": ends[11]}
+    b10 = {"latest_window": {"period_end": ends[11], "ttm_eps": -2.77, "known_from": ends[11]},
+           "anom_windows": [{"period_end": ends[10], "quarter": ends[7], "ttm_eps": 5.0,
+                             "known_from": ends[10]}]}
+    assert pr.onetime_reading(f, g, b10, 100.0, date.fromisoformat(ends[11])) is None
 
 
 def test_clean_band_ranks_against_restored_history():

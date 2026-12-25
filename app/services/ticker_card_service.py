@@ -83,6 +83,15 @@ def _p3(p3: dict, k: str):
     return p3.get(int(k)) if v is None else v
 
 
+def _stale(m: dict, px_date) -> str | None:
+    """这组读数停在哪天；说的是现在就返回 None。同 pe_rank.stale_since：当前 TTM 窗口被剔、
+    又没有拿最新窗口 × 当天收盘还原过的，都算停住的 (旧结果没有 fresh 的当作现在的)。"""
+    if m.get("fresh") is not False:
+        return None
+    asof = m["onetime"].get("asof") if m.get("onetime") else m.get("date")
+    return None if asof is None or str(asof) == str(px_date) else str(asof)
+
+
 def valuation_from(d: dict | None, ticker: str) -> dict | None:
     """已读进来的 PE 批量表 -> 这只票的估值块 (手机接口一次读表、逐票取行)。"""
     if not d:
@@ -102,17 +111,33 @@ def valuation_from(d: dict | None, ticker: str) -> dict | None:
         ttm_pe, src = one.get("pe"), clean
     else:
         ttm_pe, src = g.get("pe"), g
+    p3 = src.get("p3")
+    # PE 停在旧日期 (当前窗口被剔)：这里没有地方标 †，几个月甚至几年前的数会被当成现在的，所以给空，
+    # 日期放 ttm_stale。近 3 年带是历史分布，不受影响
+    loss_end = g.get("loss_end")            # 最近四季合计亏损：表里 PE 和分位本来就是空的
+    stale = None if loss_end else _stale(g, row.get("px_date"))
+    if stale:
+        ttm_pe, src, one = None, {}, None
+    why = []
+    if loss_end:
+        why.append(f"最近四季（至 {loss_end}）合计亏损，没有 TTM PE")
+    elif stale:
+        why.append(f"没有当前的 TTM PE：最近四季亏损、含一次性大额项目、接近零或数据不全，上一次有效是 {stale}")
     ps = row.get("ps") or {}
+    if "err" in ps or _stale(ps, row.get("px_date")):
+        ps = {}
     return {
         # 行自己带 asof 的是从另一份文件并进来的（手机用户加的票），日期可能和主表不同
         "asof": row.get("asof") or d.get("asof"),
         "px_date": row.get("px_date"), "close": row.get("close"),
         "ttm_pe": ttm_pe,
         "ttm_clean": bool(one),
-        "ttm_loss": bool(one) and ttm_pe is None,
+        # 最近四季合计亏损，或扣掉一次性项后是亏损 (ttm_clean)
+        "ttm_loss": bool(loss_end) or (bool(one) and ttm_pe is None),
+        "ttm_stale": stale,
         "r10": src.get("r10"), "r5": src.get("r5"), "r3": src.get("r3"),
         # 近 3 年 PE 的 P10 / P50 / P90（倍数，可直接乘 EPS 算价格）；JSON 里键是字符串
-        "p3": ({k: _p3(src["p3"], k) for k in ("10", "50", "90")} if src.get("p3") else None),
+        "p3": {k: _p3(p3, k) for k in ("10", "50", "90")} if p3 else None,
         "fy1_pe": fwd.get("fy1_pe"), "fy2_pe": fwd.get("fy2_pe"),
         # 未来 12 个月 PE（本财年 / 下财年按剩余月份加权）、EPS 增速（下财年 ÷ 本财年 − 1）
         # 本财年预期含一次性项（pe_rank.fy1_onetime，AMZN 2026）：growth 给扣除后的，原值在 growth_onetime
@@ -125,14 +150,14 @@ def valuation_from(d: dict | None, ticker: str) -> dict | None:
         "fy2_down": bool(fwd.get("fy2_down")),
         # 增速高、TTM 分位低：分位低来自分母变大，不是历史级别的便宜
         "hg_low": bool(fwd.get("hg_low")),
-        "ps": None if "err" in ps else ps.get("pe"),
-        "ps_r10": None if "err" in ps else ps.get("r10"),
+        "ps": ps.get("pe"),
+        "ps_r10": ps.get("r10"),
         "fy2_lo": fwd.get("fy2_pe_lo"), "fy2_hi": fwd.get("fy2_pe_hi"),
         "fy_labels": row.get("fy_labels"),
         "rev": row.get("rev"),
         # 这次没取到数、沿用上一份的行（pe_rank.carry_over）：asof 是那天的日期，再说一句为什么
         "notes": ([f"最近一次没取到数（{row['carried']}），这些是 {row.get('asof')} 算的"]
-                  if row.get("carried") else []) + (row.get("notes") or []),
+                  if row.get("carried") else []) + why + (row.get("notes") or []),
     }
 
 

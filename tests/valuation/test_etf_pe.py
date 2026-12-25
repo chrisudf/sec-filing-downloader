@@ -176,6 +176,28 @@ def test_cal_year_dec_jan_sep_and_currency():
     assert ep.cal_year({"price": 1, "fye": ts(2025, 12, 31), "est": {}}, 2027, "avg", FX) == (None, False)
 
 
+def test_third_year_extrapolation_is_capped():
+    """分析师只给两年，更远那年按增速外推。SPCX 0.31 → 4.23 按原样会推出 57 美元（股价 127）。"""
+    dec = lambda a, b: ep.cal_year(stock(100, a, b, ts(2025, 12, 31)), 2028, "avg", FX)   # noqa: E731
+    assert dec(0.31, 4.23)[0] == pytest.approx(4.23 * 1.3)
+    assert dec(10, 11)[0] == pytest.approx(11 * 1.1)              # 正常增速原样外推
+    assert dec(10, 4)[0] == pytest.approx(4 * 0.7)
+    assert dec(-1, 2)[0] == 2 and dec(2, -1)[0] == -1             # 两年不都为正：没有增速
+    assert dec(10, 11)[1]                                         # 记成近似
+
+
+def test_note_says_when_next_year_is_extrapolated():
+    """2 月中：多数公司出了年报（看 2027 / 2028），没出的那些 2028 年整个是外推的。"""
+    data = {f"S{i}": stock(100, 4, 5, ts(2026, 12, 31), ttm=4) for i in range(6)}
+    data |= {f"L{i}": stock(100, 4, 5, ts(2025, 12, 31), ttm=4) for i in range(4)}
+    q = {"price": 500.0, "tpe": 25.0, "px_date": "2027-02-12"}
+    notes = lambda d: ep.build_row("QQQ", {"asof": "2027-02-11", "units": {t: 10 for t in d}}, d, FX, q)["notes"]  # noqa: E731
+    r = [n for n in notes(data) if "按下财年增速外推" in n]
+    assert len(r) == 1 and r[0].startswith("CY2028 有 40% 的市值")
+    done = {t: stock(100, 4, 5, ts(2026, 12, 31), ttm=4) for t in data}
+    assert not any("外推" in n for n in notes(done))
+
+
 def test_base_year_follows_december_companies():
     data = {"A": stock(100, 1, 1, ts(2025, 12, 31)), "B": stock(100, 1, 1, ts(2026, 1, 25))}
     assert ep.base_year({"A": 10, "B": 1000}, data) == 2026        # 只看 12 月结账的

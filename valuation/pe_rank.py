@@ -20,8 +20,10 @@ pe_rank_YYYY-MM-DD-manual.*，网页不读，也不会覆盖当天的整表。
     防前视/拆股归一/畸变剔除/近零剔除全在 pe_band）。10y、5y 各用自己窗口重算的带
     （近零地板按窗口中位数定，与 pe_band CLI 一致）；3y = 5y 带里近 3 年那段的秩，
     与 pe_band 的 recent 子窗同源。有效样本 < MIN_DAYS 的不给分位（SOFI/HOOD 型刚转盈）。
-  † —— 带子末点比最新收盘早 > STALE_DAYS 天 = 当前 TTM 窗口被剔（一次性畸变/亏损/
-    近零），显示的是末个有效点及其分位。AMZN/GOOG 2026Q2 私募重估就是这种，看营业线那组。
+  † —— 当前 TTM 窗口被剔（一次性畸变 / 近零 / 数据断档），显示的是末个有效点及其分位，后面跟着它的
+    日期；TTM、营业线、P/S 三组都标。AMZN/GOOG 2026Q2 私募重估就是这种，看营业线那组。
+  亏损 —— 最新收盘那天已公布的四季合计不为正：现在没有 PE，也没有分位，不拿旧的顶上（loss_end =
+    这四季截至哪天）。MSTR 2020 年 7 月的 77 倍曾经一直挂在 2026 年的表上。
   营业线 PE —— metric=opeps，分母 = 营业利润×(1−21%)÷股数，营业线以下的一次性免疫。
   未来 12 个月 PE —— 收盘 ÷ NTM EPS，NTM = w × 本财年 + (1 − w) × 下财年，w = 本财年剩余
     年份比例（forward()）。表上替代了原来的「本财年 PE」列（本财年 PE 仍在 JSON 里）：12 月结账的
@@ -325,20 +327,20 @@ def clean_band(series, ratios, key, x):
 def onetime_reading(facts, g, b10, close, px_date, key="pe_trailing"):
     """GAAP 读数 g -> 还原口径 dict（pe / asof / clean 分位）或 None。纯函数。
 
-    † 行（当前窗口被 pe_band 畸变守卫剔了）优先还原**最新那扇被剔的窗口**、用当前收盘：
+    † 行（当前窗口被 pe_band 剔了）优先还原**最新公布的那扇窗口**（latest_window）、用当前收盘：
     显示的末个有效点是旧窗口 × 旧价格（AMZN 7/30），拿它还原会差出一个季度和两个月的
     股价（AMZN 35.3x vs 最新窗口 33.9x、GOOG 33.6x vs 31.5x）。最新窗口还原不出偏离
-    （畸变在营业线以内，这里管不到）才退回旧点——旧点本身也可能含门槛下的一次性项。
+    （畸变在营业线以内，这里管不到）才退回旧点——旧点本身也可能含门槛下的一次性项；这时 asof
+    是旧点那天，表上照样标 †（stale_since）。最新窗口是亏损的（loss_end）不还原：更早的窗口
+    再干净也不是现在（COIN 曾拿两季之前的窗口算出 48 倍）。
     b10 带 series 时附 clean（clean_band），否则只给还原后的 PE。"""
+    if g.get("loss_end"):
+        return None
     S = _onetime_series(facts)
     tries = []
-    if not g["fresh"]:
-        newer = [w for w in b10.get("anom_windows", [])
-                 if w["period_end"] > (g["ttm_period"] or "")
-                 and w["known_from"] <= str(px_date) and w["ttm_eps"] > 0]
-        if newer:
-            w = max(newer, key=lambda w: w["period_end"])
-            tries.append((w["period_end"], close / w["ttm_eps"], str(px_date)))
+    now = b10.get("latest_window")
+    if not g["fresh"] and now and now["ttm_eps"] > 0:
+        tries.append((now["period_end"], close / now["ttm_eps"], str(px_date)))
     tries.append((g["ttm_period"], g["pe"], g["date"]))
     for end, pe, asof in tries:
         ot = _onetime_at(S, end, ONETIME_IMPACT) if end else None
@@ -385,7 +387,10 @@ def load_watchlist(path, tickers=None):
 def summarize(b10, b5, last_px_date, key):
     """两条带（10y/5y，trailing）-> 当前值与三个窗口的分位。纯函数。
 
-    b5 可为 None（5 年窗口样本不足时 compute_band 抛错）；b5 需带 series。"""
+    b5 可为 None（5 年窗口样本不足时 compute_band 抛错）；b5 需带 series。
+    fresh = 读数说的是现在：末点离最新收盘不超过 STALE_DAYS，而且用的就是最新公布的那扇窗口
+    （新一扇被剔的话，哪怕公布才两天，旧窗口的 PE 也不算现在的）。
+    最新窗口合计不为正：pe / eps / 分位全空，loss_end = 它截至哪天；date 留着，是上一次有 PE 的日子。"""
     cur = b10["current"]
     x = cur[key]
     r10 = None if b10["thin_coverage"] else pb.rank_of(b10["_sorted"], x)
@@ -399,13 +404,29 @@ def summarize(b10, b5, last_px_date, key):
             r3 = pb.rank_of(sv3, x)
         p3 = (b5.get("recent") or {}).get("pctiles")
     lag = (last_px_date - date.fromisoformat(cur["date"])).days
+    now = b10.get("latest_window")
+    moved = bool(now) and now["period_end"] != cur.get("ttm_period")
     series = b10.get("series")
     first = (b10.get("span") or {}).get("start") or (series[0]["date"] if series else None)
-    return pb.blank_redundant_windows({"pe": x, "date": cur["date"], "fresh": lag <= STALE_DAYS,
+    m = pb.blank_redundant_windows({"pe": x, "date": cur["date"],
+            "fresh": lag <= STALE_DAYS and not moved,
             # 当前窗口的 TTM 每股分母（GAAP 带 = 稀释 EPS）：EPS 下修压力测试（bear_reading）要用
             "eps": cur.get("ttm_eps"),
             "ttm_period": cur.get("ttm_period"), "days10": b10["days"],
             "thin": b10["thin_coverage"], "r10": r10, "r5": r5, "r3": r3, "p3": p3}, first)
+    if moved and now["ttm_eps"] <= 0:
+        m.update(pe=None, eps=None, r10=None, r5=None, r3=None, loss_end=now["period_end"])
+    return m
+
+
+def stale_since(m, px_date):
+    """这组读数停在哪天（ISO）；说的是现在就返回 None。纯函数。
+    † 行除非已经拿最新窗口 × 当天收盘还原过（onetime.asof = 价格日），都算停住的。网页（watchlist.js
+    的 staleSince）和概况卡 / 手机（ticker_card_service._stale）各有一份同样的判断。"""
+    if m.get("fresh") is not False:
+        return None
+    asof = m["onetime"].get("asof") if m.get("onetime") else m.get("date")
+    return None if asof is None or str(asof) == str(px_date) else str(asof)
 
 
 def band_reading(t, email, inputs, metric, key, last_px_date, series=False):
@@ -807,7 +828,13 @@ def _pc(v):
     return "—" if v is None else f"P{v:.0f}"
 
 
-def _band_cells(m):
+def _dagger(m, px_date):
+    """停住的读数后面标 † 和完整日期（停在哪一年是关键信息，只写月日会被当成今年的）。"""
+    d = stale_since(m, px_date)
+    return f"†{d}" if d else ""
+
+
+def _band_cells(m, px_date=None):
     if "err" in m:
         return ["n/a", "—", "—", "—", "—"]
     ot = m.get("onetime")
@@ -816,9 +843,11 @@ def _band_cells(m):
         pe = "亏损⚠" if ot["pe"] is None else f"≈{ot['pe']:.1f}x⚠"
         rs, p3 = [c.get(k) for k in ("r10", "r5", "r3")], c.get("p3")
     else:
-        pe = (f"{m['pe']:.1f}x" + ("ʸ" if m.get("src") == "yahoo" else "")
-              + ("" if m["fresh"] else f"†{m['date'][5:]}"))
+        pe = ("亏损" if m.get("loss_end")
+              else f"{m['pe']:.1f}x" + ("ʸ" if m.get("src") == "yahoo" else ""))
         rs, p3 = [m["r10"], m["r5"], m["r3"]], m["p3"]
+    if not m.get("loss_end"):
+        pe += _dagger(m, px_date)
     b = "—" if not p3 else f"{p3[10]:.0f}/{p3[50]:.0f}/{p3[90]:.0f}"
     return [pe] + [_pc(v) for v in rs] + [b]
 
@@ -851,9 +880,11 @@ OP_DIVERGE = 20     # 营业线与 GAAP 的 10 年分位差 ≥ 这么多个百�
 
 
 def op_divergence(row):
-    """GAAP（还原口径优先）与营业线的 10 年分位差（营业线 − GAAP），差不到 OP_DIVERGE 或
-    缺数时 None。纯函数。"""
+    """GAAP（还原口径优先）与营业线的 10 年分位差（营业线 − GAAP），差不到 OP_DIVERGE、
+    缺数、或者任意一边停在旧日期时 None。纯函数。"""
     g, o = row.get("gaap") or {}, row.get("op") or {}
+    if stale_since(g, row.get("px_date")) or stale_since(o, row.get("px_date")):
+        return None
     src = (g["onetime"].get("clean") or {}) if g.get("onetime") else g
     a, b = src.get("r10"), o.get("r10")
     if a is None or b is None or abs(b - a) < OP_DIVERGE:
@@ -865,8 +896,11 @@ def _op_cell(row):
     m = row.get("op") or {}
     if "err" in m:
         return "n/a"
+    if m.get("loss_end"):
+        return "亏损"
     d = op_divergence(row)
-    return _f(m.get("pe"), suffix="x") + ("" if d is None else f"≠P{m['r10']:.0f}")
+    return (_f(m.get("pe"), suffix="x") + _dagger(m, row.get("px_date"))
+            + ("" if d is None else f"≠P{m['r10']:.0f}"))
 
 
 def _hg(cells, row):
@@ -876,11 +910,11 @@ def _hg(cells, row):
     return cells
 
 
-def _ps_cell(m):
+def _ps_cell(m, px_date=None):
     if not m or "err" in m:
         return "—"
     r = m.get("r10")          # 只标 10 年分位（脚注口径）；10 年样本不足就不标，不拿 5 年冒充
-    return _f(m.get("pe"), suffix="x") + ("" if r is None else f"·P{r:.0f}")
+    return _f(m.get("pe"), suffix="x") + ("" if r is None else f"·P{r:.0f}") + _dagger(m, px_date)
 
 
 HEADER = ["票", "收盘", "TTM PE", "10y", "5y", "3y", "3y P10/50/90", "营业线 PE",
@@ -911,7 +945,7 @@ def render(rows, asof, intraday=False):
           "营业线 PE = P/NOPAT（市值 ÷ 营业利润×(1−21%)），≠Pxx = 它的 10 年分位和 GAAP 差 "
           f"≥{OP_DIVERGE} 个百分点；"
           "P10/50/90 = 近 3 年 10%/一半/90% 的交易日 PE 低于该值；"
-          "† = 当前窗口被剔，显示末个有效点；未来 12 个月 / 下财年 PE = 收盘 ÷ yfinance 一致预期"
+          "† = 当前窗口被剔，显示末个有效点（后面是它的日期）；亏损 = 最近四季合计亏损，没有 PE；未来 12 个月 / 下财年 PE = 收盘 ÷ yfinance 一致预期"
           "（未来 12 个月 = 本财年与下财年按剩余月份加权；Yahoo forwardPE = 下财年列，不是 NTM）；"
           "EPS 增速 = 下财年 ÷ 本财年预期 − 1；⇡ = 增速 ≥40% 且 TTM 分位 <P10（分位低来自盈利涨得快）；P/S = 市值 ÷ TTM 营收，·Pxx 为 10 年分位；"
           "⚠ = 疑含一次性项（本财年预期 / "
@@ -937,18 +971,24 @@ def render(rows, asof, intraday=False):
             continue
         yh = r.get("yh", {})
         md.append("| " + " | ".join(
-            [t, f"{r['close']:.2f}"] + _hg(_band_cells(r["gaap"]), r) + [_op_cell(r)]
+            [t, f"{r['close']:.2f}"] + _hg(_band_cells(r["gaap"], r.get("px_date")), r) + [_op_cell(r)]
             + _fwd_cells(r.get("fwd")) + [revision_cell(r.get("rev")), r["fy_labels"][1],
-                                          _ps_cell(r.get("ps")), _f(yh.get("tpe"))]
+                                          _ps_cell(r.get("ps"), r.get("px_date")), _f(yh.get("tpe"))]
             + _bear_cells(r)) + " |")
         for lbl, m in (("TTM", r["gaap"]), ("营业线", r["op"])):
             if "err" in m:
                 notes.append(f"{t} {lbl}: {m['err']}")
+            elif m.get("loss_end"):
+                notes.append(f"{t} {lbl}: 最近四季（至 {m['loss_end']}）合计亏损，没有 PE；"
+                             f"上一次有 PE 是 {m['date']}")
             elif not m["fresh"]:
-                notes.append(f"{t} {lbl}: 当前 TTM 窗口被剔（一次性畸变/亏损/近零），"
+                notes.append(f"{t} {lbl}: 当前 TTM 窗口被剔（一次性畸变/近零/数据断档），"
                              f"末个有效点 {m['date']}")
             elif m["thin"]:
                 notes.append(f"{t} {lbl}: 有效样本仅 {m['days10']} 天，不给分位")
+        ps_old = stale_since(r.get("ps") or {}, r.get("px_date"))
+        if ps_old:
+            notes.append(f"{t} P/S: 当前 TTM 窗口取不到，末个有效点 {ps_old}")
         notes += [f"{t}: {n}" for n in r.get("notes", [])]
     sk = skipped_line(rows)
     if sk:
@@ -964,7 +1004,7 @@ def csv_rows(rows):
                "close": r.get("close"), "px_date": r.get("px_date")}
         for name, _, _ in METRICS:
             m = r.get(name) or {}
-            for k in ("pe", "date", "fresh", "r10", "r5", "r3", "err"):
+            for k in ("pe", "date", "fresh", "loss_end", "r10", "r5", "r3", "err"):
                 rec[f"{name}_{k}"] = m.get(k)
             p3 = m.get("p3") or {}
             for q in (10, 50, 90):
