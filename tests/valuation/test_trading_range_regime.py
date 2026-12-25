@@ -94,7 +94,7 @@ def test_below_p10_and_stale_band_gets_regime_note(tmp_path):
     assert note and "320 天" in note and "均值回归前提可能已失效" in note
     assert "target_pe" in note and "trailing" in note
     # 数字保守不改：分位×eps 的区间照出
-    assert tr["px"]["50"] == round(25.0 * out["scenarios"]["base"]["eps1"], 1)
+    assert tr["px"]["50"] == round(25.0 * (1050 * 0.10 * 0.9 / 100), 1)    # 用未取整的 EPS
     # 载荷把 regime_note 一起带走
     payload, note2 = _trading_range_payload("standard", {}, out)
     assert note2 is None and payload["regime_note"] == note
@@ -135,3 +135,62 @@ def test_web_ui_wires_regime_note_and_absent_reason():
     assert "trading_range_note" in html, "网页未渲染区间缺席原因"
     assert "regime_note" in html, "网页未渲染 regime 失效红线"
     assert "regime-note" in html, "regime 红线缺样式挂钩（应为红色 var(--err)）"
+
+
+# =====================================================================
+# 引擎的数和 Excel 活公式必须同源：两边取整不同，任务会在花完模型调用之后的复核一步失败
+# =====================================================================
+
+def _verify(tmp_path):
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    run = lambda script, *a: subprocess.run(                              # noqa: E731
+        [sys.executable, str(ROOT / "valuation" / script), *map(str, a)], capture_output=True,
+        text=True, encoding="utf-8", errors="replace", env=env)
+    xlsx = tmp_path / "r.xlsx"
+    b = run("build_report.py", tmp_path / "out.json", xlsx)
+    assert b.returncode == 0, b.stdout + b.stderr
+    v = run("verify_report.py", tmp_path / "out.json", xlsx)
+    assert v.returncode == 0, "\n".join(x for x in v.stdout.splitlines() if "FAIL" in x) + v.stderr
+
+
+def test_high_pe_band_passes_the_workbook_check(tmp_path):
+    """TSLA 型：近 3 年 P50 = 255 倍。EPS 0.9466 按 0.95 算，中位价差 0.87 美元，超过 0.5 的容差。"""
+    facts, cfg = _std_facts(), _std_cfg(240.0)
+    facts["pe_band"]["recent"]["pctiles"] = {"10": 95.5, "25": 128.3, "50": 255.1, "75": 317.7, "90": 473.8}
+    cfg["scenarios"]["base"]["opm"] = 0.1002
+    cfg["scenarios"]["base"]["tax"] = 0.1003
+    out = _run_engine(tmp_path, cfg, facts)
+    eps = 1050 * 0.1002 * (1 - 0.1003) / 100
+    assert out["trading_range"]["eps1_base"] == round(eps, 2) and abs(255.1 * (eps - round(eps, 2))) > 0.5
+    assert out["trading_range"]["px"]["50"] == round(255.1 * eps, 1)
+    _verify(tmp_path)
+
+
+def test_small_revenue_high_price_passes_the_workbook_check(tmp_path):
+    """Winmark 型：几百美元的股价、不到两亿营收、几百万股。Excel 的营收不能取整到百万。"""
+    facts = _std_facts()
+    facts["ttm"] = {k: {"value": v} for k, v in (("revenue", 80.45e6), ("op_income", 50e6),
+                                                 ("net_income", 40e6), ("cfo", 42e6), ("capex", 1e6))}
+    cfg = _std_cfg(450.0)
+    cfg.update(shares=3.5, fwd_shares=3.5, mcap=1575, adj_ni=40.0)
+    for s, opm in (("bear", 0.55), ("base", 0.62), ("bull", 0.66)):
+        cfg["scenarios"][s].update(opm=opm, margins=[0.5] * 10)
+    out = _run_engine(tmp_path, cfg, facts)
+    assert out["ttm"]["revenue"] == 80 and out["rev0_musd"] == 80.45
+    _verify(tmp_path)
+
+
+def test_low_priced_stock_keeps_cents(tmp_path):
+    cfg = _std_cfg(3.0)
+    cfg.update(shares=800.0, fwd_shares=800.0, mcap=2400)
+    out = _run_engine(tmp_path, cfg, _std_facts())
+    eps = 1050 * 0.10 * 0.9 / 800                                        # 0.1181，两位小数是 0.12
+    assert out["trading_range"]["px"]["50"] == round(25.0 * eps, 2)
+
+
+def test_continuity_baseline_is_saved_only_after_the_check():
+    """源码级：复核没过的假设不能存成下次的基准，否则重跑会被要求沿用同一组数。"""
+    src = (ROOT / "app" / "services" / "valuation_service.py").read_text(encoding="utf-8")
+    assert src.count("_persist_prev_config(ticker, cfg, reds, latest_report)") == 1
+    assert (src.index("_persist_prev_config(ticker, cfg, reds, latest_report)")
+            > src.index('str(VAL / "verify_report.py")'))

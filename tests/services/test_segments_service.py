@@ -50,6 +50,19 @@ def test_aggregate_not_single_customer():
     assert c["latest"][0]["aggregate"] is True
 
 
+def test_total_row_is_not_a_customer():
+    """HOOD：合计行 47%、「其他」都不是客户，单一最大客户是 16%。趋势也不能把合计和分项加在一起。"""
+    c = _conc_reshape([E(v, type=CUST, bench=REV, customer=m) for v, m in (
+        (0.47, "TotalAsPercentageOfTotalRevenueMember"), (0.16, "CitadelSecuritiesLLCMember"),
+        (0.15, "OtherCustomerMember"))])
+    assert c["risk"]["level"] == "medium" and c["risk"]["top_pct"] == 16.0
+    assert c["risk"]["aggregate"] is False and c["trend"][0]["sum"] == 16.0
+    # 名字里就带 Total 的公司仍是单一客户
+    for m in ("TotalEnergiesMember", "TotalSystemServicesMember", "TotalWineAndMoreMember"):
+        c = _conc_reshape([E(0.31, type=CUST, bench=REV, customer=m)])
+        assert c["risk"]["level"] == "high" and c["risk"]["aggregate"] is False, m
+
+
 def test_scope_qualified_dropped():
     # NVDA 出口管制披露：占「新加坡开票的受管制产品」营收 99% ≠ 占总营收
     c = _conc_reshape([
