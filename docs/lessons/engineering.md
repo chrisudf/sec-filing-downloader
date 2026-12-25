@@ -79,3 +79,43 @@ _ADR_FRAC_TOL_TIGHT = 0.08, 0.01` 这一行留在了原文件，搬走的函数�
 
 - 拆完跑一遍 pyflakes：未定义名字、没用到的 import 都会列出来（这次就是这样抓到的）。
 - 再逐条核对原文件的每个顶层语句在新文件里出现且只出现一次（按源码原文比对）。
+
+---
+
+## 2026-12-25 · 一只票查不到，整个 PE 任务当场退出：SystemExit 不是 Exception
+
+### 现象
+
+全仓库审查时发现：手机用户往自选里加一只 SEC 代码表里没有的代码（`BRK.B`、多数 ETF、打错的代码），
+每天的 `valuation/pe_rank.py` 写完主表后，算到这只票就整个退出。别人加的票和 SPY/QQQ 的合成 PE 都不再更新；
+只要这只票还在名单里，天天如此。`except Exception` 就写在外面，看上去是兜住了的。
+
+### 机制
+
+- `pe_band.resolve_cik` 查不到时抛 `SystemExit`（它原来只给命令行用，图省事），而 `SystemExit` 是
+  `BaseException` 的子类，`except Exception` 接不住。
+- `ref_table.fetch_consensus` 也抛 `SystemExit`，那一处早就踩过、写成了 `except (SystemExit, Exception)`；
+  同一个函数里的另一处没跟着改。
+- 同一段代码还有个反方向的洞：真被接住的失败（Yahoo 限流）会写成一行「取不到」，盖住昨天算好的数；
+  全部失败时写出一张全空的新表，把好表顶掉，退出码还是 0。
+
+### 为什么没早发现
+
+- 测 `main()` 的用例都把 `collect` 整个换成假的，假的那个只会返回数据，从不抛异常。真的 `resolve_cik`
+  没有任何测试走到过。
+- 主表先落盘，网页那张表天天是新的；旧的是手机上别人加的票，没人会去对日期。
+- 任务在 crontab 里跑，退出了只在日志里留一行。
+
+### 改了什么
+
+- `resolve_cik` 改抛 `NoSecData`（`RuntimeError` 的子类）；`BRK.B` 按 `BRK-B` 去查，Yahoo 那边同样。
+- `collect` 把什么异常都变成一行 `skip`，包括 `SystemExit` 和没料到的（后者在日志里留完整堆栈）。
+- 没取到的票沿用上一份里的那一行，带上原来的日期；一只都没取到就不写新表、退出码非 0。
+- 新增 `tests/valuation/test_pe_rank_failures.py`：只把网络换成假的，其余都走真代码（在改之前的代码上跑是红的）。
+
+### 可复用的规则
+
+- **给库函数用的错误不要抛 `SystemExit`**，只在命令行入口转换。批量循环里兜底写 `except (SystemExit, Exception)`。
+- **测批量任务时，假的只换到网络那一层**，并且至少放一条会失败的输入。把处理单条的函数整个换掉，
+  等于没测「一条失败会怎样」。已固化为 `test_pe_rank_failures.py`。
+- **每次整个覆盖的结果文件，写之前先想：这次全失败了会怎样。** 坏的新文件比没有新文件更糟。

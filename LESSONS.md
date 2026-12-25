@@ -49,3 +49,4 @@
 | 2026-12-17 · 首次实跑就露出三个洞：旗全绿不等于判断对 | [valuation](docs/lessons/valuation.md) |
 | 2026-12-25 · 分部利润表就在财报里，两个模型却都在猜 | [valuation](docs/lessons/valuation.md) |
 | 2026-12-25（续）· 数早就取到了，没人递给判断层（融资租赁、未开始的租约、期后文件正文） | [valuation](docs/lessons/valuation.md) |
+| 2026-12-25 · 一只票查不到，整个 PE 任务当场退出：SystemExit 不是 Exception | [engineering](docs/lessons/engineering.md) |

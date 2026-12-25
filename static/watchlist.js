@@ -287,6 +287,10 @@ function bodyRow(r) {
     tk.append(mark("ᴱ", `成分股合成（持仓 ${e.holdings_asof || "?"}${e.stale ? "，今天没下载到" : ""}，`
                         + `${e.n} 只）：PE = 总市值 ÷ 总盈利，各家财年折成日历年；没有历史分位。详见脚注`));
   }
+  // 这次没取到数、沿用上一份的行（pe_rank.carry_over）：直接标出是哪天算的
+  if (r.carried) {
+    tk.append(mark((r.asof || "").slice(5), `最近一次没取到数（${r.carried}），这一行是 ${r.asof} 算的`));
+  }
   const yh = r.yh || {};
   // 分组左边线按组画、不按列序号（各组格数不同）
   const groups = [bandCells(r.gaap, (r.fwd || {}).hg_low), [opCell(r)],

@@ -102,13 +102,35 @@ OP_TAX = 0.21
 EPS_TAGS = ["EarningsPerShareDiluted", "DilutedEarningsLossPerShare", "EarningsPerShareBasicAndDiluted"]
 
 
+class NoSecData(RuntimeError):
+    """SEC 那边本来就没有这只票的数：代码表里查不到（多数 ETF、打错的代码、不向 SEC 申报的公司），
+    或者没有 XBRL 财务数据。和限流、断网分开：那些过一会儿再试可能就有，这个再试也没有。"""
+
+
+def hyphenated(ticker):
+    """分级股的写法：用户写 BRK.B，SEC 的代码表和 Yahoo 都写 BRK-B。"""
+    return ticker.replace(".", "-")
+
+
+def _sec_json(url, headers, timeout, missing=None):
+    """取 SEC 的 JSON。非 200 时说清楚状态码，不把错误页当 JSON 解析；404 且给了 missing -> NoSecData。"""
+    r = httpx.get(url, headers=headers, timeout=timeout)
+    if r.status_code == 404 and missing:
+        raise NoSecData(missing)
+    if r.status_code != 200:
+        raise RuntimeError(f"SEC 接口返回 {r.status_code}")
+    return r.json()
+
+
 def resolve_cik(ticker, headers):
-    m = httpx.get("https://www.sec.gov/files/company_tickers.json",
-                  headers=headers, timeout=60).json()
+    """代码 -> CIK。查不到抛 NoSecData，不抛 SystemExit：SystemExit 不是 Exception 的子类，
+    批量跑时一只票查不到会让整个任务当场退出（docs/lessons/engineering.md 2026-12-25）。"""
+    m = _sec_json("https://www.sec.gov/files/company_tickers.json", headers, 60)
+    names = {ticker, hyphenated(ticker)}
     for v in m.values():
-        if v["ticker"].upper() == ticker:
+        if v["ticker"].upper() in names:
             return int(v["cik_str"])
-    raise SystemExit(f"SEC EDGAR 中未找到 {ticker}")
+    raise NoSecData(f"SEC EDGAR 中未找到 {ticker}")
 
 
 def pick(facts, tags, kind, units, prefer_max=False):
@@ -721,17 +743,17 @@ def load_inputs(ticker, email, years=5):
     ticker = ticker.upper()
     H = {"User-Agent": f"sec-filing-downloader pe_band ({email})"}
     cik = resolve_cik(ticker, H)
-    resp = httpx.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json",
-                     headers=H, timeout=90).json()
+    resp = _sec_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json", H, 90,
+                     missing=f"SEC 没有 {ticker}（CIK {cik}）的 XBRL 财务数据")
     # companyfacts 落后于最新年报时并入那份年报自带的 XBRL（SEC 从 2026-04-09 起不收录
     # IFRS 20-F：TSM 停在 FY2024，foreign_band 的「20-F 之后 7 季年报未出」就是这么来的）
     resp = filing_xbrl.supplement(resp, cik, H)
     allf = resp["facts"]
     facts = allf.get("us-gaap") or allf.get("ifrs-full")
     if not facts:
-        raise RuntimeError(f"{ticker}（CIK {cik}）没有 us-gaap/ifrs-full 数据")
+        raise NoSecData(f"{ticker}（CIK {cik}）没有 us-gaap/ifrs-full 数据")
     import yfinance as yf
-    tk = yf.Ticker(ticker)
+    tk = yf.Ticker(hyphenated(ticker))
     hist = tk.history(period=f"{years + 1}y", auto_adjust=False)
     if hist.empty:
         raise RuntimeError(f"yfinance 取不到 {ticker} 价格")

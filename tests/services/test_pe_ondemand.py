@@ -146,16 +146,22 @@ def test_card_outside_watchlist_does_not_compute(env, ondemand):  # noqa: F811
     assert ondemand == []
 
 
-def test_ondemand_keep_drops_fetch_errors_but_keeps_funds():
+def test_added_ticker_is_kept_unless_the_fetch_failed(monkeypatch):
     ok = {"ticker": "COST", "gaap": {"pe": 50.0}}
-    assert pe_rank.ondemand_keep(ok) is ok
     etf = {"ticker": "QQQ", "kind": "etf", "skip": pe_rank.ETF_SKIP}
-    assert pe_rank.ondemand_keep(etf) is etf
     err = {"ticker": "SPY", "skip": "Expecting value: line 1 column 1 (char 0)"}
-    assert pe_rank.ondemand_keep(err, "ETF") == {"ticker": "SPY", "kind": "etf",
-                                                "skip": pe_rank.ETF_SKIP}
-    assert pe_rank.ondemand_keep(err, "EQUITY") is None       # 临时取数失败：不落盘，冷却后重试
-    assert pe_rank.ondemand_keep(err, None) is None
+    gone = {"ticker": "ZZZZ", "skip": "SEC EDGAR 中未找到 ZZZZ", "nodata": True}
+
+    def added(row, quote_type):
+        monkeypatch.setattr(pe_rank, "collect", lambda t, kind, email: row)
+        monkeypatch.setattr(pe_rank, "_quote_type", lambda t: quote_type)
+        return pe_rank.collect_added(row["ticker"], "stock", "x@example.com")
+    assert added(ok, "EQUITY") is ok and not pe_rank.failed(ok)
+    assert added(etf, None) is etf and not pe_rank.failed(etf)
+    assert added(err, "ETF") == {"ticker": "SPY", "kind": "etf", "skip": pe_rank.ETF_SKIP}
+    for qt in ("EQUITY", None):
+        assert pe_rank.failed(added(err, qt))                 # 临时取数失败：不落盘，冷却后重试
+        assert not pe_rank.failed(added(gone, qt))            # SEC 本来就没有：写进去，不用再试
 
 
 def test_run_ondemand_uses_watchlist_kind_and_fails_on_errors(tmp_path, monkeypatch):

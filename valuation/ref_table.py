@@ -107,19 +107,30 @@ def one_time_warning(trend):
     return None
 
 
+def next_year(d):
+    """同月同日的下一年；2/29 落到 2/28。"""
+    try:
+        return d.replace(year=d.year + 1)
+    except ValueError:          # 2/29
+        return d.replace(year=d.year + 1, day=28)
+
+
+def year_labels(fy1_end):
+    """本财年截止日 -> (本财年, 下财年) 标签（FY 以结束日历年命名 + 结束月）。"""
+    return tuple(f"FY{d.year}(至{d.strftime('%Y-%m')})" for d in (fy1_end, next_year(fy1_end)))
+
+
 def fy_labels(band):
-    """从 pe_band 的财年末序列推 FY1/FY2 标签（FY 以结束日历年命名 + 结束月）。"""
+    """从 pe_band 的财年末序列推 FY1/FY2 标签。只给「只知道 XBRL 财年末」的时候用：
+    手里有 Yahoo 的 lastFiscalYearEnd 时直接 year_labels(它 + 1 年)，别走这里的按今天滚动。"""
     ends = [f["fy_end"] for f in band.get("fiscal_years", []) if f["fy_end"] != "本财年至今"]
     if not ends:
         return "FY1", "FY2"
-    last = date.fromisoformat(ends[-1])
-    nxt = last.replace(year=last.year + 1)
+    nxt = next_year(date.fromisoformat(ends[-1]))
     today = date.today()
     while nxt < today:   # 财报已出但年报未入 XBRL 的窗口里最多多滚一年
-        nxt = nxt.replace(year=nxt.year + 1)
-    f2 = nxt.replace(year=nxt.year + 1)
-    return (f"FY{nxt.year}(至{nxt.strftime('%Y-%m')})",
-            f"FY{f2.year}(至{f2.strftime('%Y-%m')})")
+        nxt = next_year(nxt)
+    return year_labels(nxt)
 
 
 def snapshot(ticker, row, keep=True):

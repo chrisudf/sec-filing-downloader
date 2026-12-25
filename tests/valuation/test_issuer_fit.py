@@ -199,6 +199,8 @@ def test_load_inputs_taxonomy_truthiness(monkeypatch):
     from valuation import pe_band as pb
 
     class _Resp:
+        status_code = 200
+
         def __init__(self, data):
             self._d = data
 
