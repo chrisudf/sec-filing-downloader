@@ -41,9 +41,9 @@ def me(user: dict = Depends(current_user)):
 # --------------------------------------------------------------------------
 
 class RegisterBody(BaseModel):
-    invite: str
-    username: str
-    password: str
+    invite: str = Field(..., max_length=100)
+    username: str = Field(..., max_length=64)
+    password: str = Field(..., max_length=400)
 
 
 class SignupBody(BaseModel):
@@ -59,25 +59,25 @@ class SignupVerifyBody(BaseModel):
 
 
 class LoginBody(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., max_length=64)
+    password: str = Field(..., max_length=400)
 
 
 class PasswordBody(BaseModel):
-    old: str | None = None
-    new: str
-    id_token: str | None = None     # 没设过密码的 Google 用户：重新用 Google 确认一次代替原密码
+    old: str | None = Field(default=None, max_length=400)
+    new: str = Field(..., max_length=400)
+    id_token: str | None = Field(default=None, max_length=8192)     # 没设过密码的 Google 用户：重新用 Google 确认一次代替原密码
 
 
 class DeleteBody(BaseModel):
-    password: str | None = None
-    id_token: str | None = None     # 同上
+    password: str | None = Field(default=None, max_length=400)
+    id_token: str | None = Field(default=None, max_length=8192)     # 同上
 
 
 class ResetBody(BaseModel):
-    username: str
-    code: str
-    password: str
+    username: str = Field(..., max_length=254)      # 用户名或绑定的邮箱
+    code: str = Field(..., max_length=32)
+    password: str = Field(..., max_length=400)
 
 
 def _account_error(e: store.AccountError) -> edgar.EdgarError:
@@ -234,8 +234,8 @@ def delete_account(body: DeleteBody, user: dict = Depends(current_user)):
 class GoogleBody(BaseModel):
     id_token: str = Field(..., max_length=8192)
     # 第一次用 Google 登录、还没有账号时才带：凭邀请码开号
-    invite: str | None = None
-    username: str | None = None
+    invite: str | None = Field(default=None, max_length=100)
+    username: str | None = Field(default=None, max_length=64)
     # 只有 POST /me/google（绑定 / 换绑）用：再确认一次是本人。有密码的带 password；
     # 没密码的带 reauth_id_token —— 现在绑着的那个 Google 账号刚重新登录拿到的 ID token
     password: str | None = Field(default=None, max_length=200)

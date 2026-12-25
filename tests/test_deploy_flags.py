@@ -54,6 +54,14 @@ def test_droplet_flags_drop_valuation_only():
         assert p in r["paths"], p
 
 
+def test_server_caps_websocket_messages():
+    """uvicorn 默认收 16 MB 的 WebSocket 消息；第一条消息在查登录之前就要收下来解析。"""
+    line = next(ln for ln in (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
+                if ln.startswith("CMD "))
+    cmd = json.loads(line[4:])
+    assert int(cmd[cmd.index("--ws-max-size") + 1]) <= 65536
+
+
 def test_disable_flag_spellings():
     for v in ("true", "YES", " 1 "):
         assert _probe(SEC_DISABLE_VALUATION=v)["features"]["valuation"] is False, v

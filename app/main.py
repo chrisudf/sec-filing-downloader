@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.core import edgar
+from app.core.body_limit import BodyLimit
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -143,6 +144,9 @@ app.include_router(ticker_card_service.router)
 app.include_router(mobile_api.router)
 app.include_router(mobile_legal.router)
 app.include_router(mobile_earnings.router)
+
+# 加在 CORS 之前（= 在它里层）：回 413 时跨域头照样有
+app.add_middleware(BodyLimit)
 
 # 手机 app 本身不受 CORS 限制；只有用浏览器调试 app 的网页版 (expo start --web) 时才需要。
 # 逗号分隔的来源，默认不开。

@@ -127,7 +127,7 @@ python -m app.mobile.store backup /app/jobs/backup-tmp/x.db   # 在线备份 + �
   这一窗结束（429），这期间本人可以走邮件找回 —— 重置成功会把这些计数清零。来源 IP 的认法
   和限流一样（`MOBILE_TRUST_PROXY`）：服务在反向代理后面却没开它的话，所有人看起来是同一个
   来源，就退回到按用户名锁。用户名不存在和密码不对回同一句话，邀请码不存在 / 用过 / 过期
-  也回同一句话。
+  也回同一句话。次数在验密码之前就先记上，验对了再撤掉，所以同时发很多个请求也多试不了。
 - token 闲置 90 天（`MOBILE_TOKEN_IDLE_DAYS`）没用过就作废，要重新登录；用一次就续上。
   「最近用过」一小时最多记一次。
 - **忘了密码**：管理员在 app 的设置 → 管理里给他生成一个重置码（8 位，去掉了 0/O/1/I/L 这类
@@ -743,6 +743,9 @@ scanner 结果里的 `notes` / `csp` / `leap` / `spread` / `ladder` / `rr25` / `
 （`tests/mobile/test_mobile_service.py::test_option_tickets_and_holdings_never_leave` 钉住这一条）。
 
 ## 限流
+
+请求体最多 64 KB（整个服务都一样，`app/core/body_limit.py`），超了回 413；`/stream` 单条消息同样是 64 KB
+（Dockerfile 里 uvicorn 的 `--ws-max-size`），超了断开，关闭码 1009。
 
 超了回 429 和要等几秒。代码在 `app/mobile/limit.py`。
 
