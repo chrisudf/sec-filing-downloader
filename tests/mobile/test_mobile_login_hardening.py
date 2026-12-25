@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """登录加固：连错锁定按「用户名 + 来源」记、按用户名的总上限兜底、密码摘要参数升级。临时库，不联网。"""
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -23,6 +25,12 @@ def _fail(db, ip, now, name="alice"):
     with pytest.raises(store.AccountError) as e:
         store.login(name, "nope", ip=ip, now=now, path=db)
     return e.value
+
+
+def _counts(db, name="alice"):
+    with store.connect(db) as con:
+        return {r["ip"]: r["count"] for r in
+                con.execute("SELECT ip, count FROM login_fails WHERE name = ?", (name,))}
 
 
 # --------------------------------------------------------------------------
@@ -63,6 +71,49 @@ def test_own_success_does_not_refill_the_name_wide_budget(db):
     store.login("alice", PW, ip="198.51.100.7", now=t + 100, path=db)
     _fail(db, "10.2.0.1", t + 101)                                # 第 50 次
     assert _fail(db, "10.2.0.2", t + 102).locked                  # 总数没因为本人登录成功清零
+
+
+def test_parallel_guesses_are_all_counted(db, monkeypatch):
+    """先记次数再验：同时来 20 个，也只有 MAX_FAILURES 个真的去验密码。"""
+    checked = []
+
+    def slow(con, uid, password):
+        checked.append(password)
+        time.sleep(0.2)
+        return False
+    monkeypatch.setattr(store, "_password_ok", slow)
+
+    def guess(_):
+        with pytest.raises(store.AccountError) as e:
+            store.login("alice", "nope", ip="203.0.113.9", now=6_000_000.0, path=db)
+        return e.value.locked
+    with ThreadPoolExecutor(20) as ex:
+        locked = list(ex.map(guess, range(20)))
+    assert len(checked) == store.MAX_FAILURES
+    assert locked.count(True) == 20 - store.MAX_FAILURES
+    assert _counts(db) == {"203.0.113.9": store.MAX_FAILURES, store.ANY_IP: store.MAX_FAILURES}
+
+
+def test_success_takes_back_only_its_own_count(db):
+    t = 7_000_000.0
+    store.login("alice", PW, ip="198.51.100.7", now=t, path=db)
+    assert _counts(db) == {}                                      # 正常登录一条都不留
+    _fail(db, "203.0.113.9", t + 1)
+    _fail(db, "198.51.100.7", t + 2)
+    store.login("alice", PW, ip="198.51.100.7", now=t + 3, path=db)
+    assert _counts(db) == {"203.0.113.9": 1, store.ANY_IP: 2}
+
+
+def test_password_check_does_not_hold_the_write_lock(db, monkeypatch):
+    real = store._password_ok
+
+    def check(con, uid, password):
+        with store.connect(db) as other:                          # 拿不到写锁会等 5 秒然后抛 locked
+            other.execute("PRAGMA busy_timeout = 0")
+            other.execute("BEGIN IMMEDIATE")
+        return real(con, uid, password)
+    monkeypatch.setattr(store, "_password_ok", check)
+    store.login("alice", PW, ip="198.51.100.7", path=db)
 
 
 def test_reset_and_cli_password_clear_every_source(db):

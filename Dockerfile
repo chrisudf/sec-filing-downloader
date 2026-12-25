@@ -19,4 +19,5 @@ RUN pip install -r requirements.txt
 COPY . .
 
 EXPOSE 8756
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8756"]
+# --ws-max-size：WebSocket 单条消息（解压后）的上限。手机只发 token 和代码列表，默认的 16 MB 用不上
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8756", "--ws-max-size", "65536"]

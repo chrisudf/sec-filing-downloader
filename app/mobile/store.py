@@ -741,10 +741,14 @@ def login(name: str, password: str, *, ip: str = "", now: float | None = None,
     用户名不存在和密码不对给同一句话。同一个来源（ip）对同一个用户名连错 MAX_FAILURES 次，
     这个来源锁 LOCK_SECONDS —— 别的来源不受影响，本人照常能登录。另有一道兜底：一个用户名在
     NAME_WINDOW 里不分来源总共错了 NAME_MAX_FAILURES 次，所有来源都先停到这一窗结束（防换着
-    IP 试密码）。锁着的时候连密码都不验（不给继续试的机会）。"""
+    IP 试密码）。锁着的时候连密码都不验（不给继续试的机会）。
+
+    先记一次失败并提交，再去算摘要，验对了再撤掉：算摘要要 0.2 秒，验完才记的话，同时来的几十个
+    请求读到的都是同一个旧次数，全能验、只记一次。算摘要时不拿着写锁。"""
     now = time.time() if now is None else now
     name = normalize_name(name)
     with connect(path) as con:
+        con.execute("BEGIN IMMEDIATE")
         fail = con.execute("SELECT count, last FROM login_fails WHERE name = ? AND ip = ?",
                            (name, ip)).fetchone()
         if fail and fail["count"] >= MAX_FAILURES and now - fail["last"] < LOCK_SECONDS:
@@ -757,18 +761,6 @@ def login(name: str, password: str, *, ip: str = "", now: float | None = None,
         if total and total["count"] >= NAME_MAX_FAILURES:
             wait = int((NAME_WINDOW - (now - total["first"])) // 60) + 1
             raise AccountError(f"这个账号被试了太多次密码，{wait} 分钟后再试", locked=True)
-        user = con.execute("SELECT id, name, is_owner FROM users WHERE name = ?",
-                           (name,)).fetchone()
-        if _password_ok(con, user["id"] if user is not None else -1, password):
-            _rehash_if_stale(con, user["id"], password)
-            # 只清这个来源的：总数那一行是别人试出来的，不因为本人登录成功就给他们续上额度
-            con.execute("DELETE FROM login_fails WHERE name = ? AND ip = ?", (name, ip))
-            if _disabled(con, user["id"]):
-                # 密码对了才说：不让没密码的人试出哪个账号被停用了
-                con.commit()
-                raise AccountError(DISABLED_MSG, code="account_disabled")
-            return ({"id": user["id"], "name": user["name"], "is_owner": bool(user["is_owner"])},
-                    _issue(con, user["id"], confirmed=True))
         # 锁过期后重新从 1 数
         count = 1 if not fail or now - fail["last"] >= LOCK_SECONDS else fail["count"] + 1
         upsert = ("INSERT INTO login_fails (name, ip, count, first, last) VALUES (?, ?, ?, ?, ?) "
@@ -780,7 +772,24 @@ def login(name: str, password: str, *, ip: str = "", now: float | None = None,
         # 顺手清掉早就过期的行：拿一堆不存在的用户名来试的话，不让这张表一直长
         con.execute("DELETE FROM login_fails WHERE last < ?",
                     (now - max(LOCK_SECONDS, NAME_WINDOW),))
-        con.commit()                    # 记下这次失败，再抛（抛了会回滚）
+        con.commit()
+        user = con.execute("SELECT id, name, is_owner FROM users WHERE name = ?",
+                           (name,)).fetchone()
+        if _password_ok(con, user["id"] if user is not None else -1, password):
+            _rehash_if_stale(con, user["id"], password)
+            # 这个来源的清零；总数那一行只撤掉自己刚记的这次 —— 其余是别人试出来的，
+            # 不因为本人登录成功就给他们续上额度
+            con.execute("DELETE FROM login_fails WHERE name = ? AND ip = ?", (name, ip))
+            con.execute("UPDATE login_fails SET count = count - 1 WHERE name = ? AND ip = ?",
+                        (name, ANY_IP))
+            con.execute("DELETE FROM login_fails WHERE name = ? AND ip = ? AND count <= 0",
+                        (name, ANY_IP))
+            if _disabled(con, user["id"]):
+                # 密码对了才说：不让没密码的人试出哪个账号被停用了
+                con.commit()
+                raise AccountError(DISABLED_MSG, code="account_disabled")
+            return ({"id": user["id"], "name": user["name"], "is_owner": bool(user["is_owner"])},
+                    _issue(con, user["id"], confirmed=True))
         raise AccountError("用户名或密码不对")
 
 
