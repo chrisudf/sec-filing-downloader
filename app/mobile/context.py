@@ -375,8 +375,9 @@ def _soon(day: str | None, today: date) -> bool:
 def insider_keys(ctx: Ctx, ticker: str) -> list[str]:
     """窗口里每一笔内部人买入的编号，最近申报的在前；没有买入 = []。
 
-    编号用「谁、哪天买的」：修正申报（4/A）换了申报号，说的还是同一笔。不用汇总的笔数和人数：
-    老的一笔滚出 180 天窗口，笔数变少，看着就像又有人买了。
+    编号用「谁、哪天买的、那天的第几笔」：修正申报（4/A）换了申报号，说的还是同一笔；同一天的买入
+    分两份申报先后到，后到的是新的一笔。不用汇总的笔数和人数：老的一笔滚出 180 天窗口，笔数变少，
+    看着就像又有人买了。
     扫描里没有逐笔明细时（升级前留下的动态历史）退回笔数和人数。"""
     ins = (ctx.results.get(ticker) or {}).get("insider") or {}
     s = ins.get("summary") or {}
@@ -388,9 +389,14 @@ def insider_keys(ctx: Ctx, ticker: str) -> list[str]:
     except (KeyError, TypeError, ValueError):
         start = ""
     buys = [b for b in ins.get("buys") or [] if b.get("owner_key") and (b.get("date") or "") >= start]
-    buys.sort(key=lambda b: (b.get("filed") or "", b["date"], str(b["owner_key"])), reverse=True)
-    return (list(dict.fromkeys(f"insider:{ticker}:{b['owner_key']}:{b['date']}" for b in buys))
-            or [insider_count_key(ctx, ticker)])
+    buys.sort(key=lambda b: (b.get("filed") or "", b["date"], str(b["owner_key"])))
+    keys: list[str] = []
+    nth: dict[str, int] = {}
+    for b in buys:
+        k = f"insider:{ticker}:{b['owner_key']}:{b['date']}"
+        nth[k] = nth.get(k, 0) + 1
+        keys.append(f"{k}:{nth[k]}")
+    return keys[::-1] or [insider_count_key(ctx, ticker)]
 
 
 def insider_count_key(ctx: Ctx, ticker: str) -> str:
@@ -496,11 +502,20 @@ def feed_history(ctx: Ctx, days: int, *, now: float | None = None) -> tuple[list
         scans.append({**mobile_history.slim(ctx.scan), "ts": int(latest_ts)})
         scans.sort(key=lambda s: s["ts"])
     seen: dict[str, dict] = {}
+    buys: set[str] = set()          # 前面各份扫描里见过的每一笔内部人买入
     for snap in scans:
         at = ctx.at(snap)
         for item in feed_items(at):
-            if item["kind"] == "insider" and insider_count_key(at, item["ticker"]) in seen:
-                continue            # 升级前留下的那份里已经有这件事（旧编号）
+            if item["kind"] == "insider":
+                # 要看所有笔，不能只看排第一的：老的一笔被修正申报后会排到最前，编号就换了
+                keys = insider_keys(at, item["ticker"])
+                new = [k for k in keys if k not in buys]
+                # 一笔都没见过、旧编号见过：前一份是升级前留下的，说的是同一件事
+                upgraded = len(new) == len(keys) and insider_count_key(at, item["ticker"]) in buys
+                buys.update(keys)
+                if not new or upgraded:
+                    continue
+                item = {**item, "id": new[0]}
             seen.setdefault(item["id"], {**item, "ts": snap["ts"], "scan": snap.get("generated_et")})
     items = list(seen.values())
     # 和 feed_items 一个排法：日期新到旧，同一天里要紧的在前；再相同的，后出现的在前

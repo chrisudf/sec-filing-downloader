@@ -292,6 +292,21 @@ def test_insider_rolloff_is_not_a_new_item(hist):
     assert SECRET not in raw                                   # 名字和申报号不落盘
 
 
+def test_insider_amendment_is_not_a_new_item(hist):
+    """老的一笔被修正申报后申报日最新、排到最前，不算新事；同一天真有新的一笔时，新的那笔要出来。"""
+    client, login, sdir = hist
+    h = login("alice")
+    a, b = ("1", "2026-08-02", "2026-08-03"), ("2", "2026-09-01", "2026-09-02")
+    fixed = (*a[:2], "2026-11-30")
+    items = lambda: [i for i in _feed(client, h, days=14)["items"] if i["kind"] == "insider"]  # noqa: E731
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(a, b))], "close", D27_CLOSE)
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(fixed, b))], "open", D30_OPEN)
+    assert [i["ts"] for i in items()] == [_ts(D27_CLOSE)]
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None,
+                      **_insider(fixed, b, ("0", "2026-07-20", "2026-11-30")))], "close", D30_CLOSE)
+    assert [i["ts"] for i in items()] == [_ts(D30_CLOSE), _ts(D27_CLOSE)]
+
+
 def test_insider_item_from_a_pre_upgrade_snapshot_is_not_doubled(hist):
     client, login, sdir = hist
     h = login("alice")

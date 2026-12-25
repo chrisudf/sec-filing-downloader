@@ -662,6 +662,10 @@ def test_insider_push_only_for_newly_reported_buys(phone):
     # 迟报：比已知最近那笔还早买的，也是新消息
     _aaa(sdir, _day("2026-12-14"), _insider(B1, B2, new, ("44", "2026-07-02", "2026-12-14")))
     assert _tick(expo) == 1
+    # 同一个人同一天的另一批，隔天才报：笔数多了，是新消息
+    late = (*new[:2], "2026-12-15")
+    _aaa(sdir, _day("2026-12-15"), _insider(B1, B2, new, ("44", "2026-07-02", "2026-12-14"), late))
+    assert _tick(expo) == 1
     assert SECRET not in str(expo.sent)
 
 
