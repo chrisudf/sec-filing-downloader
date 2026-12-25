@@ -165,10 +165,14 @@ def segment_tables(soup):
 
 
 # lease 通道（2026-12-25）：已签约、尚未开始的租约不在资产负债表上，XBRL 也常没有，只写在附注里。
-# MSFT 10-Q 2026-09-30 有 $364.6B，摘录完全没扫到。各家都用「not (yet) commenced」；同一个数在 MD&A
+# MSFT 10-Q 2026-09-30 有 $364.6B，摘录完全没扫到。多数写「not (yet) commenced」，
+# Oracle 写「$263 billion of additional lease commitments … not reflected on our … balance sheets」；同一个数在 MD&A
 # 和附注各写一次，还有无关的小额预付款，所以按窗口里最大的金额排，取前 LEASE_HITS 段。也不占 per_file。
 LEASE_HITS, LEASE_BEFORE, LEASE_AFTER = 2, 250, 400
-_LEASE_FUTURE = re.compile(r"\bnot\s+(?:yet\s+)?commenced\b", re.I)
+_LEASE_FUTURE = re.compile(
+    r"\bnot\s+(?:yet\s+)?commenced\b"
+    r"|\badditional\s+(?:\w+\s+){0,3}leases?\s+(?:commitments|obligations)\b"
+    r"(?=.{0,300}?\bnot\s+(?:yet\s+)?(?:been\s+)?(?:reflected|recorded|recognized|included)\b)", re.I | re.S)
 _LEASE_AMOUNT = re.compile(r"\$\s*([\d,.]*\d)\s*(billion|million)|(?<![\d.,$])(\d{1,3}(?:,\d{3})+)(?![\d.])", re.I)
 
 

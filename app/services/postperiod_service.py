@@ -27,6 +27,7 @@ DOC_BYTES = 1_500_000
 
 # 条目标题后面跟着大写开头的名称；「set forth in Item 7.01 of this report」是引用，不能当分段
 _ITEM = re.compile(r"\b(?i:Item)\s*(\d\.\d\d)\b(?=[\s.:|–—-]*[A-Z(])")
+_ITEM_ANY = re.compile(r"\bItem\s*(\d\.\d\d)\b", re.I)     # 标题用小写的公司，退回只认编号
 _SIGNATURE = re.compile(r"\bSIGNATURES?\b\s+Pursuant to the requirements")
 _FEE_TABLE = re.compile(r"Calculation of Filing Fee Tables", re.I)
 _PRELIM = re.compile(r"subject\s+to\s+completion", re.I)
@@ -62,7 +63,7 @@ def eightk_excerpt(text: str) -> str:
     """8-K 正文里有内容的条目（去掉封面、签名、人事、附件清单）。"""
     end = _SIGNATURE.search(text)
     text = text[:end.start()] if end else text
-    marks = list(_ITEM.finditer(text))
+    marks = list(_ITEM.finditer(text)) or list(_ITEM_ANY.finditer(text))
     parts = [text[m.start():n.start() if n else len(text)].strip()
              for m, n in zip(marks, marks[1:] + [None]) if m.group(1) not in NOISE_ITEMS]
     # 各条目平分篇幅：并购交割的 8-K 第一条常是上千字的协议背景，金额写在后面几条里
@@ -109,6 +110,10 @@ async def fetch(rows: list[dict], cik: int, periodic_end: str, email: str) -> li
     async with edgar._client(email) as client:
         for r in picked:
             doc = {"form": r["form"], "date": r["filingDate"], "items": str(r.get("items") or "")}
+            event = r.get("reportDate") or ""
+            if r["form"].startswith("8-K") and event:
+                doc["event"] = event
+                doc["in_period"] = event <= periodic_end
             try:
                 if r["form"].startswith("8-K"):
                     acc = r["accessionNumber"].replace("-", "")
@@ -136,7 +141,10 @@ def section(docs: list[dict]) -> str:
     lines, used, dropped = [], 0, []
     for d in docs:
         name = " ".join(x for x in (d["date"], d["form"],
-                                    f"items={d['items']}" if d["items"] else "") if x)
+                                    f"items={d['items']}" if d["items"] else "",
+                                    f"事件日={d['event']}" if d.get("event") else "",
+                                    "⚠ 事件日在报告期内：可能已计入资产负债表，确认没计入才能调 net_cash"
+                                    if d.get("in_period") else "") if x)
         if used + len(d["text"]) > TOTAL_CHARS:
             dropped.append(name)
             continue

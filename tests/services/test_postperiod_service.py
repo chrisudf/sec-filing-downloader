@@ -89,3 +89,16 @@ def test_section_is_capped_and_names_what_it_dropped():
     d = [{"form": "8-K", "date": f"2026-11-0{i}", "items": "", "text": "x" * 6_000} for i in range(1, 5)]
     s = pp.section(d)
     assert len(s) < pp.TOTAL_CHARS + 600 and "2026-11-04 8-K" in s.split("篇幅所限")[1]
+
+
+def test_eightk_with_lowercase_titles_still_yields_text():
+    assert "$5 billion" in pp.eightk_excerpt("Item 8.01 other events. Issued $5 billion of notes in the aggregate.")
+
+
+def test_event_inside_the_period_is_flagged(monkeypatch):
+    rows = [dict(_row("8-K", d, "8.01", doc="ok.htm"), reportDate=e)
+            for d, e in (("2026-10-02", "2026-09-29"), ("2026-11-04", "2026-10-29"))]
+    docs = _fetch(monkeypatch, rows, {"ok.htm": "<p>Item 8.01 Other Events. Repurchased $ 2 billion of stock in total.</p>"})
+    heads = [ln for ln in pp.section(docs).splitlines() if ln.startswith("## ")]
+    assert "事件日=2026-10-29" in heads[0] and "报告期内" not in heads[0]
+    assert "事件日=2026-09-29" in heads[1] and "报告期内" in heads[1]

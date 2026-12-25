@@ -115,8 +115,8 @@ SPEC = {
          "RepaymentsOfLongTermCapitalLeaseObligations"], y=True),
     # 融资租赁负债（时点）：只给图表端分辨「本金没单独标」和「根本没有融资租赁」。
     # 2026-10-23 实测 46 只：AAPL/MCD/T/DLR/AVGO 资产负债表上有这项负债，本金偿付
-    # 却没单独打标签——缺标签不等于没有，不能当 0 扣。总额排第一：同一份申报里
-    # 先列的标签胜出，只标流动/非流动两半的发行人拿到的是其中一半（量级仍对）
+    # 却没单独打标签——缺标签不等于没有，不能当 0 扣。总额排第一；只标流动/非流动
+    # 两半的期由 _lease_halves 相加（WMT 的 10-Q 就是，2026-10-31：5,939M + 893M）
     "finance_lease_liability": _item(
         ["FinanceLeaseLiability", "FinanceLeaseLiabilityNoncurrent",
          "FinanceLeaseLiabilityCurrent", "CapitalLeaseObligations",
@@ -558,6 +558,19 @@ def _to_latest_basis(rows: dict, splits, direction: int) -> list:
             row["val"] = row["val"] * factor if direction > 0 else row["val"] / factor
             touched.append(key)
     return touched
+
+
+def _lease_halves(facts: dict, units=USD_UNITS, fx=1.0) -> dict:
+    """没标融资租赁负债总额、但流动和非流动两半都标了的期 -> {期末: 两半之和}。"""
+    out = {}
+    for total, *halves in (("CapitalLeaseObligations", "CapitalLeaseObligationsNoncurrent",
+                            "CapitalLeaseObligationsCurrent"),
+                           ("FinanceLeaseLiability", "FinanceLeaseLiabilityNoncurrent",
+                            "FinanceLeaseLiabilityCurrent")):
+        whole = pick(facts, [total], "instant", units=units, fx=fx)
+        a, b = (pick(facts, [t], "instant", units=units, fx=fx) for t in halves)
+        out |= whole | {k: a[k] + b[k] for k in a.keys() & b.keys() - whole.keys()}
+    return out
 
 
 def assemble_series(facts: dict, name: str, spec=None, units=USD_UNITS,
@@ -1181,6 +1194,8 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
         if item["instant"]:
             out[name + "_instant"] = pick(facts, item["tags"], "instant",
                                           units=units, fx=fx)
+            if name == "finance_lease_liability":
+                out[name + "_instant"] |= _lease_halves(facts, units, fx)
             continue
         annual, quarterly = assemble_series(facts, name, spec, units, fx,
                                             splits=splits, split_log=split_log)

@@ -593,3 +593,15 @@ def test_build_facts_exposes_annual_form_and_fx_asof(monkeypatch):
     monkeypatch.setattr(ff, "_companyfacts", lambda *a, **k: mcd)
     out = ff.build_facts("MCD", "x@example.com", cik=63908)
     assert out["annual_form"] == "10-K" and out["fx_asof"] is None
+
+
+def test_lease_halves_are_added_only_when_the_total_is_missing():
+    """WMT：总额只在 10-K 标，10-Q 只标两半。"""
+    from valuation.fetch_facts import _lease_halves
+
+    def inst(*rows):
+        return {"units": {"USD": [{"end": e, "val": v, "filed": "2026-12-01", "form": "10-Q"} for e, v in rows]}}
+    facts = {"FinanceLeaseLiability": inst(("2026-01-31", 6761e6)),
+             "FinanceLeaseLiabilityNoncurrent": inst(("2026-01-31", 5000e6), ("2026-10-31", 5939e6), ("2026-07-31", 1e6)),
+             "FinanceLeaseLiabilityCurrent": inst(("2026-01-31", 800e6), ("2026-10-31", 893e6))}
+    assert _lease_halves(facts) == {"2026-01-31": 6761e6, "2026-10-31": 6832e6}

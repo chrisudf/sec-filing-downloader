@@ -195,11 +195,14 @@ def check_amount(value_musd, facts, keys, texts, fx=1.0):
                     detail=f"这是 XBRL {hit[0].replace('_instant', '')} 在 {hit[1]} 的数，不是最新一期")
     # 从最新一期往回找：新旧两份都有时引新的；只在旧的里有，说明可能是上期余额（older）
     files = sorted((texts or {}).items(), key=lambda kv: _file_date(kv[0]), reverse=True)
+    # 「最新一期」只看 10-Q/10-K：8-K 的日期总比报告期末晚，算进来会把当期财报里的数全判成旧的
+    newest = max([_file_date(f) for f, _ in files if "_8-K_" not in f]
+                 or [_file_date(f) for f, _ in files], default="")
     for fn, text in files:
         snip = find_in_text(value_musd, text, fx)
         if snip:
             return dict(ok=True, where=fn, detail=snip,
-                        older=_file_date(fn) < _file_date(files[0][0]))
+                        older=_file_date(fn) < newest)
     return dict(ok=False, where=None, detail="XBRL 投资类科目和财报全文里都找不到这个金额")
 
 

@@ -349,3 +349,9 @@ def test_engine_discounts_by_the_filing_not_by_the_declared_kind(tmp_path):
     out = _engine(tmp_path, [dict(h, kind="public")], text, "same")
     assert "declared_kind" not in out["meta"]["strategic_holdings"]["items"][0]
     assert not [m for _, m in out["warnings_global"] if "上市状态" in m]
+
+
+def test_later_8k_does_not_make_the_current_report_look_old():
+    t = {"X_10-Q_2026-09-30.htm": MM + "equity investments 2,865",
+         "X_8-K_2026-12-04_post0": "Item 8.01 Other Events. Issued notes."}
+    assert not check_holding(_item(carrying_value_musd=2865), {}, KEYS, t)["older"]

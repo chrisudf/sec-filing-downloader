@@ -388,3 +388,12 @@ def test_future_leases_ignores_non_leases_and_missing_amounts():
     f = _NS["future_leases"]
     assert f(_PAD + "The trial has not yet commenced; damages of $ 5 billion are sought." + _PAD) == []
     assert f(_PAD + "Some leases have not yet commenced." + _PAD) == []
+
+
+def test_future_leases_reads_oracle_wording():
+    s = ("we had $ 263 billion of additional lease commitments, substantially all related to data center "
+         "arrangements, that are generally expected to commence later and for terms of 15 to 19 years that "
+         "were not reflected on our condensed consolidated balance sheets.")
+    f = _NS["future_leases"]
+    assert len(f(_PAD + s + _PAD)) == 1
+    assert f(_PAD + "We paid $ 5 billion under additional lease obligations." + _PAD) == []
