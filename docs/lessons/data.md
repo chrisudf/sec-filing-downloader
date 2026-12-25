@@ -98,7 +98,8 @@
 
 **为什么没早发现**：词表是按见过的公司攒的，没有一条检查去看结果合不合理（单一客户加起来超过 100%）。
 
-**改了什么**：Total / Other / AllOther / Remaining 开头的算合计；名字本来就叫 Total 的公司（TotalEnergies、Total Wine）除外。
+**改了什么**：Other / AllOther / Remaining 开头的算合计；Total 只在后面接 Customer、Revenue、As 这类词时才算，
+TotalEnergies、TotalSystemServices 这些真公司仍是单一客户。
 
 **教训**：按名字分类的词表，加词时同时想一遍谁的真名会撞上。
 

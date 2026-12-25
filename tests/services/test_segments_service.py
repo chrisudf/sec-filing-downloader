@@ -58,8 +58,9 @@ def test_total_row_is_not_a_customer():
     assert c["risk"]["level"] == "medium" and c["risk"]["top_pct"] == 16.0
     assert c["risk"]["aggregate"] is False and c["trend"][0]["sum"] == 16.0
     # 名字里就带 Total 的公司仍是单一客户
-    c = _conc_reshape([E(0.31, type=CUST, bench=REV, customer="TotalEnergiesMember")])
-    assert c["risk"]["level"] == "high" and c["risk"]["aggregate"] is False
+    for m in ("TotalEnergiesMember", "TotalSystemServicesMember", "TotalWineAndMoreMember"):
+        c = _conc_reshape([E(0.31, type=CUST, bench=REV, customer=m)])
+        assert c["risk"]["level"] == "high" and c["risk"]["aggregate"] is False, m
 
 
 def test_scope_qualified_dropped():

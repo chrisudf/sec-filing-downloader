@@ -52,9 +52,10 @@ CONC_BENCH_ZH = (("NonTradeReceivable", "非贸易应收款"),
 # 聚合口径的对手方（客户群体/前N大合计/按地域圈定的客户），不能当
 # 单一客户进风险分级和趋势加总——NVDA 的「美国终端客户 99%」是群体。
 # Total / Other 开头的是合计行和「其他」（HOOD 的 TotalAsPercentageOfTotalRevenue 47%）；
-# 名字本来就叫 Total 的公司（TotalEnergies、Total Wine）是单一客户
+# Total 只认后面接这几个词的：TotalEnergies、TotalSystemServices 这些是真公司
 _AGG_RE = re.compile(
-    r"^(?:Total(?!Energies|Wine|SA$)|Other|AllOther|Remaining)(?=[A-Z]|$)|"
+    r"^Total(?=$|As[A-Z]|Of[A-Z]|From[A-Z]|Major|Significant|Customer|Revenue|Sales|Percent|Concentration)|"
+    r"^(?:Other|AllOther|Remaining)(?=[A-Z]|$)|"
     r"(Customers|Suppliers|Vendors|Carriers|Largest|Top[A-Z0-9]|Based|"
     r"Aggregate|Combined|Group|Government)")
 # 同一客户的两套序数命名归一：NVDA 的 10-K 用 CustomerA/B/C、10-Q 用
