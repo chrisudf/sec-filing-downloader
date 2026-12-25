@@ -32,6 +32,7 @@ INDEX_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/index.json"
 INDEX_HTML_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{acc_dashed}-index.htm"
 MAX_EXHIBITS = 8
 MAX_EX13 = 2
+MAX_PENDING_8K = 4     # 一个季度里最多看几份候选业绩 8-K
 
 QUARTER_FORMS = ("10-Q", "6-K")   # 季报（6-K 为中概股等外国发行人）
 ANNUAL_FORMS = ("10-K", "20-F")   # 年报（20-F 为外国发行人）
@@ -238,45 +239,75 @@ async def build_zip(
         return await _pack(client, cik, ticker, picked)
 
 
-def _pending_earnings_8k(rows: list[dict], picked: list[dict]) -> dict | None:
-    """业绩已公布(Item 2.02 的 8-K)、但对应 10-Q/10-K 还没交时,返回那份 8-K。
+def _pending_earnings_8ks(rows: list[dict], picked: list[dict]) -> list[dict]:
+    """晚于所有已选定期报告、items 含 2.02 的 8-K，新的在前。
 
     业绩公布走 8-K(新闻稿在 EX-99 附件),10-Q 大科技隔 0-2 天、银行/中盘
     2-6 周后才交——这个窗口里"最新定期报告"整整落后一个季度且时效块不报警。
-    判据:最新的 items 含 2.02 的 8-K,其 filingDate 晚于所有已选定期报告。"""
+    这里只是候选：2.02 不等于业绩已公布，还要看新闻稿正文（_pending_release）。"""
     if not picked:
-        return None
+        return []
     latest_periodic = max(r["filingDate"] for r in picked)
-    earn = [r for r in rows
-            if r["form"] == "8-K" and "2.02" in (r.get("items") or "")]
-    if not earn:
-        return None
-    newest = max(earn, key=lambda r: r["filingDate"])
-    return newest if newest["filingDate"] > latest_periodic else None
+    return sorted((r for r in rows if r["form"] == "8-K" and "2.02" in (r.get("items") or "")
+                   and r["filingDate"] > latest_periodic),
+                  key=lambda r: r["filingDate"], reverse=True)
 
 
-async def _8k_press_release(client: httpx.AsyncClient, cik: int, acc: str,
-                            primary: str) -> str | None:
-    """8-K 的业绩新闻稿附件:优先文件名含 99·1 的(EX-99.1),否则取最大的
-    htm 附件(新闻稿远大于 8-K 封面);跳过 EX-99.2 投资者演示等。"""
+# 净利 / 每股收益字样后面不远处跟着金额（$1.7、1,373、0.39）；卡特彼勒写的是 profit per share。
+# 不按表格行找：特斯拉的业绩新闻稿一张表都没有，数字全是定位排版的文字。日期和「Q3」不算金额。
+_PROFIT_RE = re.compile(
+    r"(?:net\s+\(?(?:income|loss|earnings|profit)\b"
+    r"|(?:earnings|income|profit|loss)\)?\s+per\s+(?:[\w-]+\s+){0,4}(?:share|unit)|\bEPS\b)"
+    r".{0,160}?(?:\$\s*\(?\d|\d{1,3}(?:,\d{3})+|\d+\.\d+)", re.I)
+
+
+def _is_results_release(content: bytes) -> bool:
+    """这份新闻稿里有没有利润数。
+
+    特斯拉、Rivian、Lucid 每季初的交付量公告也走 Item 2.02，比真正的业绩早三四周，
+    正文只说「净利润等到公布业绩那天再说」。"""
+    return bool(_PROFIT_RE.search(_plain_text(content)))
+
+
+async def _pending_release(client: httpx.AsyncClient, cik: int, rows: list[dict],
+                           picked: list[dict]) -> dict | None:
+    """业绩已公布、但对应 10-Q/10-K 还没交时，返回那份 8-K（带上取到的新闻稿：
+    release = (网址, 文件名, 内容)）。候选里最新的一份不是业绩就往前找。"""
+    for row in _pending_earnings_8ks(rows, picked)[:MAX_PENDING_8K]:
+        acc = row["accessionNumber"].replace("-", "")
+        # 看两个附件：阿波罗的 EX-99.1 只是一封短信，数字在另一个附件里
+        for ex in (await _8k_exhibits(client, cik, acc, row["primaryDocument"]))[:2]:
+            url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
+            await asyncio.sleep(REQUEST_GAP)
+            resp = await client.get(url)
+            if resp.status_code == 200 and _is_results_release(resp.content):
+                return {**row, "release": (url, ex.rsplit("/", 1)[-1], resp.content)}
+    return None
+
+
+async def _8k_exhibits(client: httpx.AsyncClient, cik: int, acc: str, primary: str) -> list[str]:
+    """8-K 的 htm 附件，最像业绩新闻稿的在前：文件名含 99·1 的(EX-99.1)优先，
+    同类里大的在前(新闻稿远大于 8-K 封面)。"""
     try:
         idx = await _get_json(client, INDEX_URL.format(cik=cik, acc=acc))
         items = idx.get("directory", {}).get("item", [])
     except Exception:
-        return None
+        return []
     cands = []
     for it in items:
         name = it.get("name", "")
         low = name.lower()
         if name == primary or "index" in low or not low.endswith((".htm", ".html")):
             continue
-        cands.append((name, int(it.get("size") or 0)))
-    if not cands:
-        return None
-    import re as _re
-    ex991 = [c for c in cands if _re.search(r"99[._-]?1|ex99\b|exhibit99", c[0].lower())]
-    pool = ex991 or cands
-    return max(pool, key=lambda c: c[1])[0]
+        cands.append((not re.search(r"99[._-]?1|ex99\b|exhibit99", low),
+                      -int(it.get("size") or 0), name))
+    return [name for *_, name in sorted(cands, key=lambda c: c[:2])]
+
+
+async def _8k_press_release(client: httpx.AsyncClient, cik: int, acc: str,
+                            primary: str) -> str | None:
+    """8-K 的业绩新闻稿附件，没有附件时 None。"""
+    return next(iter(await _8k_exhibits(client, cik, acc, primary)), None)
 
 
 async def build_zip_latest(
@@ -290,7 +321,8 @@ async def build_zip_latest(
     注意：6-K 里最新的一份未必是业绩公告（可能是新闻稿），智能过滤在路线图里。
 
     include_pending_8k=True（估值管道用）：若业绩 8-K 比最新定期报告新
-    （PENDING_10Q 状态），把它的 EX-99.1 新闻稿一并打包——一旦 10-Q 提交,
+    （PENDING_10Q 状态），把它的 EX-99.1 新闻稿一并打包（正文没有利润数的不算，
+    比如季度交付量公告）——一旦 10-Q 提交,
     该状态自动消失,行为回到只打包定期报告。
     """
     ticker = ticker.strip().upper()
@@ -316,7 +348,7 @@ async def build_zip_latest(
         if not picked:
             raise EdgarError(404, "没有找到符合条件的财报文件")
         if include_pending_8k and not os.environ.get("VALUATION_NO_8K"):
-            pending = _pending_earnings_8k(rows, picked)
+            pending = await _pending_release(client, cik, rows, picked)
             if pending:
                 picked.append(pending)
         picked.sort(key=lambda r: r["reportDate"] or r["filingDate"])
@@ -341,6 +373,12 @@ async def _6k_exhibits(client: httpx.AsyncClient, cik: int, acc: str, primary: s
     return out[:MAX_EXHIBITS]
 
 
+def _plain_text(content: bytes) -> str:
+    """去标签、合并空白，只用来找短语。"""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", content.decode("utf-8", "ignore")))
+    return re.sub(r"\s+", " ", text)
+
+
 _ANNUAL_REPORT_RE = re.compile(
     r"annual report to (?:stock|share|security )holders", re.I)
 _INCORP_RE = re.compile(r"incorporated (?:herein )?by reference", re.I)
@@ -355,8 +393,7 @@ def _incorporates_annual_report(content: bytes) -> bool:
     只下主文档时判断层拿不到税务/养老金/摊销附注，却会照样声明"已核对"。
     判据取两个短语同时出现：只有其一（普通 10-K 里常见 "incorporated by
     reference" 引用委托书/附件）不触发。"""
-    text = html.unescape(re.sub(r"<[^>]+>", " ", content.decode("utf-8", "ignore")))
-    text = re.sub(r"\s+", " ", text)
+    text = _plain_text(content)
     return bool(_ANNUAL_REPORT_RE.search(text) and _INCORP_RE.search(text))
 
 
@@ -409,20 +446,12 @@ async def _pack(
                 # 业绩 8-K:封面正文无内容,只带 EX-99.1 新闻稿。
                 # reportDate 用 8-K 的事件日(=公布日),天然触发估值层的
                 # "出现新报告期"连续性失效——新财报就是新证据。
-                ex = await _8k_press_release(client, cik, acc, row["primaryDocument"])
-                if not ex:
-                    continue
-                ex_url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
-                await asyncio.sleep(REQUEST_GAP)
-                ex_resp = await client.get(ex_url)
-                if ex_resp.status_code != 200:
-                    continue
+                # 新闻稿在 _pending_release 里已经取好（要先看正文才知道是不是业绩）。
+                ex_url, ex, content = row["release"]
                 period = row["reportDate"] or row["filingDate"]
-                ex_name = f"{ticker}_8-K_{period}_ex_{ex.rsplit('/', 1)[-1]}"
-                if ex_name in used:
-                    ex_name = f"{ticker}_8-K_{period}_{acc[-6:]}_ex_{ex.rsplit('/', 1)[-1]}"
+                ex_name = f"{ticker}_8-K_{period}_ex_{ex}"
                 used.add(ex_name)
-                zf.writestr(ex_name, ex_resp.content)
+                zf.writestr(ex_name, content)
                 manifest.append(
                     {
                         "file": ex_name,

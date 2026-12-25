@@ -51,3 +51,4 @@
 | 2026-12-25（续）· 数早就取到了，没人递给判断层（融资租赁、未开始的租约、期后文件正文） | [valuation](docs/lessons/valuation.md) |
 | 2026-12-25 · 一只票查不到，整个 PE 任务当场退出：SystemExit 不是 Exception | [engineering](docs/lessons/engineering.md) |
 | 2026-12-25（续）· 限制写了，但排在了要防的那件事后面 | [engineering](docs/lessons/engineering.md) |
+| 2026-12-25（续二）· 8-K 带 Item 2.02 不等于业绩已公布 | [valuation](docs/lessons/valuation.md) |
