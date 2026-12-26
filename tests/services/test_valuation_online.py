@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from app.core.edgar import EdgarError
 from app.main import app as real_app
 from app.services import judge_settings as js
+from app.services import pe_ondemand as po
 from app.services import valuation_online as vo
 from app.services import valuation_service as vs
 from valuation import pe_rank
@@ -53,14 +55,14 @@ def ran(monkeypatch):
     async def fake(job, ticker, email):
         seen.append(ticker)
         vo.charge()
-        job.update(status="done", step="done")
+        job.update(status="done", step="done", result=job["dir"])
     monkeypatch.setattr(vs, "_pipeline", fake)
     return seen
 
 
-def _start(web, ticker="MSFT", **kw):
+def _start(web, ticker="MSFT", again=False, **kw):
     """提交，成功的话等它跑完（任务在后台，响应先回来）。"""
-    r = web.post("/api/valuation", json={"ticker": ticker}, **kw)
+    r = web.post("/api/valuation", json={"ticker": ticker, "again": again}, **kw)
     if r.status_code == 200:
         for _ in range(500):
             if not vs._running:
@@ -88,7 +90,7 @@ def test_daily_limit(web, ran, monkeypatch):
     f.write_text(json.dumps({"date": "2020-01-01", "used": 99}), encoding="utf-8")     # 第二天从头数
     assert _start(web, "NVDA").status_code == 200
     f.write_text("{", encoding="utf-8")                 # 读不出来不能当成没用过
-    assert _start(web).status_code == 500 and ran == ["MSFT", "NVDA"]
+    assert _start(web, "AMD").status_code == 500 and ran == ["MSFT", "NVDA"]
 
 
 @pytest.mark.parametrize("raw, want", [("", 5), ("0", 0), ("12", 12), ("-1", 5), ("abc", 5), ("²", 5)])
@@ -149,7 +151,7 @@ def test_not_while_the_pe_table_runs(web, ran):
     with pe_rank.one_at_a_time(vo.PE_RANK_DIR, 0):
         r = _start(web)
         assert r.status_code == 409 and "PE 分位表" in r.json()["detail"]
-        assert not ran and not vs._running and not vs._jobs
+        assert not ran and not vs._running and not vs._jobs and not list(vo.JOBS.glob("*"))
     assert _start(web).status_code == 200
 
 
@@ -164,7 +166,8 @@ def test_the_pe_table_waits_for_a_running_valuation(monkeypatch):
         raise RuntimeError("失败了也要放开")
     monkeypatch.setattr(vs, "_pipeline", pipeline)
     vs._jobs["j"] = {}
-    asyncio.run(vs._run_job("j", "MSFT", "a@b.c", vo.hold_pe_rank()))
+    vo.hold()
+    asyncio.run(vs._run_job("j", "MSFT", "a@b.c"))
     assert seen == ["MSFT"] and vs._jobs["j"]["status"] == "failed"
     with pe_rank.one_at_a_time(vo.PE_RANK_DIR, 0):
         pass
@@ -173,7 +176,7 @@ def test_the_pe_table_waits_for_a_running_valuation(monkeypatch):
 def test_local_mode_has_no_limit_and_no_lock(monkeypatch, ran):
     monkeypatch.delenv("SEC_VALUATION_ONLINE")
     monkeypatch.setenv("VALUATION_DAILY_LIMIT", "0")
-    monkeypatch.setattr(vo, "hold_pe_rank", lambda: pytest.fail("本机不占锁"))
+    monkeypatch.setattr(vo, "hold", lambda: pytest.fail("本机不占锁"))
     with TestClient(real_app, base_url="http://127.0.0.1:8756", client=("127.0.0.1", 5)) as here:
         assert _start(here).status_code == 200
         assert "online" not in here.get(URL).json()
@@ -198,3 +201,46 @@ def test_compose_is_off_by_default_and_keeps_the_history():
     assert "SEC_DISABLE_VALUATION: ${SEC_DISABLE_VALUATION:-1}" in text and 'SEC_VALUATION_ONLINE: "1"' in text
     for line in ("- jobs:/app/jobs", "- prev_configs:/app/prev_configs", "- vintages:/app/vintages"):
         assert line in text
+
+
+def test_todays_report_is_handed_out_again(web, ran, monkeypatch):
+    """关了页面回来再点：给今天那一份，次数用完了也给；要新的得明说；隔天的不算。"""
+    monkeypatch.setenv("VALUATION_DAILY_LIMIT", "2")
+    first = _start(web).json()["job_id"]
+    d = _start(web).json()
+    assert d["job_id"] == first and d["earlier"] and ran == ["MSFT"]
+    assert _start(web, again=True).json()["job_id"] != first and ran == ["MSFT"] * 2
+    assert _start(web).status_code == 200 and _start(web, again=True).status_code == 429
+    for j in vs._jobs.values():
+        j["created"] -= 86400
+    assert _start(web).status_code == 429
+
+
+def test_phone_pe_and_valuation_take_turns(web, ran, monkeypatch):
+    monkeypatch.setenv("MOBILE_PE_ONDEMAND", "1")
+    order, go = [], threading.Event()
+
+    def runner(batch):
+        order.append(vo._held is None)
+        go.wait(5)
+        return True
+    monkeypatch.setattr(po, "runner", runner)
+    po.reset()
+    vo.hold()
+    po.request(["AMD"])
+    time.sleep(0.2)
+    assert not order                        # 估值在跑：现算等着
+    vo.release()
+    for _ in range(300):
+        if order:
+            break
+        time.sleep(0.01)
+    assert order == [True]
+    r = _start(web)
+    assert r.status_code == 409 and "手机" in r.json()["detail"] and not ran
+    go.set()
+    assert po.wait_idle() and _start(web).status_code == 200
+
+
+def test_the_cron_outwaits_the_slowest_valuation():
+    assert pe_rank.LOCK_WAIT >= 3 * vs.CLAUDE_TIMEOUT + 20 * 60

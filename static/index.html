@@ -466,9 +466,9 @@ function setStatus(cls, msg) {
 }
 
 // ---- 估值报告 ----
-$("valBtn").addEventListener("click", runValuation);
+$("valBtn").addEventListener("click", () => runValuation());
 
-async function runValuation() {
+async function runValuation(again = false) {
   const ticker = $("ticker").value.trim().toUpperCase();
   if (!ticker) return setValStatus("err", "请输入股票代码");
 
@@ -478,17 +478,17 @@ async function runValuation() {
     const res = await fetch("/api/valuation", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ticker }),
+      body: JSON.stringify(again ? { ticker, again } : { ticker }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.detail || `提交失败（HTTP ${res.status}）`);
     }
-    const { job_id, resumed } = await res.json();
+    const { job_id, resumed, earlier } = await res.json();
     if (resumed) setValStatus("busy", `${ticker} 的估值已经在跑，接着看它的进度…`);
     let pollErrors = 0;
     while (true) {
-      await new Promise(r => setTimeout(r, 4000));
+      if (!earlier) await new Promise(r => setTimeout(r, 4000));
       let st;
       try {
         const stRes = await fetch(`/api/valuation/${job_id}`);
@@ -564,6 +564,10 @@ async function runValuation() {
           doneEl.appendChild(rn);
         }
         valNote(doneEl, st.detail);
+        if (earlier) {
+          valNote(doneEl, `这是今天 ${earlier} 跑好的那一份，没有花次数。`);
+          statusButton(doneEl, "↻ 重新跑", () => runValuation(true));
+        }
         break;
       }
       setValStatus("busy", st.step_label || st.step);
@@ -626,7 +630,7 @@ function showAuthPrompt(errMsg) {
       loginBtn.disabled = false;
     }
   });
-  statusButton(el, "↻ 重试", runValuation);
+  statusButton(el, "↻ 重试", () => runValuation());
 }
 
 // 轮询登录状态，转绿后把「重试」提上来——不自动重跑：重跑要几分钟且会占住

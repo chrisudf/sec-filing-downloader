@@ -151,6 +151,7 @@ def _cleanup_jobs() -> None:
 
 class ValuationRequest(BaseModel):
     ticker: str
+    again: bool = False      # 线上：今天跑过也重新跑
 
 
 async def _run(cmd: list[str], cwd: Path, timeout: int = 300) -> str:
@@ -935,7 +936,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                trading_range=_trp, trading_range_note=_trn)
 
 
-async def _run_job(job_id: str, ticker: str, email: str, held=None) -> None:
+async def _run_job(job_id: str, ticker: str, email: str) -> None:
     global _running
     job = _jobs[job_id]
     try:
@@ -949,8 +950,7 @@ async def _run_job(job_id: str, ticker: str, email: str, held=None) -> None:
             job["error_kind"] = "auth"
     finally:
         _running = False
-        if held:
-            held.close()        # 放开 PE 整表的锁
+        valuation_online.release()
 
 
 @router.post("/api/valuation")
@@ -968,19 +968,27 @@ async def create_valuation(req: ValuationRequest, request: Request):
         raise edgar.EdgarError(409, f"{job.get('ticker') or '另一只股票'} 的估值还在跑，请等它完成")
     online = valuation_online.enabled()
     if online:
+        done = None if req.again else valuation_online.finished_today(_jobs, ticker)
+        if done:
+            return {"job_id": done, "earlier": time.strftime("%H:%M", time.localtime(_jobs[done]["created"]))}
         if judge_settings.problem():
             raise edgar.EdgarError(503, judge_settings.problem())
         valuation_online.check_quota()
     email = edgar.contact_email()
     _cleanup_jobs()
+    if online:
+        valuation_online.hold()
     job_id = uuid.uuid4().hex[:12]
     wd = JOBS / f"{ticker}_{job_id}"
-    wd.mkdir(parents=True, exist_ok=True)
-    held = valuation_online.hold_pe_rank() if online else None
+    try:
+        wd.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        valuation_online.release()
+        raise
     _jobs[job_id] = dict(status="running", step="facts", ticker=ticker, dir=str(wd),
                          created=time.time())
     _running = True
-    task = asyncio.get_running_loop().create_task(_run_job(job_id, ticker, email, held))
+    task = asyncio.get_running_loop().create_task(_run_job(job_id, ticker, email))
     _bg_tasks.add(task)
     task.add_done_callback(_bg_tasks.discard)
     return {"job_id": job_id}

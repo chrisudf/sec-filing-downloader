@@ -334,8 +334,8 @@ SPY/QQQ 的成分股合成：没取到数的成分股占市值 5% 以上就不�
 TTM PE 或 P/S 和 Yahoo 差 3 倍以上时脚注第一条会提醒：这张表里缺了一家，或者上市公司只占集团一部分股权
 （IBKR、VIRT 的 P/S：营收是全集团的，股数只是上市的那部分）。
 
-整表同一时间只跑一份（`reports/pe_rank/.pe_rank.lock`）：定时任务等前一份跑完，最多 30 分钟；网页的「刷新」
-不等，直接说明另一份正在算。
+整表同一时间只跑一份（`reports/pe_rank/.pe_rank.lock`）：定时任务等前一份跑完，最多 60 分钟；网页的「刷新」
+不等，直接说明另一份正在跑。线上的估值报告也占这把锁。
 
 **网页**：首页右上角「📋 Watchlist PE」→ `/watchlist.html`，读最近一份 json；「刷新」在后台
 重跑（约 5 分钟，逐票进度），可按分位/下财年 PE 排序，点票名开财务图表。
@@ -419,12 +419,13 @@ Caddyfile 加一个站点块（`reverse_proxy sec-downloader:8756`，basic_auth 
 |---|---|---|
 | `SEC_DISABLE_VALUATION=0` | 1 | 打开 |
 | `VALUATION_PROVIDER` | `anthropic` | 或 `openai` |
-| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | — | 选中那一家的 key。OpenAI 这把和财报速看共用，花费和月上限也算在一起 |
+| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | — | 选中那一家的 key。两把都和财报速看共用：没设 `LLM_PROVIDER` 时它先用 Anthropic，所以加 key 之前先把 `LLM_PROVIDER` 写明；花费和月上限也算在一起 |
 | `VALUATION_API_MODEL` | `claude-opus-5-6` / `gpt-6.2-sol` | 模型名 |
 | `VALUATION_DAILY_LIMIT` | 5 | 每天最多几次，0 = 暂停。问模型之前就失败的不算；一次估值可能问模型不止一次（格式不对重试、红旗复审） |
 
 谁能用由 Caddy 的登录管，所以站点的 basic_auth 不能去掉；模型后台另设一个月度上限。token 用量记在 `jobs` 卷的
-`judge_usage.jsonl`。估值和 PE 整表共用一把锁，不会同时跑：定时任务等估值跑完，整表在跑时网页点估值会提示稍后再试。
+`judge_usage.jsonl`。估值和 PE 整表共用一把锁，不会同时跑：定时任务等估值跑完，整表在跑时网页点估值会提示稍后再试。手机加票时的现算
+PE 也和估值错开：估值在跑就排队等，现算在跑就提示稍后再估。同一只票当天跑过的，再点一次直接给那一份，不花次数；要新的点「重新跑」。
 
 几个坑：
 

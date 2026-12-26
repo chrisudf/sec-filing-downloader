@@ -222,6 +222,24 @@ def test_lookup_failure_is_not_called_not_found():
     assert r == "查询失败（HTTP 500）"
 
 
+def test_an_earlier_report_offers_a_fresh_run():
+    r = run("""
+      const sent = [];
+      const h = open("index.html", async (u, o) => {
+        if (u === "/api/valuation") { sent.push(JSON.parse(o.body)); return reply(sent.length > 1 ? { detail: "停" } : { job_id: "j", earlier: "09:05" }, sent.length > 1 ? 429 : 200); }
+        if (u.endsWith("/result")) return { ...reply({}), blob: async () => ({}) };
+        return u.endsWith("/j") ? reply({ status: "done", summary: { base: { blend: 5, upside: 0.1 } } }) : reply({}, 404);
+      }, { URL: { createObjectURL: () => "", revokeObjectURL() {} } });
+      h.ctx.document.createElement("a").constructor.prototype.click = () => {};
+      h.get("ticker").value = "MSFT"; await h.get("valBtn").fire("click");
+      for (let i = 0; i < 100 && h.get("valBtn").disabled; i++) await sleep(5);
+      const text = h.get("valStatus").textContent, btn = h.get("valStatus").children.at(-1);
+      await btn.fire("click"); await sleep(20);
+      out([text, sent]);""")
+    assert "今天 09:05 跑好的那一份" in r[0] and "重新跑" in r[0]
+    assert r[1] == [{"ticker": "MSFT"}, {"ticker": "MSFT", "again": True}]
+
+
 def test_online_valuation_shows_what_is_left():
     """线上：看得到模型和剩余次数，没有「设置」；没配好时说明原因。本机照旧。"""
     base = {"provider": "anthropic", "model": "m1", "locked": False, "problem": None}

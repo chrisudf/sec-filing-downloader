@@ -1263,7 +1263,8 @@ def write_atomic(path, text):
 
 
 LOCK_FILE = ".pe_rank.lock"
-LOCK_WAIT = 30 * 60     # 定时任务最多等别人这么久；整表连成分股合成最多约 20 分钟
+# 定时任务最多等别人这么久。整表连成分股合成最多约 20 分钟；线上的估值最慢（取数加三次模型各等到超时）约 50 分钟
+LOCK_WAIT = 60 * 60
 LOCK_POLL = 5
 
 
