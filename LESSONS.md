@@ -67,3 +67,4 @@
 | 2026-12-26 · SEC 断一下，速看就说「没找到新闻稿附件」 | [mobile](docs/lessons/mobile.md) |
 | 2026-12-26 · 数字在原文里找得到，不等于抄对了 | [mobile](docs/lessons/mobile.md) |
 | 2026-12-26 · 一条通用的线，把正常赚钱的公司当成快不赚钱的 | [valuation](docs/lessons/valuation.md) |
+| 2026-12-26 · 引擎算得再准，也救不了喂错的材料和写错的单位 | [valuation](docs/lessons/valuation.md) |

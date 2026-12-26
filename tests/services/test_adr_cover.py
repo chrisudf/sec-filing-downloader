@@ -98,6 +98,23 @@ def test_rejects_non_ratio_text(text):
     assert parse_ads_ratio(text, "X") is None
 
 
+@pytest.mark.parametrize("qty, want", [
+    ("one and one-half", None), ("one and a half", None), ("two and one-half", None),
+    ("1/10 of one", None), ("1 1/2", None), ("one twenty-fifth of one", None),
+    ("one hundred and fifty", None), ("one fourth of one", F(1, 4)), ("one tenth of one", F(1, 10)),
+    ("three-quarters of one", F(3, 4)), ("one hundred", F(100)), ("forty-eight", F(48)),
+    ("two (2)", F(2)), ("1,000", F(1000))])
+def test_mixed_fractions_are_not_read_as_their_first_word(qty, want):
+    """one and one-half 读成 1、one tenth 读成 11，每股数就差几倍：认不全就整条不认。"""
+    got = parse_ads_ratio(f"American Depositary Shares, each representing {qty} ordinary shares, New York")
+    assert (got and got[0]) == want
+
+
+def test_a_second_security_after_the_ratio_is_fine():
+    text = "American Depositary Shares, each representing one ordinary share and one half of one right"
+    assert parse_ads_ratio(text)[0] == 1
+
+
 def test_ticker_picks_its_own_ads_line():
     """同一封面两个 ADS 品种：代码只在本条与下一条之间找，PBR 不许借用 PBR.A 那行。"""
     text = HEAD + ("American Depositary Shares, each representing 2 common shares PBR New York "

@@ -24,7 +24,7 @@ _NEEDED = {"KEYWORDS", "KEYWORDS_RISK", "KEYWORDS_SUBSEQ", "CTX_BEFORE", "CTX_AF
            "FACT_MIN", "OTHER_INFO_MAX", "_SENT_MIN", "OTHER_INFO_MIN", "_OTHER_INFO_HEAD",
            "_OTHER_INFO_END", "_OTHER_INFO_SPAN", "_INSIDER_PLAN", "_INSIDER_PLAN_LOOSE",
            "_DEAL", "SEGMENT_MAX", "SEGMENT_TABLES", "_SEG_PROFIT", "_SEG_NOT_PROFIT",
-           "LEASE_HITS", "_LEASE_FUTURE", "_LEASE_AMOUNT"}
+           "LEASE_HITS", "_LEASE_FUTURE", "_LEASE_AMOUNT", "FRESH_MIN", "_SUBSEQ_DATED"}
 _SEGS = []
 for _n in _TREE.body:
     if isinstance(_n, ast.Assign) and any(
@@ -35,7 +35,7 @@ for _n in _TREE.body:
         _SEGS.append(ast.get_source_segment(_SRC, _n))
     elif isinstance(_n, ast.FunctionDef) and _n.name in (
             "collect_hits", "html_to_text", "other_information", "_is_insider_plan",
-            "segment_tables", "future_leases"):
+            "segment_tables", "future_leases", "_find", "_fresh"):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
 _NS = {"re": re, "BeautifulSoup": BeautifulSoup}
 exec("\n".join(_SEGS), _NS)
@@ -397,3 +397,55 @@ def test_future_leases_reads_oracle_wording():
     f = _NS["future_leases"]
     assert len(f(_PAD + s + _PAD)) == 1
     assert f(_PAD + "We paid $ 5 billion under additional lease obligations." + _PAD) == []
+
+
+# ---- 期后事项：先认附注标题和带日期的说法（2026-12-26）----
+
+BOILER = ("In July 2013, subsequent to her appointment as Chief Financial Officer, she joined the board. " + "a " * 900
+          + "Revenue is recognized subsequent to invoicing for multi-year agreements. " + "b " * 900
+          + "The notice covers tax years subsequent to 2010 and we disagree with it. " + "c " * 900)
+
+
+def _subs(text, per_file=22_500):
+    return [h["text"] for h in collect_hits(text, per_file)[0]
+            if h["channel"] == "subsequent" and h["keyword"] != "_budget"]
+
+
+def test_boilerplate_subsequent_to_does_not_crowd_out_the_note():
+    """MSFT 10-K 2026-06-30：高管简历和收入确认的两句「subsequent to」占满了这一格。"""
+    note = "NOTE 20 SUBSEQUENT EVENT On July 15, 2026 the Company issued $ 25.0 billion of notes."
+    got = _subs(BOILER + note)
+    assert len(got) == 1 and "25.0 billion" in got[0]
+    assert _subs(BOILER) == []
+
+
+def test_the_note_with_an_amount_comes_before_the_table_of_contents():
+    toc = "Note 18. Subsequent Events 56 Item 2. Management's Discussion " + "d " * 900
+    text = toc * 3 + "Note 18. Subsequent Events In August 2026 we borrowed $ 1.5 billion."
+    assert "1.5 billion" in _subs(text)[0]
+
+
+@pytest.mark.parametrize("when", ["June 30, 2026", "the end of the quarter", "year end", "our fiscal year-end",
+                                  "the balance sheet date", "Dec. 31, 2025"])
+def test_dated_wording_still_counts(when):
+    assert _subs(f"Subsequent to {when}, we repurchased $ 2.0 billion of stock.")
+
+
+# ---- 同一段话不摘两遍（2026-12-26：28 份真实财报平均 21% 是重复文字）----
+
+def test_overlapping_hits_are_not_repeated():
+    text = "x " * 300 + "Our effective tax rate and capital expenditures and repurchase plans follow. " + "y " * 2000
+    hits = [h for h in collect_hits(text, 22_500)[0] if h["channel"] == "fact"]
+    assert len(hits) == 1 and hits[0]["keyword"] == "effective tax rate"
+
+
+def test_partly_covered_hit_continues_where_the_last_one_stopped():
+    text = "effective tax rate " + "m" * 800 + " repurchase " + "n" * 3000
+    a, b = [h["text"] for h in collect_hits(text, 22_500)[0] if h["channel"] == "fact"]
+    assert "repurchase" in a and b == "n" * len(b) and text.index(a) + len(a) + len(b) <= len(text)
+    assert text.startswith(a + b)
+
+
+def test_real_distance_keeps_both():
+    text = "effective tax rate " + "m" * 3000 + " repurchase " + "n" * 3000
+    assert len([h for h in collect_hits(text, 22_500)[0] if h["channel"] == "fact"]) == 2

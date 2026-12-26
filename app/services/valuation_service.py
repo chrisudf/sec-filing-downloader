@@ -22,7 +22,7 @@ import zipfile
 from datetime import date
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -52,12 +52,14 @@ from app.services.valuation_prompt import (
     _segment_lines,
     _trading_range_payload,
     fwd_window,
+    ttm_end,
 )
 from app.services.valuation_checks import (
     _fcfm_for_validation,
     _hist_fcfm_median,
     _isnum,
     _validate_judgment,
+    check_scale,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -115,6 +117,7 @@ STEP_LABELS = {
     "sections": "④ 提取财报关键章节…",
     "judgment": "⑤ AI 判断层定假设中（约 1-2 分钟）…",
     "engine": "⑥ 估值引擎计算…",
+    "review": "⑤ 引擎查出红旗，请模型改一次假设…",
     "report": "⑦ 生成 Excel 报告…",
     "verify": "⑧ 公式交叉验证…",
     "bundle": "⑨ 打包…",
@@ -166,6 +169,23 @@ async def _run(cmd: list[str], cwd: Path, timeout: int = 300) -> str:
         detail = b"\n".join(x for x in (err, out) if x).decode("utf-8", "ignore")
         raise RuntimeError(detail[-800:])
     return out.decode("utf-8", "ignore")
+
+
+async def _kill(proc) -> None:
+    """超时后连子进程一起停。经 shell 启动的命令（claude 在 Windows 上是 .cmd）只杀外壳的话，
+    里面的 claude 还会跑到底，用户重试时就有两个在算同一份。要在杀外壳之前做，之后就找不到它了。"""
+    if os.name == "nt":
+        try:
+            tk = await asyncio.create_subprocess_exec(
+                "taskkill", "/T", "/F", "/PID", str(proc.pid),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await asyncio.wait_for(tk.wait(), 10)
+        except (OSError, asyncio.TimeoutError):
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
 
 
 def _find_claude() -> str:
@@ -272,7 +292,9 @@ async def _claude(prompt: str) -> str:
     custom = bool(cmd or api)
     if not custom:
         model = judge_settings.load()["model"]
-        cmd = f'"{_find_claude()}" -p --model {model}'
+        # 只要一问一答：--safe-mode 不带个人的 CLAUDE.md、插件和 hook，--tools "" 不给任何工具
+        # （财报里的文字也就没法诱导它读写本机文件）
+        cmd = f'"{_find_claude()}" -p --model {model} --safe-mode --tools ""'
     label = (f"模型 API（{judge_settings.label()}）" if api
              else "判断层命令（VALUATION_JUDGMENT_CMD）" if custom else "claude -p")
     timeout = _claude_timeout()
@@ -284,7 +306,7 @@ async def _claude(prompt: str) -> str:
     try:
         out, err = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), timeout)
     except asyncio.TimeoutError:
-        proc.kill()
+        await _kill(proc)
         raise RuntimeError(f"{label} 超时（{timeout}s）")
     if proc.returncode != 0:
         msg = (err or out).decode("utf-8", "ignore")[-500:]
@@ -313,10 +335,12 @@ def _parse_json(text: str) -> dict:
 # 上次的值，纪律对它管不着，漂移从连续性通道原样漏回来。seg1_share 同理（SOTP 权重
 # 每次独立重拍）。
 # strategic_holdings（0033）同属事实类锚：账面值每季才变，不该每次独立重报
+# ttm_revenue_override：上次的 g 是对着它定的，只给 g 不给它，g 会被乘到另一个基准上
 _PREV_CORE_KEYS = ("date", "adj_ni", "net_cash", "fwd_shares",
+                   "ttm_revenue_override", "ttm_revenue_note",
                    "other_income", "other_income_note",
                    "seg1", "seg2", "seg1_share", "scenarios", "rationale",
-                   "strategic_holdings")
+                   "strategic_holdings", "pe_regime", "pe_regime_note")
 
 
 def _prev_core(prev: dict) -> dict:
@@ -380,6 +404,35 @@ def _gap_reasons(ttm: dict, missing) -> str:
     return "。" + "；".join(why) if why else ""
 
 
+def _note(job: dict, msg: str) -> None:
+    """记一条「这次哪里打了折扣」，页面在结果下面显示。一次可能不止一条，不能互相覆盖。"""
+    job["detail"] = "；".join(x for x in (job.get("detail"), msg) if x)
+
+
+def _periodic_end(rows: list[dict]) -> str:
+    """最新一份定期报告讲的那一期的期末。8-K 的 reportDate 是公布日；外国公司的 6-K 也常填提交日，
+    那种看不出它讲到哪一季，不算。"""
+    def dated(r):
+        form = r.get("form") or ""
+        return not form.startswith("8-K") and (not form.startswith("6-K") or edgar.covers_quarter(r))
+    return max((r.get("reportDate") or "" for r in rows if dated(r)), default="")
+
+
+REBASE_LAG = 45      # 最新财报比 FACTS 的 TTM 新这么多天（隔了至少一季）就要重算营收基准
+
+
+def _rebase_reason(ttm_end: str | None, periodic_end: str, stale_days: int, pending: bool) -> str:
+    """FACTS 的 TTM 营收已经不是最近十二个月、必须由判断层按财报原文前滚 -> 原因代号，不用时返回空串。
+
+    外国公司的 6-K 多数不带 XBRL：TSM 2026-12 的 TTM 还是 FY2025，前瞻窗口却从 2026-10 算起，
+    「未来十二个月增速」乘在旧财年上，中间三个季度的增长就丢了。"""
+    if pending:
+        return "pending"
+    if stale_days > 550:
+        return "stale"
+    return "lag" if ttm_end and periodic_end and _days_between(ttm_end, periodic_end) > REBASE_LAG else ""
+
+
 async def _pipeline(job: dict, ticker: str, email: str) -> None:
     wd = Path(job["dir"])
     today = date.today().isoformat()
@@ -423,7 +476,12 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
         fi = yf.Ticker(ticker).fast_info
         return float(fi["lastPrice"]), float(fi["marketCap"])
     # yfinance 无超时：Yahoo 卡住会永久占死唯一的任务槽（_running 不复位）
-    price, mcap = await asyncio.wait_for(asyncio.to_thread(_price), timeout=60)
+    try:
+        price, mcap = await asyncio.wait_for(asyncio.to_thread(_price), timeout=60)
+    except asyncio.TimeoutError:
+        raise RuntimeError("Yahoo 60 秒没有回应，稍后再试") from None
+    except Exception as e:  # noqa: BLE001 —— yfinance 什么都可能抛，原文多半看不懂
+        raise RuntimeError(f"从 Yahoo 取不到 {ticker} 的现价和市值（{type(e).__name__}: {e!s:.120}）") from e
     info = await edgar.company_info(ticker, email)
     shares_ord = list(shares_series.values())[-1] / 1e6  # 普通股口径（百万股）
     shares_asof = list(shares_series)[-1]
@@ -461,22 +519,19 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                 encoding="utf-8", errors="replace")), ticker)
         except Exception as e:  # noqa: BLE001 —— 解析器的 bug 不许杀任务，退回纯数字结果
             parsed = None
-            job["detail"] = f"年报封面 ADS 比例解析失败（{type(e).__name__}: {e!r:.80}），沿用市值反推"
+            _note(job, f"年报封面的 ADS 比例没认出来（{e!r:.80}），改用市值反推")
         if parsed and _ADR_RATIO_MIN <= parsed[0] <= _ADR_RATIO_MAX:
             adr_cover = parsed[0]
             adr_multiple, adr_mismatch, adr_basis_note = _adr_cover_check(
                 _adr_raw(price, mcap, shares_ord), adr_cover, shares_asof=shares_asof,
                 shares_lag=shares_lag, data_latest=facts.get("data_latest"), quote=parsed[1])
-    shares = round(shares_ord / adr_multiple)  # ADR 等效股数：mcap ≈ price × shares
-    latest_report = max((r.get("reportDate") or "" for r in
-                         csv.DictReader(io.StringIO(manifest))), default="")
-    pending_8k = next((r for r in csv.DictReader(io.StringIO(manifest))
-                       if r["form"].startswith("8-K")), None)
-    # 前瞻期推导必须用**定期报告**的报告期：8-K 的 reportDate 是公布日而非期末，
-    # 混进来会把 NTM 窗口整体推错（engine._vintage 出于同样理由排除 8-K）
-    periodic_end = max((r.get("reportDate") or "" for r in
-                        csv.DictReader(io.StringIO(manifest))
-                        if not (r.get("form") or "").startswith("8-K")), default="")
+    # ADR 等效股数：mcap ≈ price × shares。不取整到百万：NVR 只有 278 万股，取整会让每股差 7%
+    shares = round(shares_ord / adr_multiple, 4)
+    filed = list(csv.DictReader(io.StringIO(manifest)))
+    latest_report = max((r.get("reportDate") or "" for r in filed), default="")
+    pending_8k = next((r for r in filed if r["form"].startswith("8-K")), None)
+    # 前瞻期推导必须用**定期报告**的报告期，混进公布日会把 NTM 窗口整体推错
+    periodic_end = _periodic_end(filed)
     # 财年末取最新一期年度报表的期末日（standard/financials 都用 revenue_annual）
     fy_end = max(facts.get("revenue_annual") or {}, default="")
     # PENDING_10Q 时 ttm_revenue_override 会把 TTM 前滚一个季度，窗口跟着滚
@@ -509,7 +564,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
             asyncio.to_thread(build_segments, ticker, email, info["cik"], 3),
             timeout=240))
     except Exception as e:  # noqa: BLE001 —— 对照物缺失只降级为"不查"，不杀任务
-        job["detail"] = f"分部对照不可用（{type(e).__name__}: {e!r:.80}），本次不做 seg1_share 对照"
+        _note(job, f"没取到公司申报的分部数据（{e!r:.80}），主分部占比没有核对")
 
     job["step"] = "sections"
     # 全文另存一份给引擎核对战略持股金额的出处（摘录不全：2026-11-02 那批 7 笔持股只有
@@ -551,10 +606,22 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
         stale_days = (date.today() - date.fromisoformat(facts["data_latest"])).days
         caliber += (f"\nXBRL 结构化数据最新期末为 {facts['data_latest']}；"
                     "若 SECTIONS 财报原文里有更新的季度数字，以原文为准做前瞻判断。")
-        if stale_days > 550:
-            caliber += (f"数据已严重滞后：你必须按财报原文推出真实 {rev_term}，"
-                        "输出 ttm_revenue_override（$M）与 ttm_revenue_note（出处），"
-                        "并把所有 g 锚定在该基准上——缺失会被拒绝重试。")
+    rev_end = ttm_end(ttm["revenue"]) or facts.get("data_latest")
+    rebase = _rebase_reason(rev_end, periodic_end, stale_days, bool(pending_8k))
+    if rebase in ("stale", "lag"):
+        newer = f"，最新财报已到 {periodic_end}" if periodic_end > (rev_end or "") else "，数据已严重滞后"
+        caliber += (f"\n⚠ FACTS 的 TTM 只到 {rev_end}{newer}：你必须按财报原文把 {rev_term} 滚到最新一期，"
+                    "输出 ttm_revenue_override（$M）与 ttm_revenue_note"
+                    "（公式=旧 TTM − 去年同期累计 + 今年累计，写明每个数的出处"
+                    + (f"；原文是 {facts['currency']}，按上面的汇率折成美元" if facts.get("currency", "USD") != "USD" else "")
+                    + "），并把所有 g 锚定在该基准上——缺失会被拒绝重试。")
+    undated = max((r.get("filingDate") or "" for r in filed
+                   if r["form"] == "6-K" and not edgar.covers_quarter(r)), default="")
+    if undated > periodic_end and not rebase:
+        # 阿斯利康这类 6-K 的报告期填的是提交日，程序不知道它讲到哪一季，前瞻期只能跟着 TTM 走
+        caliber += (f"\n⚠ {undated} 提交的 6-K 没有写明报告期，前瞻期仍从 {periodic_end or rev_end} 之后算起。"
+                    "它若含更新一季的业绩，g 要按这个前瞻期给，并在 notes 里写明营收基准落后了几个季度。")
+        _note(job, f"{undated} 提交的 6-K 没写明报告期，营收基准和前瞻期用的还是 {periodic_end or rev_end} 那一期")
     # mode 门禁已移除（2026-07-30）：PENDING_10Q 窗口正是为"10-Q 滞后业绩公布
     # 2-6 周"设计的，而那类发行人（银行/券商/fintech）全部走 financials——
     # 此前 financials 检测到 pending_8k 却拿不到指令，静默按上一季度基准估值
@@ -613,19 +680,18 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                 pass
     # 前瞻期是服务器算好的事实，不由判断层选——但必须显式告诉它窗口是哪一段，
     # 否则 g/opm/fwd_shares 会各自锚在不同的"下一财年"上（AMZN 实测三次裂成两种口径）。
-    # g 分母在强制 override 场景切到 override（见 _fwd_meta docstring），门禁与
-    # 下方"注入指令/拒收缺失"两处严格同源
-    force_override = bool(pending_8k) or stale_days > 550
-    if force_override and mode == "standard":
+    # g 分母在强制 override 场景切到 override（见 _fwd_meta docstring），和上面的注入、
+    # 下面的拒收看的都是 rebase
+    if rebase and mode == "standard":
         # override 会把营收基准前滚，而 TTM cfo/capex 还停在旧 XBRL 窗口（0019）：
         # 偏离 >10% 时校验层不再拿陈旧 FCF 率当 margins 锚，谷底下限与上界（0022 C2）
         # 都改锚历史中位——提前写进口径说明，判断层被拒时才知道锚为什么换了。
-        # 自愿 override（非 force 场景）在 prompt 期不可知，其换锚说明走拒绝文案
+        # 自愿 override（rebase 为空时）在 prompt 期不可知，其换锚说明走拒绝文案
         # （margins 拒绝行点名上界/谷底锚，见 _validate_judgment），retry 仍是知情的
         caliber += ("\n口径说明：TTM 现金流（cfo/capex）口径滞后于 ttm_revenue_override"
                     "——override 偏离 FACTS 的 TTM 营收 >10% 时，margins 谷底下限"
                     "与上界（1.2×）自动改锚历史年度 FCF 利润率中位（见 FCF 利润率表）。")
-    fwd_meta = _fwd_meta(FWD, force_override=force_override)
+    fwd_meta = _fwd_meta(FWD, force_override=bool(rebase))
     # 历史带锚注入（standard=NTM PE / financials=P/TBV，含 thin/缺席两种
     # 「本次无历史锚」告知）——文案构造抽成 _band_meta 纯函数，缺席分支可单测
     band_meta = _band_meta(mode, facts)
@@ -652,7 +718,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
     if filing_idx:
         filing_meta = (
             f"# 报告期后 filing 索引（服务器实查 EDGAR：报告期 {periodic_end} 之后"
-            "提交的 424B*/S-*/8-K/SC 13*/10-*）\n"
+            "提交的 424B*/S-*/8-K/SC 13*/SCHEDULE 13*/10-*）\n"
             f"{filing_idx}\n"
             "  ← post_period_capital_events 的核对以此为线索（增发/发债→424B/8-K "
             "Item 1.01/3.02，回购/分红宣告→8-K Item 8.01 或新闻稿）；"
@@ -660,7 +726,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
             + postperiod_service.section(post_docs))
     prompt = (f"{base_prompt}\n\n# 服务器注入的元数据（不要输出这些字段）\n"
               f"ticker={ticker} name={info['name']} date={today} price={price:.2f} "
-              f"mcap={mcap/1e6:,.0f}M$ shares={shares}M股{fwd_meta}{band_meta}{ro40_meta}{caliber}\n\n"
+              f"mcap={mcap/1e6:,.0f}M$ shares={shares:.6g}M股{fwd_meta}{band_meta}{ro40_meta}{caliber}\n\n"
               f"# FACTS（SEC XBRL）\n{_compact_facts(facts)}\n\n"
               f"# MANIFEST（本次分析的财报文件）\n{manifest}\n\n"
               f"{filing_meta}"
@@ -676,6 +742,26 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
     # 负/近零 TTM FCF 时 margins 谷底/上界护栏的备用锚：历史年度 FCF 利润率中位。
     # 实现抽到 _hist_fcfm_median（0022 C4）——check_configs 回归工具与产线同源。
     hist_fcfm = _hist_fcfm_median(facts)
+
+    def _check(j: dict) -> None:
+        """判断层输出的全部硬校验，首轮和复审共用——两边各写一份时漏改过。"""
+        _validate_judgment(j, mode,
+                           rev0=float(j.get("ttm_revenue_override") or rev0_m),
+                           # override 偏离旧 TTM >10% 时现金流锚已过期，
+                           # 传 None 让谷底下限落回历史中位（0019）
+                           fcf_margin=_fcfm_for_validation(fcfm, j.get("ttm_revenue_override"), rev0_m),
+                           band=facts.get("pe_band"),
+                           hist_fcf_margin=hist_fcfm,
+                           seg_facts=seg_facts)      # 分部对照闸（0023）
+        check_scale(j, shares=(shares, mcap / price / 1e6), ttm_rev=rev0_m)
+        # FACTS 的 TTM 不是最近十二个月时，没有原文重锚会让全部情景锚在旧营收上。
+        # 条件和上面往 prompt 里写要求的是同一个 rebase：不许出现「没要求却拒收」
+        if rebase and not j.get("ttm_revenue_override"):
+            raise ValueError(
+                ("PENDING_10Q：业绩新闻稿已在 SECTIONS，" if rebase == "pending"
+                 else f"XBRL 数据滞后（TTM 只到 {rev_end}）：")
+                + f"必须按财报原文提供 ttm_revenue_override（{rev_term} $M）与 ttm_revenue_note")
+
     judgment = None
     last_err = ""
     last_raw = ""
@@ -686,33 +772,12 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
             p = prompt
         else:
             p = (prompt + "\n\n# 你上一次的输出（在此基础上最小修改，其余字段保持原值）\n"
-                 + last_raw[:9000]
+                 + last_raw
                  + f"\n\n# 上次输出被拒绝，原因\n{last_err}\n只修正违规字段后重新输出完整 JSON。")
         raw = await _claude(p)
         try:
             judgment = _parse_json(raw)
-            _validate_judgment(judgment, mode,
-                               rev0=float(judgment.get("ttm_revenue_override") or rev0_m),
-                               # override 偏离旧 TTM >10% 时现金流锚已过期，
-                               # 传 None 让谷底下限落回历史中位（0019）
-                               fcf_margin=_fcfm_for_validation(
-                                   fcfm, judgment.get("ttm_revenue_override"), rev0_m),
-                               band=facts.get("pe_band"),
-                               hist_fcf_margin=hist_fcfm,
-                               # 分部对照闸（0023）：两个调用点同源，复审换了
-                               # seg1_share 也要按同一条规矩重查
-                               seg_facts=seg_facts)
-            # 陈旧 XBRL（外国发行人 6-K 无季度框架）下，没有原文重锚的 TTM 会让
-            # 全部情景锚在多年前的营收基准上——硬性要求判断层给 override。
-            # PENDING_10Q（业绩 8-K 已出、10-Q 未交）同理：不重锚等于用上季度
-            # 基准估一家刚发完财报的公司。两模式同权，且与上面的注入条件严格
-            # 同源——注入与强制若走不同门禁，会出现"没要求却拒收"的死循环
-            if ((stale_days > 550 or pending_8k)
-                    and not judgment.get("ttm_revenue_override")):
-                raise ValueError(
-                    ("PENDING_10Q：业绩新闻稿已在 SECTIONS，" if pending_8k
-                     else f"XBRL 数据滞后（最新期末 {facts.get('data_latest')}）：")
-                    + f"必须按财报原文提供 ttm_revenue_override（{rev_term} $M）与 ttm_revenue_note")
+            _check(judgment)
             break
         except (ValueError, json.JSONDecodeError, TypeError, KeyError,
                 ZeroDivisionError) as e:
@@ -745,7 +810,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                  mode=mode, adr_multiple=adr_multiple,
                  currency=facts.get("currency", "USD"),
                  semantics_version=5 if mode == "standard" else 4,
-                 manifest_latest=latest_report, judge=judge,
+                 manifest_latest=latest_report, judge=judge, report_end=periodic_end or None,
                  # PENDING_10Q 标记进 cfg：engine 据此把 vintage 归档键前滚到 8-K
                  # 覆盖的季度（fwd_window 已 +3 个月），否则这次运行会归进旧
                  # report_end 的格子，趋势视图把"最新业绩下的估值"错当旧季度样本
@@ -801,8 +866,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                    if lv == "red"])
         if not reds or gate_attempt == 1 or mode != "standard":
             break
-        job["step"] = "judgment"
-        job["detail"] = "经济合理性复审：引擎诊断红旗打回判断层"
+        job["step"] = "review"
         retry_p = (prompt + "\n\n# 你上一次的输出（在此基础上最小修改，其余字段保持原值）\n"
                    + json.dumps(judgment, ensure_ascii=False)
                    + "\n\n# 估值引擎对上述假设的经济合理性红旗\n- "
@@ -812,28 +876,14 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                      "必须在 notes 里给出财报原文依据（红旗会随报告展示）。")
         try:
             revised = _parse_json(await _claude(retry_p))
-            _validate_judgment(revised, mode,
-                               rev0=float(revised.get("ttm_revenue_override") or rev0_m),
-                               # 与首轮同一道口径闸（0019）：复审输出换了 override
-                               # 也要按它自己的偏差重新决定锚
-                               fcf_margin=_fcfm_for_validation(
-                                   fcfm, revised.get("ttm_revenue_override"), rev0_m),
-                               band=facts.get("pe_band"),
-                               hist_fcf_margin=hist_fcfm,
-                               # 分部对照闸（0023）：两个调用点同源，复审换了
-                               # seg1_share 也要按同一条规矩重查
-                               seg_facts=seg_facts)
-            # 陈旧 XBRL / PENDING_10Q 的强制 override 在复审通道同样成立——revised
-            # 整体替换 judgment，若复审输出丢掉 override，全部情景会锚回旧营收基准
-            if ((stale_days > 550 or pending_8k)
-                    and not revised.get("ttm_revenue_override")):
-                raise ValueError("复审输出丢失 ttm_revenue_override（陈旧 XBRL/PENDING_10Q 下必须保留）")
+            _check(revised)
             judgment = revised
             cfg = _build_cfg(judgment)
         except (ValueError, json.JSONDecodeError, TypeError, KeyError,
                 ZeroDivisionError, RuntimeError) as e:
             # 复审输出不合格：保留原假设出报告，红旗如实展示——绝不静默吞掉
-            job["detail"] = f"复审输出未通过校验（{e!r:.120}），沿用原假设并保留红旗"
+            _note(job, f"引擎查出红旗后请模型改了一次，改出来的没通过校验（{e!r:.120}），"
+                       "报告用的是原来的假设，红旗还在")
             break
 
     job["step"] = "report"
@@ -870,7 +920,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
         import vintages
         vintages.record(val, gate_clean=not reds)
     except Exception as e:  # noqa: BLE001
-        job["detail"] = f"vintage 归档失败（{e!r:.120}），不影响本次报告"
+        _note(job, f"这次的结果没能存进历史对比（{e!r:.120}），报告不受影响")
 
     # trading_range 走独立字段而非塞进 summary：前端 Object.entries(summary) 按
     # "情景名 $blend（upside%）"渲染，混入结构不同的键会渲染出 undefined。
@@ -887,24 +937,30 @@ async def _run_job(job_id: str, ticker: str, email: str) -> None:
     job = _jobs[job_id]
     try:
         await _pipeline(job, ticker, email)
-    except JudgmentAuthError as e:
-        # error_kind 让前端能给出「登录」按钮而不是只显示一段无从下手的红字
-        job.update(status="failed", error_kind="auth",
-                   error=f"[{STEP_LABELS.get(job.get('step'), job.get('step'))}] {e}")
     except Exception as e:  # noqa: BLE001 —— 任何一步失败都要报给前端
-        job.update(status="failed", error=f"[{STEP_LABELS.get(job.get('step'), job.get('step'))}] {e}")
+        # 有的异常没有文字（TimeoutError），只剩类型名也比空白强
+        job.update(status="failed", error=f"[{STEP_LABELS.get(job.get('step'), job.get('step'))}] "
+                                          f"{str(e) or type(e).__name__}")
+        # error_kind 让前端能给出「登录」按钮而不是只显示一段无从下手的红字
+        if isinstance(e, JudgmentAuthError):
+            job["error_kind"] = "auth"
     finally:
         _running = False
 
 
 @router.post("/api/valuation")
-async def create_valuation(req: ValuationRequest):
+async def create_valuation(req: ValuationRequest, request: Request):
     global _running
-    if _running:
-        raise edgar.EdgarError(409, "已有估值任务在运行，请等它完成")
+    judge_settings.local_only(request)
     ticker = req.ticker.strip().upper()
     if not re.match(r"^[A-Z.\-]{1,10}$", ticker):
         raise edgar.EdgarError(400, "股票代码格式不对")
+    if _running:
+        # 刷新过页面的，再点一次就接着看原来那个，不用等它跑完
+        jid, job = next(((i, j) for i, j in _jobs.items() if j.get("status") == "running"), (None, {}))
+        if jid and job.get("ticker") == ticker:
+            return {"job_id": jid, "resumed": True}
+        raise edgar.EdgarError(409, f"{job.get('ticker') or '另一只股票'} 的估值还在跑，请等它完成")
     email = edgar.contact_email()
     _cleanup_jobs()
     job_id = uuid.uuid4().hex[:12]
@@ -941,7 +997,7 @@ async def valuation_auth():
 
 
 @router.post("/api/valuation/login")
-async def valuation_login():
+async def valuation_login(request: Request):
     """在本机弹出一个交互式终端跑 `claude /login`。
 
     只能这样做：`claude -p` 是无头模式，登录本身是交互流程（要开浏览器做 OAuth
@@ -949,6 +1005,7 @@ async def valuation_login():
     登录完成后前端轮询 /api/valuation/auth 转绿即可重试。
     命令写死，不接受任何请求参数。
     """
+    judge_settings.local_only(request)
     argv = _login_argv()
     if argv is None:
         raise edgar.EdgarError(

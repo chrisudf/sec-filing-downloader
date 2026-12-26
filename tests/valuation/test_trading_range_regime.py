@@ -72,11 +72,14 @@ def _std_cfg(price):
     )
 
 
-def _run_engine(tmp_path, cfg, facts):
+def _run_engine(tmp_path, cfg, facts, manifest=None):
     (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     (tmp_path / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
+    if manifest:
+        (tmp_path / "manifest.csv").write_text(manifest, encoding="utf-8")
     r = subprocess.run([sys.executable, str(ENGINE), str(tmp_path / "config.json"),
-                        str(tmp_path / "facts.json"), str(tmp_path / "out.json")],
+                        str(tmp_path / "facts.json"), str(tmp_path / "out.json"),
+                        *([str(tmp_path / "manifest.csv")] if manifest else [])],
                        capture_output=True, text=True, encoding="utf-8", errors="replace",
                        # 子进程 stdout 是中文：显式给 PYTHONIOENCODING（与 app.services.valuation_service._run
                        # 同法），否则 Windows 管道按 cp1252 编码，被测脚本 print 时就 UnicodeEncodeError

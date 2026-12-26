@@ -71,7 +71,7 @@ def _hist_fcfm_median(facts: dict) -> float | None:
     return hm[len(hm) // 2]
 
 def _isnum(x):
-    """数字判据：**排除 bool**。
+    """数字判据：**排除 bool**，也排除 NaN 和无穷大（json.loads 认得它们）。
 
         isinstance(True, (int, float))  ->  True    # Python 里 bool 是 int 的子类
         _isnum(True)                    ->  False   # 本函数存在的全部理由
@@ -85,7 +85,59 @@ def _isnum(x):
     于是解释变成了字面相反的意思（Copilot 在 PR #15 上点出）。
     改这类东西时正则不要扫注释和文档串。
     """
-    return isinstance(x, (int, float)) and not isinstance(x, bool)
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and abs(x) < float("inf")
+
+def check_scale(d: dict, *, shares: tuple, ttm_rev: float) -> None:
+    """单位写错（写成十亿、写成元、外币没折美元）时数字本身合法，目标价却会差几倍到几百倍。
+
+    shares：当前稀释股数、市值 ÷ 现价（百万股），接近任何一个就行——刚上市的公司两者能差几倍。"""
+    fwd, refs = d["fwd_shares"], [x for x in shares if x and x > 0]
+    if refs and not any(0.5 <= fwd / x <= 2 for x in refs):
+        raise ValueError(f"fwd_shares={fwd:,.6g} 与当前股数 {refs[0]:,.6g} 差 2 倍以上：单位是百万股，"
+                         "ADR 按元数据注明的口径")
+    ov = d.get("ttm_revenue_override")
+    if ov and ttm_rev > 0 and not 1 / 3 <= ov / ttm_rev <= 3:
+        raise ValueError(f"ttm_revenue_override={ov:,.6g} 与 FACTS 的 TTM 营收 {ttm_rev:,.6g} 差 3 倍以上："
+                         "单位是百万美元，外币要先折成美元")
+
+TG_MIN, TG_MAX = -0.02, 0.05      # 两份 prompt 写的是同一组数
+
+def _check_wacc_tg(sc: str, s: dict, wacc_max: float) -> None:
+    for k in ("wacc", "tg"):
+        if not _isnum(s[k]):
+            raise ValueError(f"{sc}.{k} 必须是数字")
+    if not 0.05 <= s["wacc"] <= wacc_max:
+        raise ValueError(f"{sc}.wacc 越界（需在 [0.05, {wacc_max:g}]）")
+    if not TG_MIN <= s["tg"] <= TG_MAX:
+        raise ValueError(f"{sc}.tg 越界（永续增速需在 [{TG_MIN:g}, {TG_MAX:g}]，长期不会快过名义 GDP）")
+    if s["wacc"] - s["tg"] < 0.045:
+        raise ValueError(f"{sc}: wacc-tg 需 >= 0.045")
+
+def _check_text(d: dict) -> None:
+    """说明类字段必须是一段文字。写成对象或数组的，要到做 Excel 那步才崩——模型的钱已经付了，
+    也不会再给它一次改的机会。没写（null）的由各字段自己的必填检查管。"""
+    def must(name, v):
+        if v is not None and not isinstance(v, str):
+            raise ValueError(f"{name} 必须是一段文字，不能是 {type(v).__name__}")
+    for k, v in d.items():
+        if k.endswith("_note") or k in ("seg1", "seg2"):
+            must(k, v)
+    for k, v in d["rationale"].items():
+        must(f"rationale.{k}", v)
+    if not all(isinstance(v, str) for v in d["notes"]):
+        raise ValueError("notes 的每一条都必须是一段文字")
+    for k in ("post_period_capital_events", "accounting_estimate_changes", "strategic_holdings"):
+        rows = d.get(k) or []
+        if not isinstance(rows, list) or not all(isinstance(e, dict) for e in rows):
+            raise ValueError(f"{k} 必须是对象数组")
+        for i, e in enumerate(rows):
+            for kk in ("name", "note", "source", "subject", "date", "effective_date", "eps_impact"):
+                must(f"{k}[{i}].{kk}", e.get(kk))
+    if not isinstance(d["scenarios"], dict):
+        raise ValueError("scenarios 必须是对象")
+    extra = set(d["scenarios"]) - {"bear", "base", "bull"}
+    if extra:
+        raise ValueError(f"scenarios 只能有 bear/base/bull，多了 {'、'.join(sorted(map(str, extra)))}")
 
 def _validate_judgment(d: dict, mode: str = "standard",
                        rev0: float | None = None,
@@ -274,6 +326,7 @@ def _validate_judgment(d: dict, mode: str = "standard",
             raise ValueError(f"rationale 缺少 {k}")
     if not isinstance(d["notes"], list) or not d["notes"]:
         raise ValueError("notes 必须是非空数组")
+    _check_text(d)
     # 分部对照闸（0023）：放在 rationale 结构校验之后——本闸的出路就是让判断层
     # 往 rationale.sotp 里写理由，rationale 还不是 dict 时先报那个更根本的错
     _check_seg1_share(d, seg_facts)
@@ -327,10 +380,7 @@ def _validate_judgment(d: dict, mode: str = "standard",
                 f"{sc}.margins 必须是 (-0.3, {m_cap:.2f}] 内的数字（FCF 利润率；上界锚="
                 + (f"{m_anchor_src}({m_anchor:.0%})×1.2" if m_anchor else "静态 0.65")
                 + "）")
-        if not 0.05 <= s["wacc"] <= 0.2:
-            raise ValueError(f"{sc}.wacc 越界")
-        if s["wacc"] - s["tg"] < 0.045:
-            raise ValueError(f"{sc}: wacc-tg 需 >= 0.045")
+        _check_wacc_tg(sc, s, 0.2)
         # opm 下界为 -1.0 而非 0（2026-08-11）：结构性未盈利标的（RKLB TTM 营业利润率
         # -29%）在 NTM 窗口内不可能翻正，`0 < opm` 让判断层无论怎么答都被拒，两次
         # retry 后硬失败——这不是漂移防线，是把整类标的挡在门外。亏损照实建模，
@@ -477,6 +527,8 @@ def _validate_judgment_financials(d: dict) -> None:
         raise ValueError("fwd_shares 必须为正数（百万股）")
     if not _isnum(d["adj_ni"]):
         raise ValueError("adj_ni 必须是数字（$M）")
+    if not str(d.get("adj_note") or "").strip():
+        raise ValueError("adj_note 必填且须为非空字符串（口径与出处）")
     if not isinstance(d["rationale"], dict):
         raise ValueError("rationale 必须是对象")
     for k in ("g", "nm", "pe", "ptbv", "wacc"):
@@ -484,6 +536,7 @@ def _validate_judgment_financials(d: dict) -> None:
             raise ValueError(f"rationale 缺少 {k}")
     if not isinstance(d["notes"], list) or not d["notes"]:
         raise ValueError("notes 必须是非空数组")
+    _check_text(d)
     _check_rev_override(d)
     for sc in ("bear", "base", "bull"):
         if sc not in d["scenarios"]:
@@ -509,10 +562,7 @@ def _validate_judgment_financials(d: dict) -> None:
             raise ValueError(f"{sc}.pe 需在 [1, 60]")
         if not 0.2 <= s["ptbv"] <= 8:
             raise ValueError(f"{sc}.ptbv 需在 [0.2, 8]")
-        if not 0.05 <= s["wacc"] <= 0.25:
-            raise ValueError(f"{sc}.wacc 越界（需在 [0.05, 0.25]）")
-        if s["wacc"] - s["tg"] < 0.045:
-            raise ValueError(f"{sc}: wacc-tg 需 >= 0.045")
+        _check_wacc_tg(sc, s, 0.25)
 
     # ---- v3 跨情景一致性（镜像 standard 的 v2 块）：拦『所有参数同取极端』----
     # 亏损协议与排序自洽：亏损情景 pe=0 天然 <= 盈利情景的正 pe，无须豁免

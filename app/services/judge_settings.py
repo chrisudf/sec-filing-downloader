@@ -87,7 +87,9 @@ def api_key(provider: str) -> str:
     """.env 里的优先（页面刚改过的要立刻生效），没有再看启动时的环境变量。"""
     name = KEY_ENV[provider]
     found = _env_line(name).findall(_read_env())
-    return (found[-1].strip().strip("'\"") if found else "") or os.environ.get(name, "").strip()
+    # 手写的 .env 常在行尾加注释：KEY=xxx  # 工作用
+    value = re.sub(r"(?:^|\s)#.*$", "", found[-1]).strip().strip("'\"") if found else ""
+    return value or os.environ.get(name, "").strip()
 
 
 def _write(path: Path, text: str) -> None:
@@ -146,16 +148,16 @@ def _view() -> dict:
             "models": MODELS, "has_key": {p: bool(api_key(p)) for p in KEY_ENV}}
 
 
-def _local_only(request: Request) -> None:
-    """这几个接口能写 key，只许本机页面用。Host 也要查：别的网站可以把自己的域名
-    解析到 127.0.0.1（DNS rebinding），那时来源地址看着也是本机。"""
+def local_only(request: Request) -> None:
+    """写 key、开始估值、打开登录窗口这几个接口只许本机页面用。Host 也要查：别的网站可以把
+    自己的域名解析到 127.0.0.1（DNS rebinding），那时来源地址看着也是本机。"""
     client = request.client.host if request.client else ""
     host = urlsplit("//" + request.headers.get("host", "")).hostname or ""
     # 没有请求体的 POST 跨站也能直接发：带了 Origin 就必须是本页面自己
     origin = request.headers.get("origin")
     same = not origin or urlsplit(origin).netloc == request.headers.get("host")
     if client not in _LOCAL or host not in _LOCAL or not same:
-        raise edgar.EdgarError(403, "模型设置只能在运行本服务的电脑上打开")
+        raise edgar.EdgarError(403, "这个功能只能在运行本服务的电脑上用（用 127.0.0.1 或 localhost 打开）")
 
 
 class SettingsIn(BaseModel):
@@ -167,13 +169,13 @@ class SettingsIn(BaseModel):
 
 @router.get("/api/valuation/settings")
 async def get_settings(request: Request):
-    _local_only(request)
+    local_only(request)
     return _view()
 
 
 @router.put("/api/valuation/settings")
 async def put_settings(req: SettingsIn, request: Request):
-    _local_only(request)
+    local_only(request)
     if locked():
         raise edgar.EdgarError(409, "启动时设了 VALUATION_JUDGMENT_CMD，页面上改不了模型")
     model, key = req.model.strip(), req.api_key.strip()
@@ -191,7 +193,7 @@ async def put_settings(req: SettingsIn, request: Request):
 
 @router.post("/api/valuation/settings/test")
 async def test_settings(request: Request):
-    _local_only(request)
+    local_only(request)
     if locked():
         raise edgar.EdgarError(409, "启动时设了 VALUATION_JUDGMENT_CMD，页面上测不了")
     if problem():

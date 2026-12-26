@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from app.services.valuation_prompt import _band_meta
-from app.services.valuation_checks import _validate_judgment
+from app.services.valuation_checks import TG_MAX, TG_MIN, _validate_judgment
 
 ROOT = Path(__file__).resolve().parents[2]
 STD_PROMPT = (ROOT / "valuation" / "judgment_prompt.md").read_text(encoding="utf-8")
@@ -96,10 +96,27 @@ def test_tg_gap_prompt_value_is_enforced_boundary(mode, prompt, mk):
     assert m, "prompt 未写明 wacc−tg 执法间距"
     gap = float(m.group(1))
     # 恰好等于间距：放行；差 0.001：拒绝——prompt 的数就是行为边界
-    _validate_judgment(mk(base={"wacc": 0.10, "tg": round(0.10 - gap, 4)}), mode)
+    _validate_judgment(mk(base={"wacc": 0.08, "tg": round(0.08 - gap, 4)}), mode)
     with pytest.raises(ValueError, match="wacc-tg"):
-        _validate_judgment(mk(base={"wacc": 0.10, "tg": round(0.10 - gap + 0.001, 4)}),
+        _validate_judgment(mk(base={"wacc": 0.08, "tg": round(0.08 - gap + 0.001, 4)}),
                            mode)
+
+
+@pytest.mark.parametrize("mode,prompt,mk", [("standard", STD_PROMPT, _mk),
+                                            ("financials", FIN_PROMPT, _mkfin)],
+                         ids=["standard", "financials"])
+def test_perpetual_growth_bounds_match_the_prompt(mode, prompt, mk):
+    """tg 以前没有上下限：wacc 13%、永续增速 8% 也照样出报告。"""
+    lo, hi = map(float, re.search(r"<永续增速,\[(-?[0-9.]+), ([0-9.]+)\]", prompt).groups())
+    assert (lo, hi) == (TG_MIN, TG_MAX)
+    for tg in (lo, hi):
+        _validate_judgment(mk(base={"wacc": 0.13, "tg": tg}), mode)
+    for tg in (lo - 0.001, hi + 0.001, 0.08, -0.5):
+        with pytest.raises(ValueError, match="tg 越界"):
+            _validate_judgment(mk(base={"wacc": 0.13, "tg": tg}), mode)
+    for bad in ("0.03", None, True, float("nan")):
+        with pytest.raises(ValueError, match="tg"):
+            _validate_judgment(mk(base={"tg": bad}), mode)
 
 
 # ---- 数字契约：standard 的 wacc 硬边界 / margins 硬顶 / 四类引擎红旗 ----

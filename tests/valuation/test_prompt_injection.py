@@ -76,6 +76,40 @@ def test_fcf_table_unavailable_is_loud():
     assert "rationale.dcf_margin 写明替代依据" in txt
 
 
+# ---- 缺的数、单位、口径（2026-12-26）----
+
+def test_missing_quarter_is_a_dash_not_a_zero():
+    """营业利润没报写成 0，净利 40 摆在旁边，看着就像有一笔巨额一次性收益。"""
+    d = _facts()
+    del d["op_income_quarterly"]["2026-06-30"], d["net_income_annual"]["2026-12-31"], d["eps_diluted_annual"]["2026-12-31"]
+    txt = _compact_facts(d)
+    assert "  2026-06-30: 250 / — / 40 | n/a | —" in txt
+    assert "  2026-12-31: 1,000 / 200 / — / —" in txt
+
+
+def test_quarterly_margin_deviations_reach_the_prompt():
+    """prompt 点名要看 opm_quarterly 的两种偏离，FACTS 里却没有这组数。"""
+    d = _facts(opm_quarterly=[{"period_end": "2026-03-31", "opm": 0.2},
+                              {"period_end": "2026-06-30", "opm": 0.4976, "dev_med_bp": 305, "dev_yoy_bp": -88}])
+    txt = _compact_facts(d)
+    assert "2026-06-30: 250 / 50 / 40 | 0.80 | 49.8% +305 -88" in txt
+    assert "2026-03-31: 250 / 50 / 40 | 0.80 | 20.0% — —" in txt
+    head = next(l for l in txt.splitlines() if l.startswith("季度尾8"))
+    assert all(k in head for k in ("opm_quarterly", "dev_med_bp", "dev_yoy_bp"))
+
+
+def test_balance_sheet_line_is_in_millions_with_its_date():
+    txt = _compact_facts(_facts(cash_instant={"2026-06-30": 20281e6}))
+    assert "现金 20,281（2026-06-30）" in txt and "短期证券 无" in txt and "20281000000" not in txt
+
+
+def test_ttm_line_says_which_twelve_months():
+    ttm = {"revenue": {"value": 1000e6, "end": "2025-12-31"}}
+    assert "TTM（截至 2025-12-31 的十二个月，$M）" in _compact_facts(_facts(ttm=ttm))
+    old = {"revenue": {"value": 1000e6, "quarters": ["2026-03-31", "2026-06-30"]}}      # 早先的留档
+    assert "TTM（截至 2026-06-30 的十二个月，$M）" in _compact_facts(_facts(ttm=old))
+
+
 # ---- (b) OI&E 组件 + 残差行 ----
 
 def test_oie_residual_row():
@@ -142,10 +176,11 @@ def test_filing_index_post_period_and_form_filter():
         _row("DEF 14A", "2026-08-21"),                    # 不在前缀清单：滤掉
         _row("424B5", "2026-08-19"),
         _row("SC 13G/A", "2026-08-22"),
+        _row("SCHEDULE 13D", "2026-08-21"),               # 2024-12 起的新名字
         _row("S-8", "2026-08-23"),
     ]
     txt = _postperiod_filing_index(rows, "2026-06-30")
-    assert "共 5 份" in txt
+    assert "共 6 份" in txt and "2026-08-21 SCHEDULE 13D" in txt
     assert "2026-08-18 8-K items=1.01,3.02" in txt
     assert "2026-07-30 10-Q 期末=2026-06-30" in txt
     assert "424B5" in txt and "SC 13G/A" in txt and "S-8" in txt
@@ -167,6 +202,16 @@ def test_filing_index_empty_is_explicit():
     txt = _postperiod_filing_index([_row("8-K", "2026-05-01", items="2.02")],
                                    "2026-06-30")
     assert "之后无上述类型的新 filing" in txt
+
+
+def test_foreign_issuer_is_not_told_that_nothing_happened():
+    """外国公司没有 8-K，发债、回购都写在 6-K 里，以前却说「应已出现在这里」。"""
+    rows = [_row("6-K", "2026-08-01"), _row("6-K", "2026-09-10"), _row("6-K", "2026-05-01")]
+    txt = _postperiod_filing_index(rows, "2026-06-30")
+    assert "应已出现在这里" not in txt
+    assert "交过 2 份 6-K（最近 2026-09-10）" in txt and "不能当作没发生" in txt
+    both = _postperiod_filing_index(rows + [_row("SCHEDULE 13G/A", "2026-08-05")], "2026-06-30")
+    assert "共 1 份" in both and "交过 2 份 6-K" in both
 
 
 def test_filing_index_tolerates_junk_rows():

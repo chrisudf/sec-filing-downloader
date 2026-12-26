@@ -30,10 +30,11 @@ _SEG = [ast.get_source_segment(_SRC, n) for n in ast.parse(_SRC).body
                        "dcf_nm_check", "leg_multiple_crosscheck", "blend_legs",
                        "fcf_caliber_warnings", "estimate_change_evidence",
                        "trailing_basis_position", "dual_basis_warning",
-                       "_pctile_rank", "steady_thin_margin", "no_fcf_anchor")]
+                       "_pctile_rank", "steady_thin_margin", "no_fcf_anchor",
+                       "net_cash_scale_check")]
 # _isnum 是这些函数共用的模块级谓词（排除 bool），必须一起抽——
 # 否则 exec 出来的命名空间里没有它，全部 NameError
-assert len(_SEG) == 20, _SEG
+assert len(_SEG) == 21, _SEG
 # 抽出来的函数在裸命名空间里 exec —— 生产代码里的模块级 import 不会跟着来。
 # estimate_change_evidence 用了 json/re，不喂进去就是 NameError（实测）。
 _NS = {"json": json, "re": re, "date": date, "consecutive": consecutive, "PE_OPM_FLOOR": 0.02}
@@ -1703,8 +1704,8 @@ def test_cover_witness_wired_into_pipeline():
     chk = src.index("_adr_cover_check(")
     assert src.index('manifest = (fdir / "manifest.csv")') < chk
     assert chk < src.index('job["step"] = "sections"')
-    assert chk < src.index("shares = round(shares_ord / adr_multiple)")
-    assert src.count("shares = round(shares_ord / adr_multiple)") == 1
+    assert chk < src.index("shares = round(shares_ord / adr_multiple, 4)")
+    assert src.count("shares = round(shares_ord / adr_multiple") == 1
     assert 'c["share_basis_note"] = adr_basis_note' in src
     assert "cover=adr_cover," in src and "basis_note=adr_basis_note" in src
     assert "if annual and (fdir / annual).exists():" in src
@@ -1716,7 +1717,7 @@ def test_cover_witness_wired_into_pipeline():
     assert src.index("_adr_cover_check(") < src.index("stale = _prev_stale_reason(")
     try_blk = src[src.index("parsed = parse_ads_ratio("):chk]
     assert "except Exception" in try_blk      # 解析器 bug 降级
-    assert "except" not in src[chk:src.index("shares = round(shares_ord / adr_multiple)")]
+    assert "except" not in src[chk:src.index("shares = round(shares_ord / adr_multiple")]
 
 
 # =====================================================================
@@ -1755,13 +1756,14 @@ def test_fcfm_gate_none_fcfm_stays_none():
     assert _fcfm_for_validation(None, 120_000.0, 100_000.0) is None
 
 
-def test_fcfm_gate_wired_into_both_call_sites():
-    """接线哨兵：首轮校验与经济复审两处都必须过这道闸——只改一处，复审通道
+def test_first_pass_and_review_share_one_check():
+    """接线哨兵：首轮和经济复审用同一个 _check——各写一份时，只改一处，复审通道
     会拿陈旧锚拒掉合法输出（与 0016 之前的注入/拒收不同源死循环同型）。"""
     from pathlib import Path as _P
     src = (_P(__file__).resolve().parents[2] / "app" / "services"
            / "valuation_service.py").read_text(encoding="utf-8")
-    assert src.count("fcf_margin=_fcfm_for_validation(") == 2
+    assert src.count("fcf_margin=_fcfm_for_validation(") == 1 == src.count("_validate_judgment(j, mode")
+    assert "_check(judgment)" in src and "_check(revised)" in src
 
 
 # =====================================================================

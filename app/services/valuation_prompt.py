@@ -211,12 +211,17 @@ def _oie_lines(facts: dict) -> list[str]:
                      + "与财报原文为准")
     return lines
 
+def ttm_end(item: dict) -> str | None:
+    """这个 TTM 数是截至哪天的十二个月。早先的留档没写，退到它加的最后一季。"""
+    return item.get("end") or (item.get("quarters") or [None])[-1]
+
 def _ttm_lines(facts: dict) -> list[str]:
     """TTM 一行数；没出数的写「缺」并说原因（以前印成 0，看不出是空缺还是真的零），口径有话
     要交代的（退回了财年、混着旧口径）也带上。最近八季营收新旧口径混着时单独说一句。"""
     ttm = facts["ttm"]
     vals = {k: v["value"] / 1e6 if v.get("value") is not None else "缺" for k, v in ttm.items()}
-    lines = [f"TTM: {vals}"]
+    end = ttm_end(ttm.get("revenue") or {})
+    lines = [f"TTM（{f'截至 {end} 的十二个月，' if end else ''}$M）: {vals}"]
     for k, v in ttm.items():
         text = v.get("error") if v.get("value") is None else v.get("note") if v.get("caveat") else None
         if text:
@@ -232,6 +237,10 @@ def _ttm_lines(facts: dict) -> list[str]:
     return lines
 
 
+def _m(v) -> str:
+    """金额换成 $M；没有这个数写横线——写成 0 会被当成真的是零（营业利润 0、净利 366 亿 = 巨额一次性收益）。"""
+    return f"{v/1e6:,.0f}" if _isnum(v) else "—"
+
 def _compact_facts(facts: dict) -> str:
     """给判断层的事实摘要：年度尾6 + 季度尾8（含 净利/营业利润 比，暴露一次性项目）
     + 年度 FCF 利润率表 + OI&E 组件与残差行（v4 注入）。"""
@@ -245,21 +254,26 @@ def _compact_facts(facts: dict) -> str:
     ann = list(facts["revenue_annual"].items())[-6:]
     lines.append("年度 (期末: 营收/营业利润/净利/稀释EPS, $M):")
     for k, _ in ann:
-        lines.append(f"  {k}: {facts['revenue_annual'].get(k, 0)/1e6:,.0f} / "
-                     f"{facts['op_income_annual'].get(k, 0)/1e6:,.0f}"
+        lines.append(f"  {k}: {_m(facts['revenue_annual'].get(k))} / "
+                     f"{_m(facts['op_income_annual'].get(k))}"
                      f"{'*' if k in der_a else ''} / "
-                     f"{facts['net_income_annual'].get(k, 0)/1e6:,.0f} / "
-                     f"{facts['eps_diluted_annual'].get(k, '?')}")
+                     f"{_m(facts['net_income_annual'].get(k))} / "
+                     f"{facts['eps_diluted_annual'].get(k, '—')}")
     lines += _fcf_hist_lines(facts)
-    lines.append("季度尾8 (期末: 营收/营业利润/净利 | 净利÷营业利润——比值异常=有一次性项目):")
+    lines.append("季度尾8 (期末: 营收/营业利润/净利 | 净利÷营业利润——比值异常=有一次性项目 | "
+                 "opm_quarterly: 营业利润率 dev_med_bp dev_yoy_bp):")
+    dev = {r["period_end"]: r for r in facts.get("opm_quarterly") or []}
     qtail = list(facts["revenue_quarterly"])[-8:]
     mixed = ((facts.get("mixed_basis") or {}).get("quarterly") or {}).get("op_income", ())
     for k in qtail:
-        op = facts["op_income_quarterly"].get(k, 0)
-        ni = facts["net_income_quarterly"].get(k, 0)
-        ratio = f"{ni/op:.2f}" if op else "n/a"
-        lines.append(f"  {k}: {facts['revenue_quarterly'][k]/1e6:,.0f} / {op/1e6:,.0f}"
-                     f"{'*' if k in der_q else ''}{'†' if k in mixed else ''} / {ni/1e6:,.0f} | {ratio}")
+        op = facts["op_income_quarterly"].get(k)
+        ni = facts["net_income_quarterly"].get(k)
+        ratio = f"{ni/op:.2f}" if op and _isnum(ni) else "n/a"
+        d = dev.get(k)
+        opm = " ".join([f"{d['opm']:.1%}"] + [f"{d[n]:+d}" if _isnum(d.get(n)) else "—"
+                                              for n in ("dev_med_bp", "dev_yoy_bp")]) if d else "—"
+        lines.append(f"  {k}: {_m(facts['revenue_quarterly'][k])} / {_m(op)}"
+                     f"{'*' if k in der_q else ''}{'†' if k in mixed else ''} / {_m(ni)} | {ratio} | {opm}")
     if set(mixed) & set(qtail):
         lines.append("  † = 这一季营收已按新口径重述、营业利润还是原来的口径，两个数不能相除")
     if der_q & set(qtail) or der_a & {k for k, _ in ann}:
@@ -272,9 +286,9 @@ def _compact_facts(facts: dict) -> str:
     for label, key in (("现金", "cash_instant"), ("短期证券", "st_securities_instant"),
                        ("长期有价证券", "lt_securities_instant"), ("长期债务", "lt_debt_instant"),
                        ("流动债务", "current_debt_instant"), ("商业票据", "commercial_paper_instant")):
-        d = facts.get(key) or {}
-        bs.append(f"{label} {list(d.items())[-1] if d else '无'}")
-    lines.append("资产负债时点(XBRL,可能滞后,净现金以10-Q原文优先): " + ", ".join(bs))
+        end, v = list((facts.get(key) or {}).items() or [("", None)])[-1]
+        bs.append(f"{label} {_m(v)}（{end}）" if end else f"{label} 无")
+    lines.append("资产负债时点(XBRL, $M, 可能滞后,净现金以10-Q原文优先): " + ", ".join(bs))
     # 融资租赁（2026-12-25）：MSFT 把 $71.0B 放在「其他负债」里，不在任何债务科目，
     # 此前只有图表端读它，判断层和报告都不知道有这笔
     fl = facts.get("finance_lease_liability_instant") or {}
@@ -342,20 +356,18 @@ def _compact_facts_financials(facts: dict) -> str:
     ann = list(facts["revenue_annual"].items())[-6:]
     lines.append("年度 (期末: 总净收入/税前利润/净利/稀释EPS, $M | 净利率):")
     for k, _ in ann:
-        rev = facts["revenue_annual"].get(k, 0)
-        ni = facts["net_income_annual"].get(k, 0)
-        nm = f"{ni/rev:.1%}" if rev else "n/a"
-        lines.append(f"  {k}: {rev/1e6:,.0f} / "
-                     f"{facts['pretax_income_annual'].get(k, 0)/1e6:,.0f} / "
-                     f"{ni/1e6:,.0f} / {facts['eps_diluted_annual'].get(k, '?')} | {nm}")
+        rev = facts["revenue_annual"].get(k)
+        ni = facts["net_income_annual"].get(k)
+        nm = f"{ni/rev:.1%}" if rev and _isnum(ni) else "n/a"
+        lines.append(f"  {k}: {_m(rev)} / {_m(facts['pretax_income_annual'].get(k))} / "
+                     f"{_m(ni)} / {facts['eps_diluted_annual'].get(k, '—')} | {nm}")
     lines.append("季度尾8 (期末: 总净收入/税前/净利 | 净利率——观察拨备/一次性项目导致的波动):")
     for k in list(facts["revenue_quarterly"])[-8:]:
-        rev = facts["revenue_quarterly"].get(k, 0)
-        ni = facts["net_income_quarterly"].get(k, 0)
-        nm = f"{ni/rev:.1%}" if rev else "n/a"
-        lines.append(f"  {k}: {rev/1e6:,.0f} / "
-                     f"{facts['pretax_income_quarterly'].get(k, 0)/1e6:,.0f} / "
-                     f"{ni/1e6:,.0f} | {nm}")
+        rev = facts["revenue_quarterly"].get(k)
+        ni = facts["net_income_quarterly"].get(k)
+        nm = f"{ni/rev:.1%}" if rev and _isnum(ni) else "n/a"
+        lines.append(f"  {k}: {_m(rev)} / {_m(facts['pretax_income_quarterly'].get(k))} / "
+                     f"{_m(ni)} | {nm}")
     lines += _ttm_lines(facts)
     eq = facts.get("equity_instant") or {}
     gw = facts.get("goodwill_instant") or {}
@@ -376,12 +388,12 @@ def _compact_facts_financials(facts: dict) -> str:
 def _fwd_meta(fwd: dict | None, force_override: bool) -> str:
     """前瞻期(NTM)窗口的注入文案 -> prompt 段。纯函数（0014 抽出，可直接单测）。
 
-    g 分母的契约必须跟着 override 走：PENDING_10Q / 陈旧 XBRL（stale_days>550）下
+    g 分母的契约必须跟着 override 走：PENDING_10Q / XBRL 落后于最新财报时
     校验层与引擎都强制以 ttm_revenue_override 为营收基准（rev0 整体换基），此前
     这里却硬写「TTM 即 FACTS 里的口径」——判断层照文档把 g 锚在旧 TTM 上，
     与 caliber 注入的「g 锚定在 override 基准上」自相矛盾，且 8-K 已滚进 override
     的那个季度会被再乘一次增速（前瞻窗口也已 +3 个月，两头都不该用旧分母）。
-    force_override 与注入/强制 override 的门禁严格同源（pending_8k 或 stale>550）。
+    force_override 与注入/强制 override 的门禁是同一个（valuation_service._rebase_reason）。
     """
     if not fwd:
         return ""
@@ -631,8 +643,9 @@ def _trading_range_payload(mode: str, facts: dict, val: dict):
     return None, note
 
 # 期后 filing 索引只留资本结构类表单：424B*（增发定价）/S-*（注册）/8-K（事件）/
-# SC 13*（大额持股变动）/10-*（定期报告与修订）。Form 3/4/144 之类高频噪音会把 cap 吃光
-_PPCE_FORM_PREFIXES = ("424B", "S-", "SC 13", "8-K", "10-")
+# SC 13*（大额持股变动，2024-12 起 EDGAR 改叫 SCHEDULE 13*）/10-*（定期报告与修订）。
+# Form 3/4/144 之类高频噪音会把 cap 吃光
+_PPCE_FORM_PREFIXES = ("424B", "S-", "SC 13", "SCHEDULE 13", "8-K", "10-")
 
 def _postperiod_filing_index(rows: list[dict], periodic_end: str, cap: int = 30) -> str:
     """报告期后的资本结构类 filing 一行索引——ppce（期后资本事件）核对的线索。
@@ -645,9 +658,15 @@ def _postperiod_filing_index(rows: list[dict], periodic_end: str, cap: int = 30)
     hits = [r for r in rows or []
             if (r.get("filingDate") or "") > periodic_end
             and str(r.get("form") or "").strip().startswith(_PPCE_FORM_PREFIXES)]
+    # 外国公司没有 8-K，期后的发债、回购、并购都写在 6-K 里；6-K 不带条目号，月营收、人事公告
+    # 又多，全列出来看不出哪份要紧，所以只说有几份——不能让人以为「没有就是没发生」
+    six = [r["filingDate"] for r in rows or []
+           if r.get("form") == "6-K" and (r.get("filingDate") or "") > periodic_end]
+    foreign = (f"外国公司的期后事项写在 6-K 里，本索引不含：{periodic_end} 之后交过 {len(six)} 份 6-K"
+               f"（最近 {max(six)}）。摘录里没有的事项不能当作没发生，在 notes 里写明没有核实到" if six else "")
     if not hits:
-        return (f"报告期 {periodic_end} 之后无上述类型的新 filing——期后若真有增发/"
-                "回购/并购/分红宣告，应已出现在这里")
+        return foreign or (f"报告期 {periodic_end} 之后无上述类型的新 filing——期后若真有增发/"
+                           "回购/并购/分红宣告，应已出现在这里")
     hits.sort(key=lambda r: (r.get("filingDate") or "", r.get("accessionNumber") or ""),
               reverse=True)
     lines = []
@@ -662,7 +681,7 @@ def _postperiod_filing_index(rows: list[dict], periodic_end: str, cap: int = 30)
         lines.append(seg)
     head = (f"共 {len(hits)} 份（新→旧"
             + (f"，仅列最近 {cap} 份" if len(hits) > cap else "") + "）:")
-    return head + "\n" + "\n".join(lines)
+    return "\n".join([head, *lines] + ([f"  {foreign}"] if foreign else []))
 
 def _segment_facts(seg: dict | None) -> dict | None:
     """segments payload -> 最新一期分部营收结构。纯函数（可直接单测）。

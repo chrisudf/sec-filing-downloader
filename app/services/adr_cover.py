@@ -43,10 +43,14 @@ _DENOM = {"half": 2, "halves": 2, "third": 3, "thirds": 3, "quarter": 4, "quarte
 _NUMW = "(?:" + "|".join(sorted(_SMALL, key=len, reverse=True)) + ")"
 _WORDS = rf"{_NUMW}(?:[\s-]+(?:{_NUMW}|hundred|thousand))*"
 _DIGITS = r"\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?"
-_FRAC = (rf"(?P<fn>{_NUMW})\s*-\s*(?P<fd>" + "|".join(sorted(_DENOM, key=len, reverse=True))
-         + r")\b")
-# 数量：分数词必须先试（one-half 不能被读成 one）；数字词后可带「(2)」
-_QTY = rf"(?:{_FRAC}|(?P<qd>{_DIGITS})|(?P<qw>{_WORDS})(?:\s*\(\d+\))?)"
+_DENW = "(?:" + "|".join(sorted(_DENOM, key=len, reverse=True)) + ")"
+_FRAC = rf"(?P<fn>{_NUMW})(?:\s*-\s*|\s+)(?P<fd>{_DENW})\b"
+# 数量：分数词必须先试（one-half 不能被读成 one）；数字词后可带「(2)」。
+# 后面还接着分数的（one and one-half、1/10、1 1/2、one twenty-fifth）认不全，读成 1 会差好几倍：
+# 整条不认，退回数字规则
+_QTY = (rf"(?:{_FRAC}|(?:(?P<qd>{_DIGITS})|(?P<qw>{_WORDS})\b(?:\s*\(\d+\))?)"
+        rf"(?!\s*/|\s*-\s*[a-z]|[\d.,]*\d|\s+\d+\s*/|\s+and\s+(?:an?\s+|{_NUMW}[\s-]+|\d+\s*/)|"
+        rf"\s+(?:{_NUMW}|{_DENW}|hundred|thousand)\b))")
 _ADS_NOUN = r"(?:american\s+deposit[ao]ry\s+(?:shares?|receipts?)|adss?|adrs?)"
 _VERB = r"represent(?:s|ing|ed\s+by)"
 # each [of which | ADS 名词] represent(s|ing) / represented by [a|an] QTY

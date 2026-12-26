@@ -105,7 +105,7 @@ async def _prospectus_text(client: httpx.AsyncClient, cik: int, row: dict) -> st
 async def fetch(rows: list[dict], cik: int, periodic_end: str, email: str) -> list[dict]:
     """-> [{form, date, items, text, full}]；读不到的 text 写原因，没有 full。"""
     picked, notes = select(rows, periodic_end)
-    out, final_seen = [], False
+    out, final_seen = [], ""
     async with edgar._client(email) as client:
         for r in picked:
             doc = {"form": r["form"], "date": r["filingDate"], "items": str(r.get("items") or "")}
@@ -122,9 +122,13 @@ async def fetch(rows: list[dict], cik: int, periodic_end: str, email: str) -> li
                 else:
                     full = await _prospectus_text(client, cik, r)
                     prelim = bool(_PRELIM.search(full[:3_000]))
-                    if prelim and final_seen:       # 同一笔的初稿：金额利率都空着
+                    if prelim and final_seen:
+                        # 多半是同一笔的初稿（金额利率都空着），也可能是另一笔还没定稿的发行：
+                        # 程序分不出来，不放正文但要点名
+                        notes.append(f"{r['filingDate']} {r['form']} 初稿未列正文，按 {final_seen} "
+                                     "那份定稿的同一笔处理；若是另一笔发行，在 notes 里写明没有核实到")
                         continue
-                    final_seen = final_seen or not prelim
+                    final_seen = final_seen or ("" if prelim else r["filingDate"])
                     text = ("[初稿，条款未定] " if prelim else "") + prospectus_excerpt(full)
                 doc.update(text=text or "（正文里没有可用条目）", full=full)
             except (httpx.HTTPError, edgar.EdgarError, ValueError, KeyError) as e:

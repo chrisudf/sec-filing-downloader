@@ -476,7 +476,8 @@ async function runValuation() {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.detail || `提交失败（HTTP ${res.status}）`);
     }
-    const { job_id } = await res.json();
+    const { job_id, resumed } = await res.json();
+    if (resumed) setValStatus("busy", `${ticker} 的估值已经在跑，接着看它的进度…`);
     let pollErrors = 0;
     while (true) {
       await new Promise(r => setTimeout(r, 4000));
@@ -496,7 +497,10 @@ async function runValuation() {
       }
       // 登录失效是"点一下就能解决"的状态问题，不该只甩一段红字：给登录按钮
       if (st.status === "failed" && st.error_kind === "auth") return showAuthPrompt(st.error);
-      if (st.status === "failed") throw new Error(st.error || "任务失败");
+      if (st.status === "failed") {
+        valNote(setValStatus("err", st.error || "任务失败"), st.detail);
+        break;
+      }
       if (st.status === "done") {
         const parts = Object.entries(st.summary || {}).map(
           ([k, v]) => `${k} $${v.blend}（${(v.upside * 100).toFixed(0)}%）`);
@@ -551,6 +555,7 @@ async function runValuation() {
           rn.textContent = `⛔ ${tr.regime_note}`;
           doneEl.appendChild(rn);
         }
+        valNote(doneEl, st.detail);
         break;
       }
       setValStatus("busy", st.step_label || st.step);
@@ -568,6 +573,15 @@ function setValStatus(cls, msg) {
   el.className = "status " + cls;
   el.textContent = msg;
   return el;
+}
+
+// 这次估值哪里打了折扣（取不到分部数据、改过的假设没通过校验……），跟在结果下面
+function valNote(el, text) {
+  if (!text) return;
+  const d = document.createElement("div");
+  d.className = "hint";
+  d.textContent = "说明：" + text;
+  el.appendChild(d);
 }
 
 function statusButton(el, label, onClick) {
@@ -730,7 +744,9 @@ $("judgeClear").addEventListener("click", () => {
   if (!confirm("从这台电脑的 .env 里删除这把 key？删除后要重新粘贴才能用。")) return;
   judgeRun(async () => {
     await saveJudge({ api_key: "", clear_key: true });
-    judgeStatus("ok", "key 已删除");
+    if (judge.has_key[$("judgeProvider").value])
+      judgeStatus("err", "已从 .env 删除，但启动服务时的环境变量里还有一把，重启前仍会用它");
+    else judgeStatus("ok", "key 已删除");
   });
 });
 

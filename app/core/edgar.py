@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import statistics
 import time
 import zipfile
 from datetime import date, timedelta
@@ -203,30 +204,60 @@ def _rows(block: dict) -> list[dict]:
     return out
 
 
-def _is_quarter_end(d: str) -> bool:
-    """精确的季度末日（3/6/9/12 月最后一天）。TSM 类发行人的业绩 6-K
-    reportDate 就是季度末；BABA 类用发布日，识别它们需要全文搜索（见 TODO）。"""
+def _near_quarter_end(d: str) -> bool:
+    """离最近的季度末不超过 7 天。按 52/53 周结账的公司期末不在月底：ASML 是 2026-06-28、2026-09-27。"""
     try:
         dt = date.fromisoformat(d)
     except (ValueError, TypeError):
         return False
-    return dt.month in (3, 6, 9, 12) and (dt + timedelta(days=1)).month != dt.month
+    return any(abs((dt - quarter_end(y, q)).days) <= 7
+               for y in (dt.year - 1, dt.year) for q in (1, 2, 3, 4))
+
+
+def covers_quarter(row: dict) -> bool:
+    """这份 6-K 的 reportDate 是不是它讲的那一季的期末。
+
+    不少外国公司填的是提交当天（阿里、京东、丰田、SAP），碰巧落在季度末也不算——按日期像不像
+    季度末来认，2026-12 的阿里会一直选中 2022-09-30 交的一份公告。"""
+    end, filed = row.get("reportDate") or "", row.get("filingDate") or ""
+    try:
+        gap = (date.fromisoformat(filed) - date.fromisoformat(end)).days
+    except ValueError:
+        return False
+    return gap >= 5 and _near_quarter_end(end)
+
+
+SMALL_6K = 500_000      # 业绩（财报或新闻稿带附件）基本都在这个字节数以上
+# 台积电月营收、诺和诺德薪酬报告、ASML 按荷兰法另出的年报（87 MB，业绩新闻稿早一个月就交了）
+_NOT_RESULTS = re.compile(r"revenue|remuneration|month-?end|annual.?report", re.I)
 
 
 def _pick_latest_6k(matches: list[dict], count: int) -> list[dict]:
-    """6-K 智能挑选：外国发行人把新闻稿、人事公告、月度营收都按 6-K 提交，
-    真正的季度业绩 6-K 特征是：报告期=季度末 + 文件体积远大于杂项公告。
-    同一报告期只留最大的一份，优先季度末报告期。"""
-    by_period: dict[str, dict] = {}
+    """外国公司把业绩、月营收、人事公告都按 6-K 交，清单里没有标题，只能按日期和大小挑。
+
+    业绩一季一次，所以每个日历季度（按提交日）最多留一份：先看报告期是季度末的，再取最大的。
+    比其它几季那份小得多，说明这一季的业绩还没出（只有月营收之类），这一季跳过。"""
+    quarters: dict[tuple[str, int], list[dict]] = {}
     for r in matches:
-        key = r["reportDate"] or r["filingDate"]
-        if key not in by_period or (r.get("size") or 0) > (by_period[key].get("size") or 0):
-            by_period[key] = r
-    candidates = list(by_period.values())
-    qend = [r for r in candidates if _is_quarter_end(r["reportDate"])]
-    pool = qend if qend else candidates
-    pool.sort(key=lambda r: r["reportDate"] or r["filingDate"], reverse=True)
-    return pool[:count]
+        quarters.setdefault((r["filingDate"][:4], (int(r["filingDate"][5:7]) + 2) // 3), []).append(r)
+    order = sorted(quarters, reverse=True)
+    dated = {q: [r for r in quarters[q] if covers_quarter(r)] for q in order}
+    # 平时都写明报告期的公司，没写的那一季就是没交业绩（Spotify 的 Q4 只在年报里）。
+    # 最近三季都没写就不算：联电 2025 年年中起改填提交日了
+    recent = order[:6]
+    if any(dated[q] for q in recent[:3]) and 2 * sum(1 for q in recent if dated[q]) >= len(recent):
+        order = [q for q in order if dated[q]]
+    picks = []
+    for q in order:
+        rows = dated[q] or quarters[q]
+        # 按文件名排除只在还有像样的另一份时才算：联电的四季度业绩就叫 2025_annual_reports.htm
+        rows = [r for r in rows if (r.get("size") or 0) >= SMALL_6K
+                and not _NOT_RESULTS.search(r.get("primaryDocument") or "")] or rows
+        picks.append(max(rows, key=lambda r: r.get("size") or 0))
+    usual = statistics.median([r.get("size") or 0 for r in picks[:8]] or [0])
+    picks = [r for r in picks
+             if (r.get("size") or 0) >= SMALL_6K or (r.get("size") or 0) * 5 >= usual]
+    return picks[:count]
 
 
 async def company_info(ticker: str, email: str) -> dict:
@@ -442,7 +473,8 @@ async def build_zip_latest(
 
     按报告期倒序取，10-K/20-F、10-Q/6-K 同组互斥（美国公司只会有前者，
     外国发行人只会有后者），所以组内直接取最新即可。
-    注意：6-K 里最新的一份未必是业绩公告（可能是新闻稿），智能过滤在路线图里。
+    注意：6-K 没有标题，挑哪一份靠日期和大小（_pick_latest_6k），公告又大又多的公司
+    （阿里）仍可能挑错。
 
     include_pending_8k=True（估值管道用）：若业绩 8-K 比最新定期报告新
     （PENDING_10Q 状态），把它的 EX-99.1 新闻稿一并打包（正文没有利润数的不算，

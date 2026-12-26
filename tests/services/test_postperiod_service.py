@@ -63,8 +63,10 @@ def test_prospectus_behind_a_fee_table_is_found_and_its_draft_dropped(monkeypatc
         "final.htm": "<p>$25,000,000,000 Notes</p>" + "<p>terms</p>" * 900
                      + "<p>USE OF PROCEEDS The net proceeds will be used for capital expenditures.</p>",
         "draft.htm": "<p>SUBJECT TO COMPLETION $ Notes due 20</p>"})
-    assert len(docs) == 1
+    assert [d["form"] for d in docs] == ["424B2", "说明"]
     assert "$25,000,000,000" in docs[0]["text"] and "capital expenditures" in docs[0]["text"]
+    # 初稿也可能是另一笔还没定稿的发行：不放正文，但要点名
+    assert "2026-10-29 424B2 初稿" in docs[1]["text"] and "2026-11-02" in docs[1]["text"]
 
 
 def test_draft_without_a_final_is_labelled(monkeypatch):
