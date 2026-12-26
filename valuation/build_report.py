@@ -512,6 +512,13 @@ put(ws, "A16", "主分部利润占比", BOLD)
 put(ws, "B16", d["meta"]["seg1_share"], BLUE, fmt=FM_PCT, fill=YELLOW)
 put(ws, "E16", f"主分部={d['meta']['seg1']}；次分部={d['meta']['seg2']}", GREEN)
 
+# 每股盈利是归普通股的；没有优先股的公司不出这一行
+_pref = "-$B$17" if d["meta"].get("preferred_dividends") else ""
+if _pref:
+    put(ws, "A17", "优先股股息 (TTM, $M)", BOLD)
+    put(ws, "B17", d["meta"]["preferred_dividends"], BLUE, fmt=FM_M)
+    put(ws, "E17", "净利里归优先股等、不归普通股的部分；算 EPS 前先扣掉", GREEN)
+
 put(ws, "A18", "关键事实（SEC XBRL / 财报原文，勿改）", H2, border=False)
 facts_rows = [
     # 未取整的基准（老 valuation.json 没有）；显示格式仍是整数
@@ -541,8 +548,8 @@ for label, v, note in facts_rows:
     put(ws, f"E{r}", note, GREEN, wrap=True)
     r += 1
 put(ws, "A28", "TTM 调整后 EPS", BOLD)
-put(ws, "B28", "=B22/B27", BLACK, fmt=FM_EPS)
-put(ws, "E28", "调整后净利 / 稀释股本", GREEN)
+put(ws, "B28", f"=(B22{_pref})/B27" if _pref else "=B22/B27", BLACK, fmt=FM_EPS)
+put(ws, "E28", "（调整后净利 − 优先股股息）/ 稀释股本" if _pref else "调整后净利 / 稀释股本", GREEN)
 if HOLD:
     put(ws, "A29", "战略持股（折价+税后，$M）", BOLD)
     put(ws, "B29", HOLD, BLUE, fmt=FM_M)
@@ -558,7 +565,7 @@ calc_rows = [
     (f"{FWD} 营收 ($M)", "=$B$19*(1+{c}4)", FM_M),
     (f"{FWD} 营业利润 ($M)", "={c}31*{c}5", FM_M),
     (f"{FWD} 净利 ($M)", "=({c}32+$B$15)*(1-{c}6)", FM_M),
-    (f"{FWD} EPS", "={c}33/$B$14", FM_EPS),
+    (f"{FWD} EPS", f"=({{c}}33{_pref})/$B$14" if _pref else "={c}33/$B$14", FM_EPS),
     ("PE 法目标价", "={c}34*{c}7", FM_PX),
 ]
 for j, (label, f, fmt) in enumerate(calc_rows):
@@ -1108,7 +1115,7 @@ sources = [
     ("年化其他收益", d.get("other_income_note") or "净利息及其他（正常化）；三情景共用"),
     ("估值语义版本", (f"semantics_version={d.get('semantics_version', 1)}"
                      + ("（v5, 2026-12-26：v4 之上，天生薄利但年年为正的公司（药品分销、超市）按自己的历史"
-                        "定界线，PE/DCF 腿不再一律按 2% 剔除；SOTP 腿算出负数时退出综合；"
+                        "定界线，PE/DCF 腿不再一律按 2% 剔除；SOTP 腿算出负数时退出综合；EPS 扣优先股股息；"
                         f"config 声明版本 v{d.get('config_semantics_version', 1)}）"
                         if d.get("semantics_version", 1) >= 5 else
                         "（v4, 2026-09-06：v3 之上服务器前置注入十年 FCF 锚表、"

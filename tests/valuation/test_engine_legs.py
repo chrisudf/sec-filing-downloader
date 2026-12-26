@@ -39,8 +39,29 @@ def workbook(tmp_path, verify=True):
     ("正常利润率照旧按 2%", years(10, 11, 12, 11, 10), None),
     ("历史不到四年", years(1.2, 1.3, 1.2), None)])
 def test_steady_thin_margin(name, hist, want):
-    got = steady_thin_margin(hist)
+    got = steady_thin_margin(hist, hist[-1][0])
     assert got == (None if want is None else pytest.approx(want)), name
+
+
+def test_thin_margin_history_must_reach_the_last_fiscal_year():
+    """伯克希尔的营业利润停在 2012 年：不能拿十几年前的利润率给今天放宽界线。"""
+    hist = years(1.5, 1.5, 1.4, 1.5, 1.6)                 # 2021–2025
+    assert steady_thin_margin(hist, "2025-12-31") and steady_thin_margin(hist, "2026-12-31") is None
+    gap = [("2009-12-31", 0.015)] + hist[1:]              # 中间断了十几年
+    assert steady_thin_margin(gap, "2025-12-31") is None
+
+
+def test_preferred_dividends_come_out_of_eps(tmp_path):
+    """ORCL 2026 年发了优先股。历史 PE 带按归普通股净利算，前瞻每股盈利也要扣。"""
+    plain = _run_engine(tmp_path, _std_cfg(), _std_facts())
+    out = _run_engine(tmp_path, _std_cfg(), dict(_std_facts(), preferred_dividends_ttm=12.3456e6))
+    fwd = _std_cfg()["fwd_shares"]
+    for sc in ("bear", "base", "bull"):
+        a, b = plain["scenarios"][sc], out["scenarios"][sc]
+        assert b["eps1"] == pytest.approx(a["eps1"] - 12.3456 / fwd, abs=0.011)
+        assert b["pe_target"] < a["pe_target"] and b["dcf_ps"] == a["dcf_ps"]
+    ws = workbook(tmp_path)["情景假设"]
+    assert ws["B17"].value == 12.3456 and ws["C34"].value == "=(C33-$B$17)/$B$14"
 
 
 def _thin(op=1.5, fcf=1.5):
@@ -177,6 +198,8 @@ def test_replay_reports_changes_and_unreadable_runs(tmp_path):
                         *(str(tmp_path / n) for n in ("same", "moved", "broken"))],
                        capture_output=True, text=True, encoding="utf-8",
                        env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    legacy = subprocess.run(r.args, capture_output=True, env=dict(os.environ, PYTHONIOENCODING="cp1252"))
+    assert legacy.returncode == 1 and "✗ broken" in legacy.stdout.decode("utf-8")   # 存进文件时的编码
     lines = r.stdout.splitlines()
     assert lines[0].startswith("= same")
     assert lines[1].startswith("≠ moved") and lines[2].strip().startswith("base")

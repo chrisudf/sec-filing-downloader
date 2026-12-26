@@ -46,6 +46,17 @@ def split_hint(a, b) -> str | None:
     return f"像是 1 拆 {n}" if b > a else f"像是 {n} 合 1"
 
 
+def share_note(a, b, adr_a=None, adr_b=None) -> str | None:
+    """两次的每股数能不能直接比：ADR 折算比例变了、拆过股 -> 一句话，都没有 None。
+    股本已按 ADR 比例折算过，先看比例，免得把改正比例说成合股。"""
+    if adr_a and adr_b and abs(adr_a / adr_b - 1) > 0.005:
+        return f"ADR 折算比例从 {adr_a:g} 改成了 {adr_b:g}"
+    hint = split_hint(a, b)
+    # 老归档没存比例，说不准是哪一种
+    unsure = (adr_a is None or adr_b is None) and (adr_a or adr_b or 1) != 1
+    return hint + "，也可能是 ADR 折算比例改过" if hint and unsure else hint
+
+
 def _keep_broken(f: Path) -> None:
     """坏掉的归档改名留着再重建：里面可能还有能手工救回来的样本，直接覆盖就没了。"""
     os.replace(f, f.with_name(f"{f.name}.broken-{int(time.time())}"))
@@ -97,6 +108,7 @@ def _sample(val: dict, gate_clean: bool) -> dict:
         # 哪家模型给的假设、当时的稀释股本：趋势表据此提示「换了模型」「拆过股」
         "judge": val.get("meta", {}).get("judge"),
         "shares": val.get("meta", {}).get("shares"),
+        "adr_multiple": val.get("meta", {}).get("adr_multiple"),
         "fwd_label": val.get("meta", {}).get("fwd_label"),
         # SOTP 是否入综合（seg1_share >= 0.85 时降级为参考项）——等权下
         # blend_weights 归一化后看不出两腿/三腿之别，趋势分组要靠这个字段

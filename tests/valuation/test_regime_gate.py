@@ -188,7 +188,7 @@ def _band(lag=576):
 def test_band_meta_announces_gate_and_adjusted_eps():
     txt = _band_meta("standard", {"pe_band": _band()})
     assert "口径冲突闸" in txt and "pe_regime" in txt and "pe_regime_note" in txt
-    assert "adj_ni ÷ 稀释股数" in txt                    # TTM EPS 用调整后口径
+    assert "adj_ni 减去优先股股息，÷ 稀释股数" in txt                    # TTM EPS 用调整后口径
     assert "当前 GAAP TTM EPS 见 FACTS" not in txt       # 旧指令（IBM 事故的直接来源）已删
 
 

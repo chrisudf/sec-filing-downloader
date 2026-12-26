@@ -81,6 +81,8 @@ def checkout(ref: str, into: Path) -> Path:
 
 
 def main():
+    for s in (sys.stdout, sys.stderr):      # 存进文件时 Windows 默认编码里没有「✗」
+        s.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("dirs", nargs="*", type=Path, help="留档目录，默认 jobs/ 下全部")
     ap.add_argument("--against", metavar="REF", help="和这个 git 版本的引擎比，而不是和存档的结果比")

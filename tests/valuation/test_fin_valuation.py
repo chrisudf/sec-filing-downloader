@@ -195,6 +195,36 @@ def test_preferred_stock_tag_abandoned_years_ago_is_ignored(tmp_path):
     assert out["meta"]["tbv"] == 4000
 
 
+def test_missing_preferred_dividends_are_pointed_out(tmp_path):
+    """反过来：优先股金额有、股息取不到，每股盈利没有扣，要说出来。"""
+    out = run_fin_engine(tmp_path, _fin_cfg(), _fin_facts(preferred_equity_instant={"2025-12-31": 1000e6}))
+    assert any("取不到优先股股息" in m for m in _yellow(out))
+
+
+def test_small_bank_workbook_matches_the_engine(tmp_path):
+    """股数少的银行，优先股股息取整到 0.1M 就会让工作簿和引擎差出容差，整次任务失败。"""
+    facts = _fin_facts(preferred_equity_instant={"2025-12-31": 20e6}, preferred_dividends_ttm=1.05e6,
+                       shares_outstanding_instant={"2026-06-30": 5e6}, equity_instant={"2026-06-30": 200e6},
+                       goodwill_instant={}, intangibles_instant={})
+    facts["ttm"]["revenue"]["value"] = 100e6
+    run_fin_engine(tmp_path, _fin_cfg(price=30.0, mcap=150, shares=5.0, fwd_shares=5.0, adj_ni=10.0), facts)
+    for args in (["build_report.py"], ["verify_report.py"]):
+        r = subprocess.run([sys.executable, str(ROOT / "valuation" / args[0]), str(tmp_path / "out.json"),
+                            str(tmp_path / "r.xlsx")], capture_output=True, text=True, encoding="utf-8",
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_model_is_told_the_engine_takes_preferred_dividends_out():
+    """摘要里的 TBV 和引擎同一个数，并说明净利用扣优先股股息之前的，免得扣两遍。"""
+    from app.services.valuation_prompt import _compact_facts_financials
+    text = _compact_facts_financials(dict(
+        revenue_annual={}, net_income_annual={}, revenue_quarterly={}, net_income_quarterly={},
+        eps_diluted_annual={}, ttm={}, equity_instant={"2026-06-30": 5000e6},
+        preferred_equity_instant={"2013-09-30": 9e9, "2025-12-31": 1000e6}, preferred_dividends_ttm=42e6))
+    assert "TBV 4,000" in text and "TTM 42M" in text and "不要再扣" in text
+
+
 def test_unlabelled_preferred_stock_is_pointed_out(tmp_path):
     """PNC、MS 有优先股股息，优先股金额却没有单独的标签。"""
     out = run_fin_engine(tmp_path, _fin_cfg(), _fin_facts(preferred_dividends_ttm=10e6))

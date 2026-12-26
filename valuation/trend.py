@@ -166,6 +166,7 @@ def main():
             "judges": sorted({s["judge"] for s in used if s.get("judge")}),
             # 老归档没存股本，用 净利 ÷ EPS 反推，够看出拆股
             "shares": agg(used, "", "shares", top=True)[0] or _implied_shares(used),
+            "adr": used[-1].get("adr_multiple"),
             "holdings": bool(used[0].get("strategic_holdings_ps")),
             "legs": (used[0].get("scenarios") or {}).get(SC, {}).get("blend_methods"),
             "run_dates": sorted({s["run_date"] for s in used}),
@@ -238,7 +239,7 @@ def main():
                 tag += "  ⚠ 一期计入战略持股、一期没有"
             if p["legs"] and q["legs"] and set(p["legs"]) != set(q["legs"]):
                 tag += "  ⚠ 参与综合的方法不同"
-            split = vintages.split_hint(p["shares"], q["shares"])
+            split = vintages.share_note(p["shares"], q["shares"], p["adr"], q["adr"])
             if split:
                 tag = f"⚠ 股本 {p['shares']:,.0f}M → {q['shares']:,.0f}M，{split}：每股数没有折算，不能直接比"
             print(f"  {p['report_end']} → {q['report_end']}  "

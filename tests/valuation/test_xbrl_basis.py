@@ -447,6 +447,37 @@ def test_common_income_from_another_scope_is_not_used():
     assert {r["val"] for r in pb.net_income_rows(facts)[1].values()} == {100 * M}
 
 
+def _untagged_quarters():
+    """花旗：2025 年报标了归普通股净利（年净利 400、归普通股 380），2026 年的季报不再标。"""
+    f = _bank()
+    f["NetIncomeLoss"]["units"]["USD"] += D(("2025-01-01", "2025-12-31", 400 * M, "2026-02-10"))["units"]["USD"]
+    f["NetIncomeLossAvailableToCommonStockholdersBasic"] = D(("2025-01-01", "2025-12-31", 380 * M, "2026-02-10"))
+    return f
+
+
+def test_untagged_quarters_use_last_years_difference():
+    f = _untagged_quarters()
+    a, q, _ = pb.net_income_rows(f)
+    assert a["2025-12-31"]["val"] == 380 * M
+    assert [q[k]["val"] for k in ("2026-03-31", "2026-06-30", "2026-09-30")] == [95 * M] * 3
+    f["PreferredStockValue"] = _inst(("2026-09-30", 0, "2026-11-05"))      # 已经赎回：不再扣
+    assert pb.net_income_rows(f)[1]["2026-09-30"]["val"] == 100 * M
+
+
+@pytest.mark.parametrize("preferred, want", [
+    ({"2025-12-31": 1e9}, 20 * M), ({"2025-12-31": 1e9, "2026-09-30": 0}, None), ({}, None),
+    ({"2014-12-31": 1e9}, None)])
+def test_preferred_dividends_fall_back_to_the_last_annual_report(preferred, want):
+    def item(annual, quarterly):
+        return {k: {e: {"val": v, "filed": "2026-11-05"} for e, v in d.items()}
+                for k, d in (("annual", annual), ("quarterly", quarterly))} | {"ytd": {}, "breaks": []}
+    q = dict.fromkeys(("2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"), 100 * M)
+    items = {"net_income": item({"2025-12-31": 400 * M}, q),
+             "net_income_common": item({"2025-12-31": 380 * M}, {})}
+    ttm = {"net_income": {"value": 400 * M, "end": "2026-09-30", "quarters": list(q)}}
+    assert ff._preferred_dividends_ttm(items, ttm, preferred) == want
+
+
 @pytest.mark.parametrize("common, want", [(380 * M, 20 * M), (400 * M, None), (450 * M, None),
                                           (100 * M, None), (None, None)])
 def test_preferred_dividends_ttm(common, want):
@@ -454,7 +485,8 @@ def test_preferred_dividends_ttm(common, want):
         return {"annual": {"2025-12-31": {"val": v, "filed": "2026-02-10"}} if v is not None else {},
                 "quarterly": {}, "ytd": {}, "breaks": []}
     ttm = {"net_income": {"value": 400 * M, "end": "2025-12-31", "fiscal": True}}
-    got = ff._preferred_dividends_ttm({"net_income": item(400 * M), "net_income_common": item(common)}, ttm)
+    got = ff._preferred_dividends_ttm({"net_income": item(400 * M), "net_income_common": item(common)}, ttm,
+                                      {"2025-12-31": 1e9})
     assert got == want
 
 

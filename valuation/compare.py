@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vintages import split_hint  # noqa: E402
+from vintages import share_note  # noqa: E402
 
 old = json.load(open(sys.argv[1], encoding="utf-8"))
 new = json.load(open(sys.argv[2], encoding="utf-8"))
@@ -47,7 +47,8 @@ def _shares(v):
     return (v.get("meta") or {}).get("shares") or 0
 
 
-_split = split_hint(_shares(old), _shares(new))
+_split = share_note(_shares(old), _shares(new),
+                    *((x.get("meta") or {}).get("adr_multiple") for x in (old, new)))
 if _split:
     print(f"⚠️  稀释股本 {_shares(old):,.0f}M → {_shares(new):,.0f}M，{_split}：下面所有每股的数"
           "（EPS、目标价、现价）没有折算，不能直接比\n")

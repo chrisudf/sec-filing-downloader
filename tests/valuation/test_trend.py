@@ -73,6 +73,17 @@ def test_split_hint_ignores_ordinary_share_changes():
         assert vintages.split_hint(a, b) is None
 
 
+def test_adr_ratio_change_is_not_called_a_split(tmp_path):
+    """股本已经按 ADR 比例折算过：把 1:1 改正成 1:5，股本少到五分之一，那不是合股。"""
+    assert vintages.share_note(25900, 5180, 1.0, 5.0) == "ADR 折算比例从 1 改成了 5"
+    assert vintages.share_note(25900, 5180, None, 5.0) == "像是 5 合 1，也可能是 ADR 折算比例改过"
+    assert vintages.share_note(100, 1000, None, 1.0) == vintages.share_note(100, 1000) == "像是 1 拆 10"
+    old = val("2026-03-31", 100.0, shares=25900.0, adr_multiple=1.0)
+    new = val("2026-06-30", 500.0, shares=5180.0, adr_multiple=5.0)
+    for out in (compare(tmp_path, old, new), trend(tmp_path, old, new)):
+        assert "ADR 折算比例从 1 改成了 5" in out and "像是" not in out
+
+
 def compare(tmp_path, old, new):
     for n, v in (("o", old), ("n", new)):
         (tmp_path / f"{n}.json").write_text(json.dumps(v), encoding="utf-8")

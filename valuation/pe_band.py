@@ -312,13 +312,24 @@ def net_income_rows(facts, hints=()):
     """净利的 (annual, quarterly, breaks)。发过优先股的公司换成归普通股的净利——稀释 EPS 就是
     这么算的；大银行每年的优先股股息占净利 2%–5%，不扣的话 PE 偏低这么多。"""
     out = flow_rows(facts, NI_TAGS, hints=hints, fill=NI_FILL)
-    if NI_COMMON in facts and any(t in facts for t in PREF_TAGS):
-        for rows, common in zip(out[:2], flow_rows(facts, [NI_COMMON], hints=hints)):
-            for k, r in rows.items():
-                c = common.get(k)
-                # 差得多的不是优先股股息，是两个标签的合并范围不同
-                if c and 0.85 * r["val"] <= c["val"] < r["val"]:
-                    rows[k] = {**r, "val": c["val"]}
+    if NI_COMMON not in facts or not any(t in facts for t in PREF_TAGS):
+        return out
+    com_a, com_q, _ = flow_rows(facts, [NI_COMMON], hints=hints)
+    # 季报里不标归普通股净利的（花旗 2026 年起）：优先股还在的话，按上一份年报的差额平摊到季，
+    # 不然同一条带子前几年扣了、最近几季没扣。fetch_facts._preferred_dividends_ttm 用同一个差额
+    end = max((k for k in com_a if k in out[0]), default="")
+    gap = out[0][end]["val"] - com_a[end]["val"] if end else 0
+    pref = pick(facts, PREF_TAGS, "instant", {"USD"})
+    live = bool(pref) and pref[max(pref)]["val"] > 0 and 0 < gap <= 0.15 * abs(out[0][end]["val"])
+    for rows, common in ((out[0], com_a), (out[1], com_q)):
+        for k, r in rows.items():
+            c = common.get(k)
+            # 差得多的不是优先股股息，是两个标签的合并范围不同
+            if c and 0.85 * r["val"] <= c["val"] < r["val"]:
+                rows[k] = {**r, "val": c["val"]}
+            elif (not c and live and rows is out[1] and k > end and gap / 4 < 0.15 * r["val"]
+                  and (date.fromisoformat(k) - date.fromisoformat(end)).days <= 400):
+                rows[k] = {**r, "val": r["val"] - gap / 4}
     return out
 
 
@@ -1646,7 +1657,8 @@ def compute_ptbv_band(ticker, email, years=5, inputs=None):
         elif how == "late":
             late.append(e)
         known = max(x for x in (v["first_filed"], gwv.get("first_filed") or "",
-                                itv.get("first_filed") or "", s_["first_filed"]) if x)
+                                itv.get("first_filed") or "", pfv.get("first_filed") or "",
+                                s_["first_filed"]) if x)
         pts.append({"period_end": e, "known_from": known,
                     "tbv_ps": tbv / spin_factor(e, v, spins, span=0) / (s_["val"] / ads)})
     pts.sort(key=lambda p: p["known_from"])

@@ -658,14 +658,18 @@ def hist_fcf_margins(facts):
 PE_OPM_FLOOR = 0.02      # 营业利润率、FCF 率低于 2% 视为近零，PE 腿、DCF 腿不进综合
 
 
-def steady_thin_margin(margins, years=5, floor=PE_OPM_FLOOR):
+def steady_thin_margin(margins, latest, years=5, floor=PE_OPM_FLOOR):
     """天生薄利、但年年稳定为正的公司（药品分销、超市）自己的界线 -> 小数，或 None（按 2% 判）。
 
     2% 是给「接近不赚钱」的公司设的。麦克森营业利润率十年都在 1.5% 上下，每股盈利 30 多美元，
     照 2% 判就成了「没有定价意义」。近 5 个财年都为正、最差一年不低于中位数的一半，才算稳定；
-    界线取中位数的一半。只看申报的历史，不看情景假设——判断层改假设不能把腿投票回来。"""
-    m = [v for _, v in margins][-years:]
-    if len(m) < 4 or min(m) <= 0:
+    界线取中位数的一半。只看申报的历史，不看情景假设——判断层改假设不能把腿投票回来。
+    latest = 最近一个财年末：那年已经不报这个数的（伯克希尔的营业利润停在 2012 年）不算。"""
+    last = margins[-years:]
+    if len(last) < 4 or last[-1][0] != latest or int(latest[:4]) - int(last[0][0][:4]) > years:
+        return None
+    m = [v for _, v in last]
+    if min(m) <= 0:
         return None
     med = sorted(m)[len(m) // 2]
     if min(m) < med / 2 or med / 2 >= floor:
@@ -1562,7 +1566,7 @@ if MODE == "financials":
                   # 分母与口径都要可见：报告/verify 要用同一个数，读者也要能看出
                   # 这次是时点股数还是退回了加权稀释
                   tbv_shares=tbv_shares, tbv_shares_basis=tbv_shares_basis,
-                  preferred_equity=round(pref_eq / 1e6), preferred_dividends=round(pref_div, 1),
+                  preferred_equity=round(pref_eq / 1e6), preferred_dividends=round(pref_div, 6),
                   ptbv_nm=tbv_nm, judge=cfg.get("judge"),
                   adr_multiple=cfg.get("adr_multiple", 1.0),
                   currency=cfg.get("currency", "USD"), vintage=VINTAGE,
@@ -1669,6 +1673,10 @@ if MODE == "financials":
         out["warnings_global"].append(
             ["yellow", f"净利里有 {pref_div:,.0f}M 不归普通股，但 XBRL 没单独标优先股金额：有形账面值可能没扣优先股，"
                        "P/TBV 法会偏高，请对照资产负债表"])
+    if pref_eq > 0.01 * eq_val and not pref_div:
+        out["warnings_global"].append(
+            ["yellow", f"权益里有 {pref_eq / 1e6:,.0f}M 优先股，但 XBRL 里取不到优先股股息：每股盈利没有扣，"
+                       "PE 法会偏高，请对照利润表的「归普通股股东净利」"])
     if tbv_shares_basis != "instant":
         _last = max(facts.get("shares_outstanding_instant") or {}, default=None)
         out["warnings_global"].append(
@@ -1776,8 +1784,11 @@ else:
 _hold_ps = _HOLD / cfg["shares"]
 # 天生薄利的公司用自己的历史定界线（没有就是 None，照 2% 判）
 _hist_fcf = hist_fcf_margins(facts)
-_opm_floor = steady_thin_margin(hist_op_margins(facts))
-_fcf_floor = steady_thin_margin(_hist_fcf)
+_fy_last = max(facts.get("revenue_annual") or {}, default="")
+_opm_floor = steady_thin_margin(hist_op_margins(facts), _fy_last)
+_fcf_floor = steady_thin_margin(_hist_fcf, _fy_last)
+# 优先股股息：每股盈利是归普通股的，历史 PE 带也是（ORCL 2026 年发了优先股）
+_pref_div = (facts.get("preferred_dividends_ttm") or 0) / 1e6
 # 覆盖营收基准时经营现金流也按同一比例换算（和 fcf_base 一样），否则备用倍数的分子分母差一截
 _cfo_base = (ttm_m["cfo"] / rev0_reported * rev0) if rev0_reported else ttm_m["cfo"]
 
@@ -1790,7 +1801,8 @@ out = dict(
     # PE 的产生方式与目标价水平，锚前(≤v2)/锚后(v3) 样本不可直接对比或混聚。
     # v4（2026-09-06）：服务器前置注入十年 FCF 锚表、OI&E 组件+税前−营业利润残差行、
     # 期后 filing 索引——终值 margins 与 other_income 的锚来源改变，隔离理由同 v3
-    # v5（2026-12-26）：天生薄利的公司不再按 2% 一刀切剔腿；SOTP 腿算出负数时退出综合
+    # v5（2026-12-26）：天生薄利的公司不再按 2% 一刀切剔腿；SOTP 腿算出负数时退出综合；
+    # 每股盈利扣优先股股息
     semantics_version=5,
     config_semantics_version=cfg.get("semantics_version", 1),
     # 只记录可能参与综合的腿：SOTP 降级为参考项时 W_SOTP 惰性——记进去会让
@@ -1806,8 +1818,9 @@ out = dict(
               # 哪家模型给的假设：换模型的差别不能读成基本面变化（compare / trend 用）
               judge=cfg.get("judge"),
               # PE 腿参与综合的营业利润率下限：工作簿的综合价公式用同一个数
+              preferred_dividends=round(_pref_div, 6),
               pe_opm_floor=round(PE_OPM_FLOOR if _opm_floor is None else _opm_floor, 5)),
-    ttm=ttm_m, adj_ni=cfg["adj_ni"], adj_eps=round(cfg["adj_ni"] / cfg["shares"], 2),
+    ttm=ttm_m, adj_ni=cfg["adj_ni"], adj_eps=round((cfg["adj_ni"] - _pref_div) / cfg["shares"], 2),
     # 未取整的营收基准（$M）。Excel 的公式从它起算：用取整到百万的 ttm.revenue 的话，股价高、营收小
     # 的公司（几百美元 / 一两亿营收）每股差出容差，任务在最后的复核一步失败
     rev0_musd=rev0,
@@ -1828,7 +1841,7 @@ for name, s in cfg["scenarios"].items():
     rev1 = rev0 * (1 + s["g"])
     op1 = rev1 * s["opm"]
     ni1 = (op1 + cfg["other_income"]) * (1 - s["tax"])
-    eps1 = _eps1_raw[name] = ni1 / cfg["fwd_shares"]
+    eps1 = _eps1_raw[name] = (ni1 - _pref_div) / cfg["fwd_shares"]
     pe_target = eps1 * s["pe"]
     # dcf_ps / dcf_eq 是**经营**口径（不含战略持股），只喂护栏；进综合与报告的是
     # dcf_leg = 经营 + 持股（0033）
