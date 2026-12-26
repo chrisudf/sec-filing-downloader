@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from datetime import datetime, timezone
@@ -38,6 +39,9 @@ import httpx
 from app.core import tls
 from app.core.common import bounded_lock
 from app.mobile import limit as mobile_limit
+from app.mobile import store
+
+log = logging.getLogger("mobile_quotes")
 
 URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 PARAMS = {"range": "1d", "interval": "1m", "includePrePost": "true"}
@@ -60,14 +64,16 @@ _good_at: dict[str, float] = {}                 # 代码 -> _cache 里那份价�
 _locks: dict[str, asyncio.Lock] = {}
 # 代码 -> (过期时间, 昨收, 这个昨收是对哪个交易日说的)
 _prev: dict[str, tuple[float, float, int]] = {}
-# 代码 -> 最近一次拆股 / 合股。这个进程里见过的都留着：价值区是不是拆股前填的要靠它判断
-_splits: dict[str, dict] = {}
+# 代码 -> 最近一次拆股 / 合股。见过的都留着（也存进用户库，重启后读回来）：价值区是不是拆股前填的
+# 要靠它判断，而日线只给最近 5 天。None = 还没从库里读
+_splits: dict[str, dict] | None = None
 
 
 def reset() -> None:
+    global _splits
     _cache.clear()
     _good_at.clear()
-    _splits.clear()
+    _splits = None
     _locks.clear()
     _prev.clear()
 
@@ -148,9 +154,31 @@ def _since(day: str, now: float) -> float:
     return now - datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp()
 
 
+def _all_splits() -> dict[str, dict]:
+    global _splits
+    if _splits is None:
+        try:
+            _splits = store.get_splits()
+        except Exception:  # noqa: BLE001 —— 读不了库不能拖垮报价
+            log.exception("读拆股记录失败")
+            return {}
+    return _splits
+
+
 def known_split(ticker: str) -> dict | None:
-    """这个进程取报价时见过的最近一次拆股；不联网。"""
-    return _splits.get(ticker)
+    """取报价时见过的最近一次拆股；不联网。"""
+    return _all_splits().get(ticker)
+
+
+def _remember_split(ticker: str, split: dict) -> None:
+    known = _all_splits()
+    if known.get(ticker) == split:
+        return
+    known[ticker] = split
+    try:
+        store.save_split(ticker, split["day"], split["ratio"])
+    except Exception:  # noqa: BLE001
+        log.exception("存 %s 的拆股失败", ticker)
 
 
 def parse(payload: dict, now: float, prev_close: float | None = None) -> dict | None:
@@ -224,15 +252,13 @@ async def _fetch(client: httpx.AsyncClient, ticker: str) -> dict | None:
         prev = prev_close_from_daily(daily, reg_time) if daily else None
         split = split_from_daily(daily) if daily else None
         if split:
-            if len(_splits) >= MAX_CACHE:
-                _splits.clear()
-            _splits[ticker] = split
+            await asyncio.to_thread(_remember_split, ticker, split)
         if prev:
             if len(_prev) >= MAX_CACHE:
                 _prev.clear()
             _prev[ticker] = (now + PREV_TTL, prev, day)
     quote = parse(intraday, now, prev)
-    split = _splits.get(ticker)
+    split = known_split(ticker)
     if quote and split and _since(split["day"], now) < SPLIT_DAYS * 86400:
         quote["split"] = split
     return quote

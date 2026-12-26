@@ -217,6 +217,12 @@ CREATE TABLE IF NOT EXISTS alert_outbox (
     text    TEXT NOT NULL,
     created REAL NOT NULL
 );
+-- 取报价时见过的最近一次拆股 / 合股：价值区是不是拆股前填的要靠它判断，服务重启不能忘
+CREATE TABLE IF NOT EXISTS splits (
+    ticker TEXT PRIMARY KEY,
+    day    TEXT NOT NULL,           -- 生效日（交易所当地）
+    ratio  REAL NOT NULL            -- 1 股变成几股
+);
 """
 
 PREF_KEYS = ("state", "filing", "insider", "calendar", "zone_live", "brief")
@@ -1702,6 +1708,18 @@ def save_push_state(uid: int, *, cursor: str, snapshot: dict[str, dict] | None, 
             con.executemany(
                 "INSERT INTO push_snapshot (user_id, ticker, state, zone_where) VALUES (?, ?, ?, ?)",
                 [(uid, t, v.get("state"), v.get("where")) for t, v in snapshot.items()])
+
+
+def save_split(ticker: str, day: str, ratio: float, *, path: Path | None = None) -> None:
+    with connect(path) as con:
+        con.execute("INSERT INTO splits (ticker, day, ratio) VALUES (?, ?, ?) ON CONFLICT (ticker) "
+                    "DO UPDATE SET day = excluded.day, ratio = excluded.ratio", (ticker, day, ratio))
+
+
+def get_splits(*, path: Path | None = None) -> dict[str, dict]:
+    with connect(path) as con:
+        return {r["ticker"]: {"day": r["day"], "ratio": r["ratio"]}
+                for r in con.execute("SELECT ticker, day, ratio FROM splits")}
 
 
 def add_tickets(tickets: list[tuple[str, str]], sent: float, *, path: Path | None = None) -> None:

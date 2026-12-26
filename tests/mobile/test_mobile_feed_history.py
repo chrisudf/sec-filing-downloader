@@ -374,3 +374,18 @@ def test_next_quarter_date_on_the_day_itself_is_not_a_reschedule(hist):
 def test_small_insider_amounts_are_not_zero_million():
     assert [context.usd_short(v) for v in (900, 25100, 999_400, 999_600, 2.5e6, 1.25e9)] == [
         "$900", "$25K", "$999K", "$1.0M", "$2.5M", "$1.25B"]
+
+
+def test_split_note_is_dated_from_the_split_on(hist):
+    """拆股前的几份扫描，价和价值区对得上，不该冒出「请重新设」。"""
+    from app.mobile import quotes, store
+    client, login, sdir = hist
+    h = login("alice")
+    client.put("/api/m/me/zones/AAA", json={"lo": 90, "hi": 100}, headers=h)
+    with store.connect() as con:
+        con.execute("UPDATE zones SET updated = '2026-11-01'")
+    quotes._remember_split("AAA", {"day": "2026-11-30", "ratio": 10.0})
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, prev="LEFT_ZONE", earnings=None)], "close", D27_CLOSE)
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 9.5, prev="LEFT_ZONE", earnings=None)], "close", D30_CLOSE)
+    got = [i for i in _feed(client, h, days=14)["items"] if i["kind"] == "floor"]
+    assert [i["ts"] for i in got] == [_ts(D30_CLOSE)] and got[0]["title"].endswith("请重新设")

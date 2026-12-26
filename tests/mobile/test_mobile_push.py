@@ -754,7 +754,8 @@ def test_newly_added_ticker_does_not_replay_old_filings(phone):
     client.put("/api/m/me/watchlist", json={"tickers": ["AAA"]}, headers=h)
     _quiet(sdir, DAY3.replace("16:00", "17:00"), _row("AAA", "UPTREND", 110.0), _row("CCC", "UPTREND", 20.0))
     _tick(expo)
-    assert {e for e in store.get_push_state(1)["seen"] if e.startswith(push.KNOWN)} == {"ticker:AAA"}
+    assert {e for e in store.get_push_state(1)["seen"] if e.startswith("ticker:")} == {
+        "ticker:8k:AAA", "ticker:insider:AAA"}
 
 
 def test_existing_users_without_marks_still_get_filings(phone):
@@ -790,3 +791,50 @@ def test_zone_from_before_a_split_is_not_compared(phone):
     assert row["zone"]["split"] == "拆股 10:1 @ 2026-11-30"
     (i,) = [i for i in client.get("/api/m/feed", headers=h).json()["items"] if i["kind"] == "floor"]
     assert i["title"] == "价值区是拆股前填的（拆股 10:1 @ 2026-11-30），请重新设"
+
+
+def test_ticker_not_looked_up_yet_is_not_marked_as_known(phone):
+    """第一次没轮到查（null）、或者没查成：等真查到那天，里面的旧申报和旧买入仍然只记不推。"""
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAA", "CCC"]}, headers=h)
+    a = _row("AAA", "UPTREND", 110.0)
+    _quiet(sdir, DAY2, a, _row("CCC", "UPTREND", 20.0, **{"8k": None}, insider=None))
+    _tick(expo)
+    old = {"8k": {"events": [{**FILING["8k"]["events"][0], "filed": "2026-11-27"}]}}
+    _quiet(sdir, DAY3, a, _row("CCC", "UPTREND", 20.0, **old, insider={"error": "ReadTimeout"}))
+    assert _tick(expo) == 0
+    _quiet(sdir, _day("2026-12-03"), a, _row("CCC", "UPTREND", 20.0, **old, **INSIDER))
+    assert _tick(expo) == 0
+    assert {"ticker:8k:CCC", "ticker:insider:CCC"} <= store.get_push_state(1)["seen"]
+
+
+def _split_zone(client, h):
+    client.put("/api/m/me/zones/BBB", json={"lo": 90, "hi": 100}, headers=h)
+    with store.connect() as con:
+        con.execute("UPDATE zones SET updated = '2026-11-01'")
+
+
+def test_split_does_not_look_like_a_state_change(phone):
+    """昨天在价值区里，今天拆股：标签没了是因为价值区作废，不是行情变化。重启后也一样。"""
+    from app.mobile import quotes
+    client, h, sdir, expo = phone
+    _split_zone(client, h)
+    a = _row("AAA", "UPTREND", 110.0)
+    _quiet(sdir, DAY2, a, _row("BBB", "PULLBACK", 95.0, prev="PULLBACK"))
+    _tick(expo)
+    assert store.get_push_state(1)["snapshot"]["BBB"] == {"state": "LEFT_ZONE", "where": "in"}
+    n = len(expo.sent)
+    quotes._remember_split("BBB", {"day": DAY3[:10], "ratio": 10.0})
+    _quiet(sdir, DAY3, a, _row("BBB", "PULLBACK", 9.5, prev="PULLBACK"))
+    assert _tick(expo) == 0 and store.get_push_state(1)["snapshot"]["BBB"] == {"state": "PULLBACK", "where": None}
+    quotes.reset()                                      # 服务重启：从库里读回来
+    _quiet(sdir, _day("2026-12-14"), a, _row("BBB", "PULLBACK", 9.6, prev="PULLBACK"))
+    assert _tick(expo) == 0 and len(expo.sent) == n
+    (i,) = [i for i in client.get("/api/m/feed", headers=h).json()["items"] if i["kind"] == "floor"]
+    assert i["title"].endswith("请重新设")
+
+
+def test_far_below_the_floor_asks_to_check_for_a_split(phone):
+    client, h, sdir, expo = phone
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 11.0))
+    assert _tick(expo) == 1 and expo.sent[-1]["body"] == "跌破价值区下沿" + push.FAR_NOTE

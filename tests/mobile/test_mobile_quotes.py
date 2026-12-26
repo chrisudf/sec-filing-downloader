@@ -26,7 +26,8 @@ def _chart(price=151.72, prev=156.42, reg_time=CLOSE, bars=(), periods=True):
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch, tmp_path):
+    monkeypatch.setenv("MOBILE_DB", str(tmp_path / "quotes.db"))      # 见过的拆股会存进库
     mq.reset()
     yield
     mq.reset()
@@ -317,5 +318,7 @@ def test_quote_carries_a_recent_split(monkeypatch):
     q = asyncio.run(mq._fetch(FakeClient(_chart(reg_time=OPEN + 30), DAILY), "AAA"))
     assert "split" not in q                             # 过了一周就不用再带
     assert "split" not in asyncio.run(mq._fetch(FakeClient(_chart(), DAILY), "BBB"))
+    mq.reset()                                          # 重启、日线里也早没有了：还记得
+    assert mq.known_split("AAA") == {"day": "2026-12-03", "ratio": 10.0}
     for bad in ({}, {"chart": {"result": [{"meta": {}, "events": {"splits": {}}}]}}, _with_split(DAILY, OPEN, 1, 0)):
         assert mq.split_from_daily(bad) is None

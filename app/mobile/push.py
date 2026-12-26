@@ -57,7 +57,7 @@ from app.mobile import fcm
 from app.mobile import store
 from app.mobile.context import (Ctx, Shared, feed_items, insider_count_key, insider_keys,
                                 snapshot_row)
-from app.mobile.view import RIGHT_SIDE, ZONE_STATES
+from app.mobile.view import RIGHT_SIDE, ZONE_STATES, base_state
 from app.services import ticker_card_service as tc
 
 log = logging.getLogger("mobile_push")
@@ -136,11 +136,17 @@ def _held(scan: dict) -> set[str]:
     return symbols("extra_results") - symbols("results")
 
 
-KNOWN = "ticker:"       # seen 里的一种记号：这只票的申报和内部人已经记过一次现状
+# 一次扫描就从区内 / 上方掉到下沿的一半以下：多半是拆股了而这边还不知道（没人取过它的报价）
+FAR = 1.8
+FAR_NOTE = "（离得很远，先核对是不是拆股）"
+
+# seen 里的两种记号：这只票的申报 / 内部人买入已经记过一次现状。分开记：两样是分开查的，
+# 查到了申报、没查成内部人的，下次查到的内部人买入里还是旧事
+KNOWN = {"8k": "ticker:8k:", "insider": "ticker:insider:"}
 
 
-def _known(st: dict) -> set[str]:
-    marks = {e[len(KNOWN):] for e in st["seen"] if e.startswith(KNOWN)}
+def _known(st: dict, key: str) -> set[str]:
+    marks = {e[len(KNOWN[key]):] for e in st["seen"] if e.startswith(KNOWN[key])}
     # 一个记号都没有 = 加这个记号（2026-12）之前就在用的人：快照里有的都算记过
     return marks or set(st["snapshot"])
 
@@ -165,13 +171,19 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
     except ValueError:
         return None
     label = tc.STATE_LABEL.get
-    held, known_tickers = _held(ctx.scan), _known(st)
+    held, known_tickers = _held(ctx.scan), {k: _known(st, k) for k in KNOWN}
 
     events: list[dict] = []
-    # 申报没取到的那次不算记过现状：下一次取到时里面还是旧事
-    ready = {t for t in ctx.tickers if t in ctx.results and t not in held
-             and not (ctx.results[t].get("8k") or {}).get("error")}
-    seen: set[str] = {KNOWN + t for t in ready | known_tickers if t in ctx.tickers}
+
+    def checked(t: str, key: str) -> bool:
+        """这次真查过吗。没查（null）、没查成（error）的不算记过现状：下一次查到时里面还是旧事。"""
+        r = ctx.results.get(t)
+        if r is None or t in held or (key in r and r[key] is None):
+            return False
+        return not (r.get(key) or {}).get("error")
+
+    seen: set[str] = {mark + t for key, mark in KNOWN.items() for t in ctx.tickers
+                      if t in known_tickers[key] or checked(t, key)}
     stopped: set[str] = set()
 
     def push(category, ticker, title, tier):
@@ -182,7 +194,6 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
         kind, known = i["kind"], i["id"] in st["seen"]
         if i["ticker"] in held:
             continue
-        fresh_ticker = i["ticker"] not in known_tickers
         if kind == "stop":
             stopped.add(i["ticker"])
             seen.add(i["id"])
@@ -190,7 +201,7 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
                 push("state", i["ticker"], "收盘跌破 20 日线，右侧状态结束", "urgent")
         elif kind == "filing":
             seen.add(i["id"])
-            old = fresh_ticker and (i["date"] or "") < today.isoformat()
+            old = i["ticker"] not in known_tickers["8k"] and (i["date"] or "") < today.isoformat()
             if not known and not old and i["tier"] in ("urgent", "important"):
                 push("filing", i["ticker"], i["title"], i["tier"])
         elif kind == "insider":
@@ -199,7 +210,8 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
             # 一笔都没用新编号记过、但旧编号报过：升级后的第一轮，只记不推
             upgraded = (not any(k in st["seen"] for k in keys)
                         and insider_count_key(ctx, i["ticker"]) in st["seen"])
-            if not upgraded and not fresh_ticker and any(k not in st["seen"] for k in keys):
+            if (not upgraded and i["ticker"] in known_tickers["insider"]
+                    and any(k not in st["seen"] for k in keys)):
                 push("insider", i["ticker"], i["title"], i["tier"])
         elif kind in ("earnings", "exdiv"):
             try:
@@ -216,7 +228,8 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
         snapshot = {}
         for t in ctx.tickers:
             was = st["snapshot"].get(t)
-            now = snapshot_row(ctx.row(t)) if t in ctx.results and t not in held else None
+            row = ctx.row(t) if t in ctx.results and t not in held else None
+            now = snapshot_row(row) if row else None
             if now is None:             # 这次没有它的数：留着上一次的，下次还能接着比
                 if was:
                     snapshot[t] = was
@@ -224,6 +237,8 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
             snapshot[t] = now
             if not was:                 # 新加进名单的票：只记，不报
                 continue
+            if (row["zone"] or {}).get("split"):     # 价值区作废了：上一次的状态也去掉价值区标签再比
+                was = {"state": base_state(was["state"]), "where": None}
             changed = bool(was["state"] and now["state"] and was["state"] != now["state"])
             if changed and t not in stopped:
                 push("state", t, f"{label(was['state'], was['state'])} → "
@@ -231,13 +246,15 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
                      "important" if now["state"] in ZONE_STATES + RIGHT_SIDE else "headline")
             # 位置变化只在「上一次也有价值区」时才算：区间是刚填 / 刚改的不算行情变化
             if now["where"] == "below" and was["where"] in ("above", "in"):
-                push("state", t, "跌破价值区下沿", "important")
+                far = row["close"] * FAR <= row["zone"]["lo"]
+                push("state", t, "跌破价值区下沿" + (FAR_NOTE if far else ""), "important")
             elif now["where"] == "in" and was["where"] == "above" and not changed:
                 push("state", t, "进入价值区", "important")
 
     events.sort(key=lambda e: TIER_ORDER.get(e["tier"], 3))
     return {"cursor": key, "events": events, "snapshot": snapshot, "seen": seen,
-            "forget": {KNOWN + t for t in known_tickers if t not in ctx.tickers}}
+            "forget": {mark + t for key, mark in KNOWN.items()
+                       for t in known_tickers[key] if t not in ctx.tickers}}
 
 
 def digest(events: list[dict], scan: dict) -> dict:

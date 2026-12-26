@@ -302,14 +302,14 @@ class Ctx:
         return {**z, "split": split[1]} if split and before_split(z, split[0]) else z
 
     def _split(self, ticker: str) -> tuple[str, str] | None:
-        """(哪天, 怎么说)：这只票最近一次拆股 / 合股。scanner 只检查有默认区间的票，
-        其余的靠取报价时顺便看到的那份。"""
+        """(哪天, 怎么说)：到这份扫描那天为止，这只票最近一次拆股 / 合股。scanner 只检查有默认区间
+        的票，其余的靠取报价时顺便看到的那份。扫描那天还没拆的不算：那时的价和价值区对得上。"""
         found = []
         m = SPLIT_RE.search((self.results.get(ticker) or {}).get("zone_invalid") or "")
         if m:
             found.append((m.group(1), m.group(0)))
         s = mobile_quotes.known_split(ticker)
-        if s:
+        if s and s["day"] <= ((self.scan or {}).get("generated_et") or "")[:10]:
             found.append((s["day"], f"{mobile_quotes.split_label(s)} @ {s['day']}"))
         return max(found) if found else None
 
