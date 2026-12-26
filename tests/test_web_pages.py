@@ -222,6 +222,61 @@ def test_lookup_failure_is_not_called_not_found():
     assert r == "查询失败（HTTP 500）"
 
 
+def test_an_earlier_report_offers_a_fresh_run():
+    r = run("""
+      const sent = [];
+      const h = open("index.html", async (u, o) => {
+        if (u === "/api/valuation") { sent.push(JSON.parse(o.body)); return reply(sent.length > 1 ? { detail: "停" } : { job_id: "j", earlier: "09:05" }, sent.length > 1 ? 429 : 200); }
+        if (u.endsWith("/result")) return { ...reply({}), blob: async () => ({}) };
+        return u.endsWith("/j") ? reply({ status: "done", summary: { base: { blend: 5, upside: 0.1 } } }) : reply({}, 404);
+      }, { URL: { createObjectURL: () => "", revokeObjectURL() {} } });
+      h.ctx.document.createElement("a").constructor.prototype.click = () => {};
+      h.get("ticker").value = "MSFT"; await h.get("valBtn").fire("click");
+      for (let i = 0; i < 100 && h.get("valBtn").disabled; i++) await sleep(5);
+      const text = h.get("valStatus").textContent, btn = h.get("valStatus").children.at(-1);
+      await btn.fire("click"); await sleep(20);
+      out([text, sent]);""")
+    assert "今天 09:05 跑好的那一份" in r[0] and "重新跑" in r[0]
+    assert r[1] == [{"ticker": "MSFT"}, {"ticker": "MSFT", "again": True}]
+
+
+def test_every_model_source_can_be_picked_on_the_page():
+    """服务端加了一家，弹窗的下拉框和名字也要跟上。"""
+    from app.services import judge_settings as js
+    page = (Path(__file__).parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+    names = page.split("const PROVIDER_NAME = {")[1].split("}")[0]
+    for p in js.MODELS:
+        assert f'<option value="{p}">' in page and f"{p}: " in names, p
+
+
+def test_online_visitors_bring_their_own_key():
+    """线上：没填 key 先弹设置；填了只存在浏览器里、跑估值时带上；默认不长期保存；本机不带这些字段。"""
+    r = run("""
+      const store = () => { const m = {}; return { m, getItem: (k) => m[k] ?? null, setItem: (k, v) => { m[k] = v; }, removeItem: (k) => { delete m[k]; } }; };
+      const tab = store(), device = store(), sent = [], calls = [];
+      const h = open("index.html", async (u, o = {}) => {
+        if (u === "/api/valuation") { sent.push(JSON.parse(o.body)); return reply({ detail: "停" }, 429); }
+        if (u.includes("/settings")) calls.push((o.method || "GET") + u.split("/settings")[1]);
+        return u.endsWith("/settings") ? reply({ online: true, locked: false, models: { anthropic: ["m1"], openai: ["o1"] } }) : reply({}, 404);
+      }, { sessionStorage: tab, localStorage: device });
+      await sleep(5);
+      const label = () => h.get("judgeNow").textContent, out_ = [label()];
+      h.get("ticker").value = "MSFT"; await h.get("valBtn").fire("click");
+      out_.push(sent.length, h.get("valStatus").textContent);
+      const save = async (key) => { h.get("judgeKey").value = key; await h.get("judgeForm").fire("submit"); await sleep(5); };
+      await save("bad key"); out_.push(h.get("judgeStatus").textContent);
+      await save(key); out_.push(label(), Object.keys(tab.m).length, Object.keys(device.m).length);
+      await h.get("valBtn").fire("click"); await sleep(5);
+      h.get("judgeRemember").checked = true; await save("");
+      out_.push(sent, Object.keys(tab.m).length, Object.keys(device.m).length, calls);
+      out(out_);""", key="k" * 30)
+    assert r[0] == "Claude API · m1（要填你自己的 key）"
+    assert r[1] == 0 and "先填你自己的 API key" in r[2] and "格式不对" in r[3]
+    assert r[4:7] == ["Claude API · m1", 1, 0]
+    assert r[7] == [{"ticker": "MSFT", "provider": "anthropic", "model": "m1", "api_key": "k" * 30}]
+    assert r[8:10] == [0, 1] and r[10] == ["GET"]           # 保存不经过服务器
+
+
 @pytest.mark.parametrize("cap,back", [(10, 1), (60, 3)])
 def test_default_range_fits_the_download_limit(cap, back):
     """线上一次最多 10 份：默认从三年前起，COST 有 16 份，点了必定失败。"""

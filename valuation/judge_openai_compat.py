@@ -16,14 +16,20 @@
     export OPENAI_API_KEY=...                 # 或 JUDGE_API_KEY
     export JUDGE_MODEL=gpt-6.2-sol            # 必须设
 
-    # 或任何 OpenAI 兼容端点（DeepSeek / Qwen / Kimi / GLM ...）
-    export JUDGE_PROVIDER=openai-compat
-    export JUDGE_BASE_URL=https://api.deepseek.com/v1
-    export JUDGE_API_KEY=sk-...
-    export JUDGE_MODEL=deepseek-chat
+    # Gemini / DeepSeek（各自的 OpenAI 兼容接口，地址是固定的）
+    export JUDGE_PROVIDER=gemini              # 或 deepseek
+    export GEMINI_API_KEY=...                 # 或 DEEPSEEK_API_KEY
+    export JUDGE_MODEL=gemini-4-neon          # 必须设
 
-两把 key 可以同时放在 .env 里，靠 JUDGE_PROVIDER 选用哪把。其余可选变量：
-JUDGE_EFFORT（思考力度，不设用模型默认）、JUDGE_MAX_TOKENS（回答上限，含思考，默认 32000，兼容端点 16000）、
+    # 或任何别的 OpenAI 兼容端点（Qwen / Kimi / GLM ...）
+    export JUDGE_PROVIDER=openai-compat
+    export JUDGE_BASE_URL=https://api.example.com/v1
+    export JUDGE_API_KEY=sk-...
+    export JUDGE_MODEL=...
+
+几把 key 可以同时放在 .env 里，靠 JUDGE_PROVIDER 选用哪把。其余可选变量：
+JUDGE_EFFORT（思考力度，不设用模型默认）、JUDGE_MAX_TOKENS（回答上限，含思考，默认 32000，兼容端点 16000；
+Gemini、DeepSeek 不设就不传，用它们自己的默认 64K）、
 JUDGE_TIMEOUT（秒，默认 540）、JUDGE_USAGE_LOG（每次调用把模型名和 token 数追加进这个 jsonl）。
 
 schema 校验与重试在 valuation_service 里对所有 provider 通用，这里只负责一问一答。
@@ -36,7 +42,11 @@ import time
 import httpx
 
 PROVIDER = os.environ.get("JUDGE_PROVIDER", "").strip().lower() or "anthropic"
-_KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+_KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
+            "gemini": "GEMINI_API_KEY", "deepseek": "DEEPSEEK_API_KEY"}
+_BASE = {"openai": "https://api.openai.com/v1",
+         "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+         "deepseek": "https://api.deepseek.com"}
 # 先认这一家自己的变量：JUDGE_API_KEY 里可能留着另一家的 key，不能发错地方
 API_KEY = (os.environ.get(_KEY_ENV.get(PROVIDER, ""), "").strip()
            or os.environ.get("JUDGE_API_KEY", "").strip())
@@ -44,22 +54,22 @@ MODEL = (os.environ.get("JUDGE_MODEL", "").strip()
          or ("claude-opus-5-6" if PROVIDER == "anthropic" else ""))
 EFFORT = os.environ.get("JUDGE_EFFORT", "").strip().lower()
 TIMEOUT = float(os.environ.get("JUDGE_TIMEOUT", "540"))
-# 兼容端点的输出上限普遍低一些，超过就回 400，所以默认值保守
+# 兼容端点的输出上限普遍低一些，超过就回 400，所以默认值保守。0 = 不传：Gemini 的文档没写它认哪个参数
 MAX_TOKENS = int(os.environ.get("JUDGE_MAX_TOKENS")
-                 or ("16000" if PROVIDER == "openai-compat" else "32000"))
+                 or {"openai-compat": "16000", "gemini": "0", "deepseek": "0"}.get(PROVIDER, "32000"))
 
 
 def check_config() -> None:
-    if PROVIDER not in ("anthropic", "openai", "openai-compat"):
+    if PROVIDER not in (*_KEY_ENV, "openai-compat"):
         raise SystemExit(f"不认识的 JUDGE_PROVIDER {PROVIDER!r}，"
-                         "只能是 anthropic / openai / openai-compat")
+                         "只能是 " + " / ".join((*_KEY_ENV, "openai-compat")))
     if not API_KEY:
         extra = f" 或 {_KEY_ENV[PROVIDER]}" if PROVIDER in _KEY_ENV else ""
         raise SystemExit(f"缺少 JUDGE_API_KEY{extra} 环境变量")
     if not MODEL:
         raise SystemExit(f"{PROVIDER} 要设模型名（JUDGE_MODEL）")
     if PROVIDER == "openai-compat" and not os.environ.get("JUDGE_BASE_URL", "").strip():
-        raise SystemExit("openai-compat 模式需要 JUDGE_BASE_URL（如 https://api.deepseek.com/v1）")
+        raise SystemExit("openai-compat 模式需要 JUDGE_BASE_URL（如 https://api.example.com/v1）")
 
 
 def _log_usage(model: str, tokens_in, tokens_out) -> None:
@@ -99,11 +109,12 @@ def call_anthropic(prompt: str) -> str:
 
 
 def call_openai(prompt: str) -> str:
-    base = (os.environ.get("JUDGE_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
+    base = (os.environ.get("JUDGE_BASE_URL", "").strip() or _BASE[PROVIDER]).rstrip("/")
     # OpenAI 自己的新模型只认 max_completion_tokens；兼容端点大多只认老的 max_tokens
     limit = "max_completion_tokens" if PROVIDER == "openai" else "max_tokens"
-    body = {"model": MODEL, limit: MAX_TOKENS,
-            "messages": [{"role": "user", "content": prompt}]}
+    body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}]}
+    if MAX_TOKENS:
+        body[limit] = MAX_TOKENS
     if EFFORT:
         body["reasoning_effort"] = EFFORT
     resp = httpx.post(
@@ -119,7 +130,9 @@ def call_openai(prompt: str) -> str:
     if choice["message"].get("refusal"):
         raise SystemExit("判断层请求被模型拒绝")
     if choice.get("finish_reason") == "length":
-        raise SystemExit(f"模型的回答被截断（JUDGE_MAX_TOKENS={MAX_TOKENS} 不够）")
+        raise SystemExit(f"模型的回答被截断（JUDGE_MAX_TOKENS={MAX_TOKENS or '模型默认'} 不够）")
+    if choice.get("finish_reason") in ("content_filter", "insufficient_system_resource", "aborted"):
+        raise SystemExit(f"模型没有答完（{choice['finish_reason']}），过一会儿再试或换个模型")
     return choice["message"].get("content") or ""
 
 

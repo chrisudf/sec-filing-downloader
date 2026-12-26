@@ -24,10 +24,10 @@ from pathlib import Path
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.core import edgar
-from app.services import judge_settings, postperiod_service
+from app.services import judge_settings, postperiod_service, valuation_online
 from app.services.adr_cover import cover_text, parse_ads_ratio
 from app.services.valuation_adr import (
     _ADR_RATIO_MAX,
@@ -151,6 +151,11 @@ def _cleanup_jobs() -> None:
 
 class ValuationRequest(BaseModel):
     ticker: str
+    # 下面几个只有线上用
+    again: bool = False      # 今天跑过也重新跑
+    provider: str = ""
+    model: str = ""
+    api_key: str = Field(default="", repr=False)     # 只传给这次任务，不进 _jobs（那里会原样返回给网页）
 
 
 async def _run(cmd: list[str], cwd: Path, timeout: int = 300) -> str:
@@ -309,7 +314,7 @@ async def _claude(prompt: str) -> str:
         await _kill(proc)
         raise RuntimeError(f"{label} 超时（{timeout}s）")
     if proc.returncode != 0:
-        msg = (err or out).decode("utf-8", "ignore")[-500:]
+        msg = judge_settings.scrub((err or out).decode("utf-8", "ignore"))[-500:]
         # 登录失效单独成类：它是"去点一下登录"就能解决的状态问题，不该和
         # "模型输出跑偏"混在同一段红字里，前端要据此给按钮。
         # 只对本机 claude CLI 生效（0016）：自定义命令的 stderr 撞上 _AUTH_PAT
@@ -433,7 +438,7 @@ def _rebase_reason(ttm_end: str | None, periodic_end: str, stale_days: int, pend
     return "lag" if ttm_end and periodic_end and _days_between(ttm_end, periodic_end) > REBASE_LAG else ""
 
 
-async def _pipeline(job: dict, ticker: str, email: str) -> None:
+async def _pipeline(job: dict, ticker: str, email: str, choice: dict | None = None) -> None:
     wd = Path(job["dir"])
     today = date.today().isoformat()
 
@@ -442,7 +447,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
     # VALUATION_JUDGMENT_CMD 下整个预检跳过（0016）：判断层不经本机 claude CLI，
     # 本机凭证过期与任务无关——照跑会让一份陈旧的 .credentials.json 拦死所有任务
     job["step"] = "preflight"
-    judge_settings.pin()
+    judge_settings.pin(choice)
     judge = judge_settings.label()
     if judge_settings.problem():
         raise RuntimeError(judge_settings.problem())
@@ -933,11 +938,11 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                trading_range=_trp, trading_range_note=_trn)
 
 
-async def _run_job(job_id: str, ticker: str, email: str) -> None:
+async def _run_job(job_id: str, ticker: str, email: str, choice: dict | None = None) -> None:
     global _running
     job = _jobs[job_id]
     try:
-        await _pipeline(job, ticker, email)
+        await _pipeline(job, ticker, email, choice)
     except Exception as e:  # noqa: BLE001 —— 任何一步失败都要报给前端
         # 有的异常没有文字（TimeoutError），只剩类型名也比空白强
         job.update(status="failed", error=f"[{STEP_LABELS.get(job.get('step'), job.get('step'))}] "
@@ -947,30 +952,44 @@ async def _run_job(job_id: str, ticker: str, email: str) -> None:
             job["error_kind"] = "auth"
     finally:
         _running = False
+        valuation_online.release()
 
 
 @router.post("/api/valuation")
 async def create_valuation(req: ValuationRequest, request: Request):
     global _running
-    judge_settings.local_only(request)
+    judge_settings.may_use(request)
     ticker = req.ticker.strip().upper()
     if not re.match(r"^[A-Z.\-]{1,10}$", ticker):
         raise edgar.EdgarError(400, "股票代码格式不对")
+    online = valuation_online.enabled()
+    choice = judge_settings.from_visitor(req.provider, req.model, req.api_key) if online else None
+    who = valuation_online.owner(choice) if online else ""
     if _running:
         # 刷新过页面的，再点一次就接着看原来那个，不用等它跑完
         jid, job = next(((i, j) for i, j in _jobs.items() if j.get("status") == "running"), (None, {}))
-        if jid and job.get("ticker") == ticker:
+        if jid and job.get("ticker") == ticker and job.get("owner", "") == who:
             return {"job_id": jid, "resumed": True}
         raise edgar.EdgarError(409, f"{job.get('ticker') or '另一只股票'} 的估值还在跑，请等它完成")
+    if online:
+        done = None if req.again else valuation_online.finished_today(_jobs, ticker, who)
+        if done:
+            return {"job_id": done, "earlier": time.strftime("%H:%M", time.localtime(_jobs[done]["created"]))}
     email = edgar.contact_email()
     _cleanup_jobs()
+    if online:
+        valuation_online.hold()
     job_id = uuid.uuid4().hex[:12]
     wd = JOBS / f"{ticker}_{job_id}"
-    wd.mkdir(parents=True, exist_ok=True)
+    try:
+        wd.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        valuation_online.release()
+        raise
     _jobs[job_id] = dict(status="running", step="facts", ticker=ticker, dir=str(wd),
-                         created=time.time())
+                         created=time.time(), owner=who)
     _running = True
-    task = asyncio.get_running_loop().create_task(_run_job(job_id, ticker, email))
+    task = asyncio.get_running_loop().create_task(_run_job(job_id, ticker, email, choice))
     _bg_tasks.add(task)
     task.add_done_callback(_bg_tasks.discard)
     return {"job_id": job_id}
@@ -1026,7 +1045,7 @@ async def valuation_status(job_id: str):
     job = _jobs.get(job_id)
     if not job:
         raise edgar.EdgarError(404, "任务不存在")
-    return {k: v for k, v in job.items() if k not in ("dir", "created")} | {
+    return {k: v for k, v in job.items() if k not in ("dir", "created", "owner")} | {
         "step_label": STEP_LABELS.get(job["step"], job["step"])}
 
 

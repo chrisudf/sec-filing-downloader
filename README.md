@@ -80,6 +80,7 @@ sec-filing-downloader/
 │   │   └── zh_labels.py       # 分部 / 客户名的中文标签
 │   ├── services/              # SEC 取数和解析的功能，网页路由也在这里；手机接口复用它们
 │   │   ├── valuation_service.py   # 估值任务管道：/api/valuation 提交/轮询/下载，调判断层、跑 valuation/ 脚本
+│   │   ├── valuation_online.py    # 线上跑估值：使用者自带 key、和 PE 整表错开
 │   │   ├── valuation_checks.py    # 判断层 config 的校验规则（纯函数）
 │   │   ├── valuation_prompt.py    # 判断层 prompt 的事实块和 PE 带元信息（纯函数）
 │   │   ├── valuation_adr.py       # ADR 比例和股数口径校准（纯函数）
@@ -177,12 +178,12 @@ $env:SEC_EMAIL = "you@example.com"                       # 或环境变量（仅
 > 整个判断层命令可用 `VALUATION_JUDGMENT_CMD` 换成任意"stdin 收 prompt、stdout 出 JSON"的程序。
 > 只用"下载财报"功能则**不需要** claude CLI。
 >
-> 想用 API 模型：在首页「估值报告」那一行点「⚙️ 设置」，选 Claude 或 OpenAI、填 key、选模型即可
+> 想用 API 模型：在首页「估值报告」那一行点「⚙️ 设置」，选 Claude、OpenAI、Gemini 或 DeepSeek，填 key、选模型即可
 > （key 写进项目根目录的 `.env`，选择写进 `.judge_settings.json`，都已 gitignore；只能在本机打开）。
 > 换了模型后，上次的假设不再当连续性基准。
 >
-> 不用页面、用环境变量指定（优先于页面设置）：把 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 写进项目根目录的 `.env`（已 gitignore），
-> 设 `VALUATION_JUDGMENT_CMD=.venv\Scripts\python valuation/judge_openai_compat.py`、`JUDGE_PROVIDER=anthropic|openai`
+> 不用页面、用环境变量指定（优先于页面设置）：把 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` 写进项目根目录的 `.env`（已 gitignore），
+> 设 `VALUATION_JUDGMENT_CMD=.venv\Scripts\python valuation/judge_openai_compat.py`、`JUDGE_PROVIDER=anthropic|openai|gemini|deepseek`
 > 和 `JUDGE_MODEL`，启动时加 `--env-file .env`。变量说明见该脚本开头。
 > 只加载了 `.env` 却没设 `VALUATION_JUDGMENT_CMD` 时，`claude -p` 也会读到 `ANTHROPIC_API_KEY`，改按 API 计费。
 
@@ -266,7 +267,7 @@ Windows 上跑两个哨兵脚本前先设 `$env:PYTHONPATH = "."`、`$env:PYTHON
 
 ### `POST /api/valuation` → `{job_id}`
 
-`{"ticker": "NVDA"}` 提交估值任务（单并发，只能在运行服务的电脑上用）。同一只票正在跑时返回原来的
+`{"ticker": "NVDA"}` 提交估值任务（单并发，只能在运行服务的电脑上用；线上要多带 `provider`、`model`、`api_key`，见「部署到 droplet」）。同一只票正在跑时返回原来的
 `job_id`，带 `"resumed": true`；别的票在跑时返回 409。
 判断层默认走本机 Claude Code（`claude -p --model opus --safe-mode --tools ""`：不带个人配置和插件，
 不给任何工具；需先 `claude /login`；模型可用
@@ -333,8 +334,8 @@ SPY/QQQ 的成分股合成：没取到数的成分股占市值 5% 以上就不�
 TTM PE 或 P/S 和 Yahoo 差 3 倍以上时脚注第一条会提醒：这张表里缺了一家，或者上市公司只占集团一部分股权
 （IBKR、VIRT 的 P/S：营收是全集团的，股数只是上市的那部分）。
 
-整表同一时间只跑一份（`reports/pe_rank/.pe_rank.lock`）：定时任务等前一份跑完，最多 30 分钟；网页的「刷新」
-不等，直接说明另一份正在算。
+整表同一时间只跑一份（`reports/pe_rank/.pe_rank.lock`）：定时任务等前一份跑完，最多 60 分钟；网页的「刷新」
+不等，直接说明另一份正在跑。线上的估值报告也占这把锁。
 
 **网页**：首页右上角「📋 Watchlist PE」→ `/watchlist.html`，读最近一份 json；「刷新」在后台
 重跑（约 5 分钟，逐票进度），可按分位/下财年 PE 排序，点票名开财务图表。
@@ -390,8 +391,7 @@ powershell -ExecutionPolicy Bypass -File scripts\pe_rank_daily.ps1 -Unregister  
 
 ## 🌐 部署到 droplet
 
-线上只跑财务图表 / Watchlist PE / 内部人交易 / 下载，估值报告关掉——判断层调的是本机已登录的
-`claude -p`，droplet 上没有。挂在 ibkr-portfolio 那套 Caddy 后面（同一个 docker 网络 + 同一个
+线上跑财务图表 / Watchlist PE / 内部人交易 / 下载；估值报告要使用者自带 API key，见下面「线上的估值报告」。挂在 ibkr-portfolio 那套 Caddy 后面（同一个 docker 网络 + 同一个
 basic auth），一台 1 vCPU / 1GB 的机器。
 
 ```bash
@@ -408,9 +408,20 @@ Caddyfile 加一个站点块（`reverse_proxy sec-downloader:8756`，basic_auth 
 
 | 变量 | 线上 | 为什么 |
 |---|---|---|
-| `SEC_DISABLE_VALUATION=1` | 不注册 `/api/valuation*`，首页按 `GET /api/features` 隐藏入口 | 没有 claude CLI |
+| `SEC_VALUATION_ONLINE=1` | 估值用使用者自己的 API key | 没有 claude CLI；不花服务器主人的钱 |
+| `SEC_DISABLE_VALUATION` | 默认 0；写 1 不注册 `/api/valuation*`，首页按 `GET /api/features` 隐藏入口 | 太占内存时的开关 |
 | `SEC_MAX_FILES=10` | 下载上限 60 → 10 | zip 在内存里打 |
 | `TZ=Australia/Brisbane` | pe_rank 文件名日期 | 与本机一致 |
+
+**线上的估值报告**：每个人在首页「⚙️ 设置」里填自己的 Claude、OpenAI、Gemini 或 DeepSeek API key，费用记在他自己的账户上。
+
+- key 存在使用者自己的浏览器里（默认关掉标签页就没了，勾「在这台设备上记住」才长期留着），跑估值和「测试」时随请求发给服务器；
+  服务器只在那次任务的内存里留着，不写盘、不写日志。`deploy/.env` 里的 key 是财报速看用的，估值从不拿来用
+- 谁能打开网页由 Caddy 的登录管，所以站点的 basic_auth 不能去掉
+- 同一时间只跑一个，和 PE 整表共用一把锁：定时任务等估值跑完，整表在跑时点估值会提示稍后再试。手机加票时的现算 PE
+  也和估值错开
+- 同一个人（同一把 key、同一个模型）当天跑过的票，再点一次直接给那一份；要新的点「重新跑」
+- 太占内存时在 `deploy/.env` 写 `SEC_DISABLE_VALUATION=1`，再 `docker compose up -d`，入口就整个隐藏
 
 几个坑：
 

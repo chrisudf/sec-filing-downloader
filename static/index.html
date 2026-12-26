@@ -164,6 +164,8 @@
     width: 100%; background: var(--card2); border: 1px solid var(--border); border-radius: 10px;
     color: var(--text); font-size: 15px; padding: 12px 14px; outline: none;
   }
+  .remember { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 13px; color: var(--muted); }
+  .remember[hidden] { display: none; }
   .dlg-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
   .dlg-acts .inline-act { margin: 0; padding: 9px 14px; font-size: 13px; }
   .dlg-acts .primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
@@ -259,6 +261,8 @@
       <option value="cli">本机 Claude Code（用订阅，不用 key）</option>
       <option value="anthropic">Claude API</option>
       <option value="openai">OpenAI API</option>
+      <option value="gemini">Gemini API</option>
+      <option value="deepseek">DeepSeek API</option>
     </select>
     <label class="section" for="judgeModel">模型</label>
     <select id="judgeModel"></select>
@@ -267,7 +271,8 @@
     <div id="judgeKeyBox">
       <label class="section" for="judgeKey">API key</label>
       <input type="password" id="judgeKey" autocomplete="off" spellcheck="false">
-      <div class="hint">只存在这台电脑的 .env 文件里，页面不会再显示它。每次估值会把财报摘录发给这家模型，费用记在你的 API 账户上。</div>
+      <label class="remember" id="judgeRememberRow" hidden><input type="checkbox" id="judgeRemember"> 在这台设备上记住（公用电脑别勾）</label>
+      <div class="hint"><span id="judgeWhere">只存在这台电脑的 .env 文件里，页面不会再显示它。</span>每次估值会把财报摘录发给这家模型，费用记在你的 API 账户上。<span id="judgeGemini" hidden>gemini-3.8-flash 等模型有免费额度，但 Google 会拿免费额度里的内容改进产品；gemini-4-neon 要付费。</span></div>
     </div>
     <div class="status" id="judgeStatus" role="status"></div>
     <div class="dlg-acts">
@@ -466,11 +471,15 @@ function setStatus(cls, msg) {
 }
 
 // ---- 估值报告 ----
-$("valBtn").addEventListener("click", runValuation);
+$("valBtn").addEventListener("click", () => runValuation());
 
-async function runValuation() {
+async function runValuation(again = false) {
   const ticker = $("ticker").value.trim().toUpperCase();
   if (!ticker) return setValStatus("err", "请输入股票代码");
+  if (judge && judge.online && judge.problem) {
+    setValStatus("err", "先填你自己的 API key，再点一次生成");
+    return openJudge();
+  }
 
   $("valBtn").disabled = true;
   setValStatus("busy", "提交任务…");
@@ -478,17 +487,17 @@ async function runValuation() {
     const res = await fetch("/api/valuation", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ticker }),
+      body: JSON.stringify({ ticker, ...(again && { again }), ...(judge && judge.online && !judge.locked && myChoice()) }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.detail || `提交失败（HTTP ${res.status}）`);
     }
-    const { job_id, resumed } = await res.json();
+    const { job_id, resumed, earlier } = await res.json();
     if (resumed) setValStatus("busy", `${ticker} 的估值已经在跑，接着看它的进度…`);
     let pollErrors = 0;
     while (true) {
-      await new Promise(r => setTimeout(r, 4000));
+      if (!earlier) await new Promise(r => setTimeout(r, 4000));
       let st;
       try {
         const stRes = await fetch(`/api/valuation/${job_id}`);
@@ -564,6 +573,10 @@ async function runValuation() {
           doneEl.appendChild(rn);
         }
         valNote(doneEl, st.detail);
+        if (earlier) {
+          valNote(doneEl, `这是今天 ${earlier} 跑好的那一份，没有重新花钱。`);
+          statusButton(doneEl, "↻ 重新跑", () => runValuation(true));
+        }
         break;
       }
       setValStatus("busy", st.step_label || st.step);
@@ -625,7 +638,7 @@ function showAuthPrompt(errMsg) {
       loginBtn.disabled = false;
     }
   });
-  statusButton(el, "↻ 重试", runValuation);
+  statusButton(el, "↻ 重试", () => runValuation());
 }
 
 // 轮询登录状态，转绿后把「重试」提上来——不自动重跑：重跑要几分钟且会占住
@@ -647,7 +660,8 @@ async function pollAuth(detail) {
 }
 
 // ---- 模型设置弹窗 ----
-const PROVIDER_NAME = { cli: "本机 Claude Code", anthropic: "Claude API", openai: "OpenAI API" };
+const PROVIDER_NAME = { cli: "本机 Claude Code", anthropic: "Claude API", openai: "OpenAI API",
+                        gemini: "Gemini API", deepseek: "DeepSeek API" };
 let judge = null;   // GET /api/valuation/settings 的结果
 
 function judgeStatus(cls, msg) {
@@ -657,8 +671,8 @@ function judgeStatus(cls, msg) {
 
 function showJudge(s) {
   judge = s;
-  $("judgeNow").textContent = s.locked ? "由启动参数指定"
-    : `${PROVIDER_NAME[s.provider]} · ${s.model}${s.problem ? "（还没填 key）" : ""}`;
+  const name = s.locked ? "由启动参数指定" : `${PROVIDER_NAME[s.provider] || s.provider} · ${s.model}`;
+  $("judgeNow").textContent = name + (!s.problem ? "" : s.online ? "（要填你自己的 key）" : "（还没填 key）");
   $("judgeOpen").hidden = s.locked;
   $("judgeRow").hidden = false;
 }
@@ -673,8 +687,47 @@ async function judgeCall(path, method, body) {
   return d;
 }
 
+// 线上：来源、模型、key 只存在这个浏览器里，跑估值时随请求发过去。
+// 默认放 sessionStorage（关掉标签页就没了），勾了「记住」才放 localStorage
+const MINE = "valuationJudge";
+function readMine() {
+  for (const store of [sessionStorage, localStorage]) {
+    try {
+      const c = JSON.parse(store.getItem(MINE));
+      if (c && c.keys) return { ...c, remember: store === localStorage };
+    } catch (e) { /* 存坏了当没存过 */ }
+  }
+  return { keys: {}, remember: false };
+}
+function withMine(s) {
+  if (!s.online || s.locked) return s;
+  const c = readMine(), provider = s.models[c.provider] ? c.provider : "anthropic";
+  return { ...s, provider, model: c.model || s.models[provider][0], problem: !c.keys[provider],
+           has_key: Object.fromEntries(Object.keys(s.models).map(p => [p, !!c.keys[p]])) };
+}
+function myChoice() {
+  return { provider: judge.provider, model: judge.model, api_key: readMine().keys[judge.provider] || "" };
+}
+function saveMine({ provider, model, api_key, clear_key }) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(model)) throw new Error("模型名格式不对");
+  if (api_key && !/^[A-Za-z0-9_.-]{20,400}$/.test(api_key))
+    throw new Error("API key 格式不对：检查有没有多复制空格或漏掉一段");
+  const keys = { ...readMine().keys }, keep = $("judgeRemember").checked;
+  if (clear_key) delete keys[provider]; else if (api_key) keys[provider] = api_key;
+  (keep ? localStorage : sessionStorage).setItem(MINE, JSON.stringify({ provider, model, keys }));
+  (keep ? sessionStorage : localStorage).removeItem(MINE);
+  return withMine(judge);
+}
+
 // 取不到就不显示这一行（线上关掉估值，或不是在本机打开）
-judgeCall("", "GET").then(showJudge).catch(() => {});
+judgeCall("", "GET").then(s => {
+  if (s.online) {
+    [...$("judgeProvider").options].filter(o => o.value === "cli").forEach(o => o.remove());
+    $("judgeRememberRow").hidden = false;
+    $("judgeWhere").textContent = "只存在你这个浏览器里，跑估值时发给本站服务器用一次，服务器不保存。";
+  }
+  showJudge(withMine(s));
+}).catch(() => {});
 
 function fillModels(model) {
   const p = $("judgeProvider").value, list = judge.models[p];
@@ -690,16 +743,19 @@ function refreshKeyBox() {
   const p = $("judgeProvider").value, has = !!judge.has_key[p];
   $("judgeKeyBox").hidden = $("judgeTest").hidden = p === "cli";
   $("judgeClear").hidden = !has;
+  $("judgeGemini").hidden = p !== "gemini";
   $("judgeKey").value = "";
   $("judgeKey").placeholder = has ? "已保存，留空就继续用" : "粘贴 API key";
 }
 
-$("judgeOpen").addEventListener("click", () => {
+function openJudge() {
   $("judgeProvider").value = judge.provider;
   fillModels(judge.model);
+  $("judgeRemember").checked = !!judge.online && readMine().remember;
   judgeStatus("", "");
   $("judgeDlg").showModal();
-});
+}
+$("judgeOpen").addEventListener("click", openJudge);
 $("judgeProvider").addEventListener("change", () => {
   const p = $("judgeProvider").value;
   fillModels(p === judge.provider ? judge.model : "");
@@ -726,11 +782,12 @@ async function judgeRun(work) {
 }
 
 async function saveJudge(extra) {
-  showJudge(await judgeCall("", "PUT", {
+  const d = {
     provider: $("judgeProvider").value,
     model: $("judgeModel").value || $("judgeCustom").value.trim(),
     api_key: $("judgeKey").value.trim(), ...extra,
-  }));
+  };
+  showJudge(judge.online ? saveMine(d) : await judgeCall("", "PUT", d));
   refreshKeyBox();
 }
 
@@ -745,11 +802,11 @@ $("judgeForm").addEventListener("submit", (ev) => {
 $("judgeTest").addEventListener("click", () => judgeRun(async () => {
   await saveJudge();
   judgeStatus("busy", "已保存，正在问模型一句…");
-  await judgeCall("/test", "POST");
+  await judgeCall("/test", "POST", judge.online ? myChoice() : undefined);
   judgeStatus("ok", "✅ 能用");
 }));
 $("judgeClear").addEventListener("click", () => {
-  if (!confirm("从这台电脑的 .env 里删除这把 key？删除后要重新粘贴才能用。")) return;
+  if (!confirm(`从这${judge.online ? "个浏览器" : "台电脑的 .env"} 里删除这把 key？删除后要重新粘贴才能用。`)) return;
   judgeRun(async () => {
     await saveJudge({ api_key: "", clear_key: true });
     if (judge.has_key[$("judgeProvider").value])

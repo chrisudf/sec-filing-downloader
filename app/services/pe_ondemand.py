@@ -6,7 +6,7 @@
 collect，结果并进 reports/pe_rank/pe_rank_ondemand.json）。每只约 10 秒；app 看到 pe_pending
 就隔几秒重取一次，算完那一刻就拿到。
 
-- 同一时间只跑一个子进程（容器限 512MB，pe_rank 一个进程 ~200MB）。
+- 同一时间只跑一个子进程（容器限 512MB，pe_rank 一个进程 ~200MB）；线上估值在跑时等它跑完。
 - 队列有上限，超出的这次不排，下次取名单时再排；整批失败的票 RETRY_AFTER 内不再排。
 - 子进程在线程里 subprocess.run：路由是同步函数（线程池里跑），这里没有事件循环可用。
 - MOBILE_PE_ONDEMAND=0 关掉（测试默认关，见 tests/conftest.py）；没配 SEC 邮箱也不排。
@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.core import edgar
+from app.services import valuation_online
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "valuation" / "pe_rank.py"
@@ -67,6 +68,11 @@ def enabled() -> bool:
     return True
 
 
+def busy() -> bool:
+    with _lock:
+        return bool(_running)
+
+
 def is_pending(ticker: str) -> bool:
     with _lock:
         return ticker in _running or ticker in _queue
@@ -103,6 +109,7 @@ def _work() -> None:
             batch = _queue[:BATCH]
             del _queue[:BATCH]
             _running.update(batch)
+        valuation_online.wait_until_idle()      # 已经记进 _running：这之后不会再有新的估值开始
         try:
             ok = runner(batch)
         except Exception as e:                       # noqa: BLE001 —— 线程不能死，后面还有票

@@ -18,7 +18,9 @@ services:
                                    # LLM_API_KEY（docs/mobile-api.md「财报速看 · 用哪家模型」）；
                                    # 定时任务的心跳地址 *_HEARTBEAT_URL（README「定时任务失败要有人知道」）
     environment:
-      SEC_DISABLE_VALUATION: "1"   # 估值判断层要本机 claude CLI，线上跑不了
+      # 估值报告：使用者在网页上填自己的 API key，不用这里的（README「线上的估值报告」）
+      SEC_VALUATION_ONLINE: "1"
+      SEC_DISABLE_VALUATION: ${SEC_DISABLE_VALUATION:-0}   # .env 里写 1 就整个关掉
       SEC_MAX_FILES: "10"          # zip 在内存里打，1GB 机器扛不住 60 份
       TZ: Australia/Brisbane       # pe_rank 文件名日期与本机一致
       IBKR_DIR: /ibkr              # 单票概况卡的持仓块（ticker_card_service），见下方挂载
@@ -34,6 +36,8 @@ services:
     volumes:
       - jobs:/app/jobs             # insider / segments 磁盘缓存
       - reports:/app/reports       # pe_rank 结果（watchlist 页读最近一份）
+      - prev_configs:/app/prev_configs   # 估值：上次的假设，下次沿用
+      - vintages:/app/vintages           # 估值：每个报告期的历史结果
       # 挂目录不挂文件：git pull 换掉 watchlist.toml 的 inode 后，单文件挂载会一直读旧的
       - ${WATCHLIST_DIR:-/opt/watchlist-scanner}:/watchlist-scanner:ro
       # ibkr-portfolio 的持仓快照（U*.json）。站点在 Caddy basic_auth 后面，与 IBKR 面板同一层；
@@ -64,6 +68,8 @@ services:
 volumes:
   jobs:
   reports:
+  prev_configs:
+  vintages:
 
 networks:
   proxy:

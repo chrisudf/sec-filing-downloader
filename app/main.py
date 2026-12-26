@@ -134,7 +134,7 @@ async def download(req: DownloadRequest) -> Response:
     )
 
 
-# 线上（droplet）没有本机 claude CLI 的登录态，估值判断层跑不起来：
+# 估值太占内存时，线上可以用它关掉（线上和本机的差别见 app/services/valuation_online.py）。
 # SEC_DISABLE_VALUATION=1 时不注册估值路由，首页据 /api/features 隐藏入口
 VALUATION_ENABLED = os.environ.get("SEC_DISABLE_VALUATION", "").strip().lower() not in (
     "1", "true", "yes")
