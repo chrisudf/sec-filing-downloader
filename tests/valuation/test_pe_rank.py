@@ -308,7 +308,7 @@ def test_write_atomic_leaves_no_tmp(tmp_path, monkeypatch):
     assert len(set(seen)) == 2
 
 
-def test_default_watchlist_follows_scanner_dir(monkeypatch, tmp_path):
+def test_scanner_watchlist_follows_scanner_dir(monkeypatch, tmp_path):
     """手机接口从 SCANNER_DIR 找 scanner 仓库；PE 表认同一个变量，不用再单独配一遍路径。"""
     import importlib.util
 
@@ -318,9 +318,9 @@ def test_default_watchlist_follows_scanner_dir(monkeypatch, tmp_path):
         spec.loader.exec_module(m)
         return m
     monkeypatch.setenv("SCANNER_DIR", str(tmp_path))
-    assert load("pe_rank_a").DEFAULT_WATCHLIST == tmp_path / "watchlist.toml"
+    assert load("pe_rank_a").SCANNER_WATCHLIST == tmp_path / "watchlist.toml"
     monkeypatch.setenv("SCANNER_DIR", "")                   # compose 里留空 = 没设
-    assert load("pe_rank_b").DEFAULT_WATCHLIST == pr.ROOT.parent / "watchlist-scanner" / "watchlist.toml"
+    assert load("pe_rank_b").SCANNER_WATCHLIST == pr.ROOT.parent / "watchlist-scanner" / "watchlist.toml"
 
 
 # ---------------------------------------------------------------- gaap_onetime

@@ -3,6 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const STALE_DAYS = 4;          // 每日盘后定时，周末隔 3 天 + 1 天余量；超过说明定时任务没跑
 const POLL_MS = 3000;
+const RECHECK_MS = 5000;       // 新加的票在后台现算时，隔多久重读一次表
 let data = null;
 
 // ---- 格式 ----
@@ -360,6 +361,10 @@ function render() {
   if (path) rows.sort(byKey(path));
   $("tbl").replaceChildren(head(), el("tbody", {}, ...rows.map(bodyRow)));
   $("skipped").textContent = data.skipped ?? skippedLine(data.rows);
+  const wait = data.computing || [], miss = data.missing || [];
+  $("pending").textContent = [
+    wait.length ? `正在算：${wait.join("、")}（每只约 10 秒，算好自动出现）` : "",
+    miss.length ? `还没算出来：${miss.join("、")}（可以点「刷新」重跑整表）` : ""].filter(Boolean).join("；");
   $("notes").replaceChildren(...data.notes.map((n) => el("li", { text: n })));
 
   const gen = new Date(data.generated_at);
@@ -379,7 +384,9 @@ function render() {
 }
 
 // ---- 数据 ----
+let recheck = null;
 async function load() {
+  clearTimeout(recheck);
   const r = await fetch("/api/pe_rank");
   if (r.status === 404) {
     $("main").style.display = "none";
@@ -395,6 +402,8 @@ async function load() {
   $("empty").style.display = "none";
   $("main").style.display = "";
   render();
+  if ((data.computing || []).length)
+    recheck = setTimeout(() => load().catch((e) => setStatus(e.message, "err")), RECHECK_MS);
 }
 
 let timer = null;
@@ -444,6 +453,75 @@ async function refresh() {
   }
   poll();
 }
+
+// ---- 编辑名单 ----
+let saved = [], draft = [];
+
+function setEditStatus(msg, kind = "") {
+  $("editStatus").textContent = msg;
+  $("editStatus").className = "status" + (kind ? " " + kind : "");
+}
+
+function renderChips() {
+  $("chips").replaceChildren(...draft.map((t) => {
+    const x = el("button", { text: "×", title: `删掉 ${t}`, attrs: { type: "button", "aria-label": `删掉 ${t}` } });
+    x.addEventListener("click", () => { draft = draft.filter((d) => d !== t); renderChips(); });
+    return el("span", { text: t, cls: saved.includes(t) ? "chip" : "chip new" }, x);
+  }));
+  const gone = saved.filter((t) => !draft.includes(t)), added = draft.filter((t) => !saved.includes(t));
+  setEditStatus([gone.length ? `删掉 ${gone.join("、")}` : "", added.length ? `新加 ${added.join("、")}` : ""]
+    .filter(Boolean).join("；") + (gone.length || added.length ? "（还没保存）" : ""));
+}
+
+function addTyped() {
+  const typed = $("addInput").value.toUpperCase().split(/[\s,，、;；]+/).filter(Boolean).map((t) => t.replace(/\./g, "-"));
+  draft = [...new Set([...draft, ...typed])];
+  $("addInput").value = "";
+  renderChips();
+}
+
+async function watchlistApi(opts) {
+  const r = await fetch("/api/pe_rank/watchlist", opts);
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof d.detail === "string" ? d.detail : `HTTP ${r.status}`);
+  return d.tickers;
+}
+
+function closeEditor() { $("editor").style.display = "none"; }
+
+async function openEditor() {
+  if ($("editor").style.display !== "none") return closeEditor();
+  try {
+    saved = await watchlistApi();
+  } catch (e) {
+    setStatus(`读不到名单：${e.message}`, "err");
+    return;
+  }
+  draft = [...saved];
+  renderChips();
+  $("editor").style.display = "";
+}
+
+async function saveEditor() {
+  addTyped();                              // 输入框里打了、没点「添加」的也算
+  $("saveEdit").disabled = true;
+  try {
+    saved = await watchlistApi({ method: "PUT", headers: { "Content-Type": "application/json" },
+                                 body: JSON.stringify({ tickers: draft }) });
+    closeEditor();
+    setStatus("名单已保存", "ok");
+    await load().catch((e) => setStatus(e.message, "err"));
+  } catch (e) {
+    setEditStatus(`没保存：${e.message}`, "err");
+  } finally {
+    $("saveEdit").disabled = false;
+  }
+}
+
+$("edit").addEventListener("click", openEditor);
+$("cancelEdit").addEventListener("click", closeEditor);
+$("saveEdit").addEventListener("click", saveEditor);
+$("addForm").addEventListener("submit", (e) => { e.preventDefault(); addTyped(); });
 
 // ---- 启动 ----
 for (const p of [0, 25, 50, 75, 100]) {

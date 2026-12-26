@@ -33,7 +33,8 @@ def test_latest_endpoint_404_then_reads(tmp_path, monkeypatch):
         asyncio.run(ps.pe_rank_latest())
     assert e.value.status == 404
     (tmp_path / "pe_rank_2026-09-26.json").write_text('{"asof": "2026-09-26"}', encoding="utf-8")
-    assert asyncio.run(ps.pe_rank_latest()) == {"asof": "2026-09-26"}
+    got = asyncio.run(ps.pe_rank_latest())
+    assert got["asof"] == "2026-09-26" and got["rows"] == []
 
 
 def test_refresh_parses_progress_and_finishes():

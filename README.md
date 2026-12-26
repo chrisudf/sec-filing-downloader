@@ -309,7 +309,7 @@ EPS 用 yfinance 免费一致预期（0y/+1y 财年口径 + 90 天修正轨迹�
 
 ```bash
 # watchlist 批量：当前 PE 在近 10/5/3 年的分位 + 本/下财年 PE，一票一行
-python valuation/pe_rank.py                    # 票单 = ../watchlist-scanner/watchlist.toml
+python valuation/pe_rank.py                    # 票单 = 这张表自己的（见下面「票单」）
 python valuation/etf_pe.py [SPY,QQQ]           # SPY/QQQ 成分股合成 PE（每日 pe_rank 跑完自动做，写 etf_pe.json）
 python valuation/pe_rank.py --tickers MSFT,NVDA   # 部分表写 *-manual.*，网页不读、不盖当天整表
 ```
@@ -339,6 +339,14 @@ TTM PE 或 P/S 和 Yahoo 差 3 倍以上时脚注第一条会提醒：这张表�
 
 **网页**：首页右上角「📋 Watchlist PE」→ `/watchlist.html`，读最近一份 json；「刷新」在后台
 重跑（约 5 分钟，逐票进度），可按分位/下财年 PE 排序，点票名开财务图表。
+
+**票单**：这张表有自己的名单，和 watchlist-scanner 的 `watchlist.toml` 互不影响。网页右上角「编辑名单」可以增删，
+保存后马上生效：删掉的行立刻消失，新加的在后台现算（每只约 10 秒）。能打开这个页面的人都能改。
+
+- 初始名单是 `valuation/watchlist.txt`（一行一只，ETF 在后面写 `etf`）。
+- 网页保存过以后，用的是 `reports/pe_rank/watchlist.txt`（线上在 docker 卷里，重新部署不丢），仓库里那份就不再读；
+  要回到初始名单，删掉它。本机和线上各有各的。
+- scanner 名单里有、这里没有的票（手机的默认名单跟着 scanner 走），每日定时任务照样算，只给手机看。
 
 ![Watchlist PE 分位页](docs/watchlist.png)
 

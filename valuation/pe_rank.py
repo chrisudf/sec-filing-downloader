@@ -5,8 +5,9 @@
   python valuation/pe_rank.py [--tickers A,B] [--watchlist PATH] [--out-dir DIR]
   python valuation/pe_rank.py --ondemand A,B   # 手机加票时现算，并进 pe_rank_ondemand.json
 
-票单默认读同级目录 ../watchlist-scanner/watchlist.toml（设了环境变量 SCANNER_DIR 就读那里的）；
-kind=etf/index 跳过（SEC 无 EPS）。
+票单是这张表自己的文件（app/core/pe_watchlist.py：网页上改过就读 reports/pe_rank/watchlist.txt，没改过读
+valuation/watchlist.txt）；标了 etf 的跳过（SEC 无 EPS）。watchlist-scanner 的 watchlist.toml 是手机的默认名单，
+里面有而票单没有的票算进「额外的票」，手机上照样有 PE。
 结果写 reports/pe_rank/pe_rank_YYYY-MM-DD.{md,csv,json}（reports/ 已 gitignore），同时打印到终端；
 json 供网页 /watchlist.html 读（app/services/pe_rank_service.py），原子写入。--tickers 的部分表写
 pe_rank_YYYY-MM-DD-manual.*，网页不读，也不会覆盖当天的整表。
@@ -92,10 +93,11 @@ import pe_band as pb  # noqa: E402
 import foreign_band as fb  # noqa: E402
 from ref_table import (fetch_consensus, fy_labels, next_year, one_time_warning,  # noqa: E402
                        year_labels)
-from app.core import heartbeat  # noqa: E402
+from app.core import heartbeat, pe_watchlist  # noqa: E402
 from app.core.edgar import contact_email  # noqa: E402
 
-DEFAULT_WATCHLIST = (Path(os.environ.get("SCANNER_DIR") or ROOT.parent / "watchlist-scanner")
+# 手机的默认名单（SCANNER_DIR 和手机接口认同一个变量）。网页这张表的票单是 pe_watchlist.path()
+SCANNER_WATCHLIST = (Path(os.environ.get("SCANNER_DIR") or ROOT.parent / "watchlist-scanner")
                      / "watchlist.toml")
 OUT_DIR = ROOT / "reports" / "pe_rank"
 STALE_DAYS = 7    # 带子末点落后最新收盘超过这么多天 = 当前窗口被剔
@@ -387,14 +389,21 @@ def onetime_note(ot, g):
 
 
 def load_watchlist(path, tickers=None):
-    """-> [(ticker, kind)]。--tickers 给了就按它（kind 仍从票单查，查不到当 stock）。"""
+    """-> [(ticker, kind)]。--tickers 给了就按它（kind 仍从票单查，查不到当 stock）。
+    .toml 按 scanner 的格式读，其余按 pe_watchlist 的一行一只读。"""
     wl = {}
     if Path(path).exists():
-        wl = tomllib.loads(Path(path).read_text(encoding="utf-8")).get("tickers", {})
+        if Path(path).suffix == ".toml":
+            cfg = tomllib.loads(Path(path).read_text(encoding="utf-8")).get("tickers", {})
+            wl = {t: v.get("kind", "stock") for t, v in cfg.items()}
+        else:
+            wl = dict(pe_watchlist.read(Path(path)))
+        if not wl and not tickers:
+            raise SystemExit(f"票单 {path} 是空的")
     elif not tickers:
         raise SystemExit(f"找不到票单 {path}（用 --watchlist 指定，或 --tickers 直接给）")
     names = [t.strip().upper() for t in tickers.split(",") if t.strip()] if tickers else list(wl)
-    return [(t, wl.get(t, {}).get("kind", "stock")) for t in names]
+    return [(t, wl.get(t, "stock")) for t in names]
 
 
 def summarize(b10, b5, last_px_date, key):
@@ -1119,8 +1128,18 @@ def payload(rows, notes, asof, generated_at, intraday, watchlist):
 EXTRA_MAX = 80      # 额外的票最多算这么多只：每只约 10 秒，整表刷新限时 30 分钟（pe_rank_service.TIMEOUT）
 
 
-def extra_tickers(known, limit=EXTRA_MAX):
-    """手机 app 的用户自己加的、票单以外的代码（看的人多的在前）。没有用户库就是空。
+def scanner_tickers():
+    """手机的默认名单（scanner 的 watchlist.toml）。读不到就是空，不能拖垮主表。"""
+    try:
+        return [t for t, _ in load_watchlist(SCANNER_WATCHLIST)]
+    except (SystemExit, Exception) as e:                    # noqa: BLE001
+        print(f"读不到 scanner 的名单，手机默认名单里的票这次不单独算：{e}", file=sys.stderr)
+        return []
+
+
+def extra_tickers(known, limit=EXTRA_MAX, first=()):
+    """手机上看得到、票单以外的代码：first（手机的默认名单）在前，然后是用户自己加的（看的人多的在前）。
+    没有用户库就是空。
 
     这些票的结果单独写一个文件（extra_stem），不进主表：主表是网页 /watchlist.html
     那张，别人加的票不该出现在上面。读不到名单不能拖垮主表，所以整段兜住。"""
@@ -1129,7 +1148,7 @@ def extra_tickers(known, limit=EXTRA_MAX):
         if not mobile_store.db_path().exists():
             return []
         have = {str(t).upper() for t in known}
-        names = mobile_store.watched_tickers(limit + len(have))
+        names = dict.fromkeys([*first, *mobile_store.watched_tickers(limit + len(have))])
         return [t for t in names if t not in have][:limit]
     except Exception as e:                                  # noqa: BLE001
         print(f"读不到手机用户的名单，这次不算额外的票：{e}", file=sys.stderr)
@@ -1171,8 +1190,8 @@ def _quote_type(t):
 
 
 def collect_added(t, kind, email):
-    """手机用户自己加的一只票。比 collect 多一步：取不到数时问一句 Yahoo 是不是基金 —— 用户加票时
-    不会标 ETF，SEC 查不到的多半就是。现算（run_ondemand）和每日的 extras 共用。"""
+    """用户自己加的一只票（网页的票单、手机）。比 collect 多一步：取不到数时问一句 Yahoo 是不是基金 —— 用户加票时
+    不会标 ETF，SEC 查不到的多半就是。整表、现算（run_ondemand）和每日的 extras 共用。"""
     row = collect(t, kind, email)
     if "skip" in row and row["skip"] != ETF_SKIP and _quote_type(t) in FUND_TYPES:
         return {"ticker": t, "kind": "etf", "skip": ETF_SKIP}
@@ -1192,8 +1211,8 @@ def save_ondemand(out, row):
                                   ensure_ascii=False))
 
 
-def run_ondemand(tickers, out, email, watchlist=DEFAULT_WATCHLIST):
-    """手机用户刚加进名单、表里还没有的票：只算这几只，并进 ONDEMAND_FILE。
+def run_ondemand(tickers, out, email, watchlist):
+    """刚加进名单（网页的票单或手机用户自己的）、表里还没有的票：只算这几只，并进 ONDEMAND_FILE。
     由 app/services/pe_ondemand.py 起子进程调用（--ondemand A,B），不写 md/csv、不碰主表和 extra。
     算完一只写一只：后面的票超时被杀，前面算好的已经在盘上，手机也早几十秒看到。
     有票取数失败时返回非 0，让调用方冷却后重试。"""
@@ -1319,7 +1338,7 @@ def write_table(rows, out, stem, asof, gen, intraday, watchlist, prev=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tickers", help="逗号分隔，覆盖票单")
-    ap.add_argument("--watchlist", default=str(DEFAULT_WATCHLIST))
+    ap.add_argument("--watchlist", help="票单文件，默认是网页这张表自己的（app/core/pe_watchlist.py）")
     ap.add_argument("--out-dir", default=str(OUT_DIR))
     ap.add_argument("--no-extras", action="store_true",
                     help="不算手机 app 用户自己加的、票单以外的票")
@@ -1336,7 +1355,7 @@ def main():
     email = contact_email()
     if a.ondemand:
         sys.exit(run_ondemand([t.strip().upper() for t in a.ondemand.split(",") if t.strip()],
-                              Path(a.out_dir), email, a.watchlist))
+                              Path(a.out_dir), email, a.watchlist or pe_watchlist.path()))
     if a.tickers:
         return run_table(a, email)
     with one_at_a_time(Path(a.out_dir), 0 if a.no_wait else LOCK_WAIT):
@@ -1349,15 +1368,17 @@ def run_table(a, email) -> bool:
     返回这次算不算成（报不报平安）：过半的个股没取到、有 ETF 没合成出来都算没成，哪怕文件照写了——
     沿用旧行的表看着是好的，只有这里知道它没更新。一只个股都没取到就直接退出。"""
     intraday = us_market_open()
-    tickers = load_watchlist(a.watchlist, a.tickers)
+    watchlist = a.watchlist or pe_watchlist.path()
+    tickers = load_watchlist(watchlist, a.tickers)
     # --tickers 是只看几只的手工跑法，不带额外的票
-    extras = [] if (a.tickers or a.no_extras) else extra_tickers([t for t, _ in tickers])
+    extras = [] if (a.tickers or a.no_extras) else extra_tickers(
+        [t for t, _ in tickers], first=[] if a.watchlist else scanner_tickers())
     total = len(tickers) + len(extras)
     rows = []
     for i, (t, kind) in enumerate(tickers, 1):
         # 「[i/n] 票」是 app/services/pe_rank_service.py 解析进度的格式，改这里要同步改那边
         print(f"[{i}/{total}] {t}", file=sys.stderr, flush=True)
-        rows.append(collect(t, kind, email))
+        rows.append(collect_added(t, kind, email))      # 网页上加的 ETF 没有标 etf，也要认得出来
     ok = sum(map(failed, rows)) * 2 <= sum(kind not in SKIP_KINDS for _, kind in tickers)
 
     asof = date.today().isoformat()
@@ -1371,7 +1392,7 @@ def run_table(a, email) -> bool:
         lost = (f"一只个股都没取到（{next(r['skip'] for r in rows if failed(r))}）："
                 "没有写新表，网页和手机继续用上一份")
     else:
-        write_table(rows, out, stem, asof, gen, intraday, a.watchlist,
+        write_table(rows, out, stem, asof, gen, intraday, watchlist,
                     None if a.tickers else last_table(out, lambda d: out_stem(d, manual=False)))
         print(f"已写出 {out / stem}.md / .csv / .json"
               + ("（--tickers 部分表，网页不读）" if a.tickers else ""), file=sys.stderr)
@@ -1379,9 +1400,10 @@ def run_table(a, email) -> bool:
     # 额外的票排在主表写完之后：它们再慢、再出错，主表也已经在盘上了
     if extras:
         xrows = []
+        kinds = dict(load_watchlist(SCANNER_WATCHLIST, ",".join(extras)))
         for j, t in enumerate(extras, len(tickers) + 1):
             print(f"[{j}/{total}] {t}", file=sys.stderr, flush=True)
-            xrows.append(collect_added(t, "stock", email))
+            xrows.append(collect_added(t, kinds[t], email))
         try:
             _text, xnotes = render(xrows, asof, intraday)
         except Exception:                                # noqa: BLE001 — 脚注做不出来不影响数
@@ -1390,7 +1412,7 @@ def run_table(a, email) -> bool:
         # 每小时都会重排一次现算。它盖不住现算过的结果，手机端并表时有数的行优先（context.merge_pe）
         xrows = carry_over(xrows, last_table(out, extra_stem), asof)
         write_atomic(out / f"{extra_stem(asof)}.json", json.dumps(
-            payload(xrows, xnotes + carried_notes(xrows), asof, gen, intraday, a.watchlist),
+            payload(xrows, xnotes + carried_notes(xrows), asof, gen, intraday, watchlist),
             ensure_ascii=False))
         print(f"额外的票 {len(xrows)} 只（{sum(map(failed, xrows))} 只没取到），"
               f"已写出 {out / extra_stem(asof)}.json（只有手机接口读）", file=sys.stderr)
