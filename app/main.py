@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -62,6 +63,14 @@ async def edgar_error_handler(_: Request, exc: edgar.EdgarError) -> JSONResponse
     if exc.code:
         content["code"] = exc.code
     return JSONResponse(status_code=exc.status, content=content)
+
+
+@app.exception_handler(RequestValidationError)
+async def bad_request_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    """参数不对回 422。和框架自带的一样，只是不把对方发来的值抄回去：里面有密码；NaN、孤立代理字符
+    也写不进 JSON，会变成 500。"""
+    return JSONResponse(status_code=422, content={"detail": [
+        {k: e[k] for k in ("type", "loc", "msg") if k in e} for e in exc.errors()]})
 
 
 @app.exception_handler(httpx.HTTPError)

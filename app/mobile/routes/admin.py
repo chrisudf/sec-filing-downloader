@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import logging
+from typing import Annotated
 
 from fastapi import APIRouter, Depends
+from fastapi import Path as PathParam
 from pydantic import BaseModel
 
 from app.core import edgar
@@ -76,6 +78,9 @@ def admin_users(user: dict = Depends(owner_user)):
             "token_idle_days": store.token_idle_days()}
 
 
+Uid = Annotated[int, PathParam(ge=1, le=store.MAX_ID)]
+
+
 def _target(uid: int) -> dict:
     target = next((u for u in store.list_users() if u["id"] == uid), None)
     if target is None:
@@ -84,8 +89,10 @@ def _target(uid: int) -> dict:
 
 
 @router.post("/admin/users/{uid}/reset-code")
-def admin_reset_code(uid: int, user: dict = Depends(owner_confirmed)):
+def admin_reset_code(uid: Uid, user: dict = Depends(owner_confirmed)):
     target = _target(uid)
+    if target["is_owner"] and uid != user["id"]:
+        raise edgar.EdgarError(400, "不能给别的管理员生成重置码：在服务器上用命令行 set-password 改")
     if target["disabled"]:
         raise edgar.EdgarError(400, "这个账号已停用：先恢复，再给重置码")
     code = store.new_reset_code(uid)
@@ -111,10 +118,11 @@ def _other_member(uid: int, me: dict, verb: str) -> dict:
 
 
 @router.post("/admin/users/{uid}/sign-out")
-async def admin_sign_out(uid: int, user: dict = Depends(owner_confirmed)):
-    _target(uid)
+async def admin_sign_out(uid: Uid, user: dict = Depends(owner_confirmed)):
     if uid == user["id"]:
         raise edgar.EdgarError(400, "不能让自己退出：在设置里退出登录，或改密码")
+    if _target(uid)["is_owner"]:
+        raise edgar.EdgarError(400, "不能让别的管理员退出：在服务器上用命令行 revoke-tokens")
     revoked = store.sign_out_user(uid)
     await _kick_streams(uid)
     return {"ok": True, "revoked": revoked}
@@ -125,7 +133,7 @@ class DisableBody(BaseModel):
 
 
 @router.post("/admin/users/{uid}/disable")
-async def admin_disable(uid: int, body: DisableBody, user: dict = Depends(owner_confirmed)):
+async def admin_disable(uid: Uid, body: DisableBody, user: dict = Depends(owner_confirmed)):
     """停用 / 恢复。停用 = 全部登录作废、推送设备摘掉、之后什么方式都登录不了；
     名单、价值区、设置留着。恢复后对方要重新登录。"""
     _other_member(uid, user, "停用")
@@ -136,7 +144,7 @@ async def admin_disable(uid: int, body: DisableBody, user: dict = Depends(owner_
 
 
 @router.post("/admin/users/{uid}/delete")
-async def admin_delete(uid: int, user: dict = Depends(owner_confirmed)):
+async def admin_delete(uid: Uid, user: dict = Depends(owner_confirmed)):
     """删号：和本人在 app 里删号删的是同一批东西，删了找不回来。"""
     _other_member(uid, user, "删除")
     name = store.admin_delete_user(uid)

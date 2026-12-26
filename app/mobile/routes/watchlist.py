@@ -8,8 +8,10 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import date
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
+from fastapi import Path as PathParam
 from pydantic import BaseModel, Field
 
 from app.core import edgar
@@ -203,6 +205,9 @@ class AlertBody(BaseModel):
     price: float
 
 
+Aid = Annotated[int, PathParam(ge=1, le=store.MAX_ID)]
+
+
 def _alerts(user: dict) -> dict:
     return {"alerts": store.list_alerts(user["id"]), "max": store.MAX_ALERTS,
             "server_enabled": mobile_alerts.enabled()}
@@ -225,16 +230,20 @@ def add_alert(body: AlertBody, user: dict = Depends(current_user)):
 
 
 @router.delete("/me/alerts/{aid}")
-def delete_alert(aid: int, user: dict = Depends(current_user)):
+def delete_alert(aid: Aid, user: dict = Depends(current_user)):
     if not store.delete_alert(user["id"], aid):
         raise edgar.EdgarError(404, "没有这条提醒")
     return _alerts(user)
 
 
 @router.post("/me/alerts/{aid}/rearm")
-def rearm_alert(aid: int, user: dict = Depends(current_user)):
+def rearm_alert(aid: Aid, user: dict = Depends(current_user)):
     """触发过的重新打开，接着等下一次。"""
-    if not store.rearm_alert(user["id"], aid):
+    try:
+        found = store.rearm_alert(user["id"], aid)
+    except store.AlertError as e:
+        raise edgar.EdgarError(400, str(e), code=e.code) from None
+    if not found:
         raise edgar.EdgarError(404, "没有这条提醒")
     return _alerts(user)
 

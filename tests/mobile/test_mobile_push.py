@@ -672,6 +672,7 @@ def test_insider_push_only_for_newly_reported_buys(phone):
 def test_insider_buy_is_not_pushed_again_after_seen_expiry(phone, monkeypatch):
     """买入在扫描里一挂 180 天，账本只留 90 天：一直还在的事不能满 90 天就忘掉。"""
     _, _, sdir, expo = phone
+    monkeypatch.setenv("MOBILE_TOKEN_IDLE_DAYS", "0")       # 时钟拨过去半年：别让登录先过期
     t0 = store.time.time()
     clock = [t0]
     monkeypatch.setattr(store.time, "time", lambda: clock[0])

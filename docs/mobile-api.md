@@ -33,7 +33,7 @@
 | GET | `/api/m/me/alerts` | 价格提醒 → `{"alerts": [{"id", "ticker", "kind": "above"\|"below", "price", "created", "triggered_at"}], "max": 50, "server_enabled"}`（见下面「盘中提醒」） |
 | POST | `/api/m/me/alerts` | 加一条 `{"ticker", "kind", "price"}` → 同 GET；填得不对 400，满 50 条 400 `code=alert_limit`，和一条还在等的一模一样 400 `code=alert_duplicate` |
 | DELETE | `/api/m/me/alerts/{id}` | 删一条 → 同 GET；不是自己的 / 没有回 404 |
-| POST | `/api/m/me/alerts/{id}/rearm` | 触发过的重新打开，接着等 → 同 GET；没有回 404 |
+| POST | `/api/m/me/alerts/{id}/rearm` | 触发过的重新打开，接着等 → 同 GET；没有回 404，已经有一条一样的在等回 400 `code=alert_duplicate` |
 | PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}`；安卓可多带 `"fcm"`（Firebase 设备号，见「推送」） |
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
@@ -50,7 +50,7 @@
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/api/m/auth/register/start` | 邮箱注册第一步 `{"invite", "username", "password", "email"}`：查邀请码、用户名、邮箱都能用就发 6 位验证码到邮箱（30 分钟有效），**还不开号、不用掉邀请码** → `{"sent", "minutes"}` |
-| POST | `/api/m/auth/register/verify` | 第二步 `{"email", "code"}`：码对了才开号（邮箱记成已验证）、用掉邀请码 → `{"token", "user"}`；错 5 次这次注册作废 |
+| POST | `/api/m/auth/register/verify` | 第二步 `{"email", "code"}`：码对了才开号（邮箱记成已验证）、用掉邀请码 → `{"token", "user"}`；同一个来源 IP 错 5 次停 15 分钟，总共错 20 次这次注册作废 |
 | POST | `/api/m/auth/register` | 老的直接注册 `{"invite", "username", "password"}` → `{"token", "user"}`。服务器开了邮件时一律回 400 `code=need_email`（老版本 app 提示升级），没开邮件时照旧能用 |
 | POST | `/api/m/auth/login` | 密码登录 `{"username", "password"}` → `{"token", "user"}` |
 | POST | `/api/m/auth/logout` | 作废当前这个 token，它登记的推送设备一起摘掉 |
@@ -82,8 +82,8 @@
 | PATCH | `/api/m/admin/invites/{id}` | 没用过的码改成永久 / 改回按天过期 `{"permanent": true}` → 改后的这一条；改回时仍从生成那天算，超过了立刻失效；用过的或找不到回 404 |
 | DELETE | `/api/m/admin/invites/{id}` | 作废一个还没用的邀请码；用过的或找不到回 404 |
 | GET | `/api/m/admin/users` | 用户列表：`id`、`name`、`is_owner`、`created`、`last_seen`（最近用 token 的时间）、`sessions`（登录着的设备数）、`devices`（登记推送的设备数）、`has_password`、`disabled`（停用了没有）、`me` |
-| POST | `/api/m/admin/users/{id}/reset-code` | 给这个人生成重置码 → `{"code", "name", "minutes"}`；之前没用的作废；停用的账号回 400（先恢复） |
-| POST | `/api/m/admin/users/{id}/sign-out` | 让这个人所有设备退出登录、删掉他的推送设备（手机丢了时用）；不能对自己用 |
+| POST | `/api/m/admin/users/{id}/reset-code` | 给这个人生成重置码 → `{"code", "name", "minutes"}`；之前没用的作废；停用的账号回 400（先恢复）；别的管理员回 400（在服务器上用命令行 `set-password`） |
+| POST | `/api/m/admin/users/{id}/sign-out` | 让这个人所有设备退出登录、删掉他的推送设备（手机丢了时用）；不能对自己、对别的管理员用（400） |
 | POST | `/api/m/admin/users/{id}/disable` | 停用 / 恢复 `{"disabled": true}` → `{"ok", "disabled", "revoked"}`。停用 = 全部登录作废、推送设备摘掉、没用的重置码和邮箱验证码作废，之后密码、Google、重置码都登录不了（403 `code=account_disabled`「账号已停用，找管理员」）；名单、价值区、设置留着，恢复后重新登录接着用。不能对自己、对别的管理员用（400） |
 | POST | `/api/m/admin/users/{id}/delete` | 删号 → `{"ok", "name"}`：和本人在 app 里删号删的是同一批东西，找不回来。不能对自己、对别的管理员用（400） |
 | GET | `/api/m/admin/earnings` | 财报速看的状态：轮询在不在跑、模型配了哪家、最近 10 份各自的结果和用量 |
@@ -128,12 +128,17 @@ python -m app.mobile.store backup /app/jobs/backup-tmp/x.db   # 在线备份 + �
   和限流一样（`MOBILE_TRUST_PROXY`）：服务在反向代理后面却没开它的话，所有人看起来是同一个
   来源，就退回到按用户名锁。用户名不存在和密码不对回同一句话，邀请码不存在 / 用过 / 过期
   也回同一句话。次数在验密码之前就先记上，验对了再撤掉，所以同时发很多个请求也多试不了。
+- 验密码要排队（同时最多算两个），排了 3 秒还没轮到就回 503「服务器正忙」，不算密码输错。
 - token 闲置 90 天（`MOBILE_TOKEN_IDLE_DAYS`）没用过就作废，要重新登录；用一次就续上。
+  它登记的推送设备一起摘掉：三个月没打开过 app 的手机不再收通知，打开重新登录就好。
   「最近用过」一小时最多记一次。
 - **忘了密码**：管理员在 app 的设置 → 管理里给他生成一个重置码（8 位，去掉了 0/O/1/I/L 这类
   容易看错的字符，不分大小写），发给他；他在登录页「忘记密码」里填用户名、重置码、新密码。
-  重置码 15 分钟有效、只能用一次，对他的用户名输错 5 次作废；一个人同时只有一个有效的。
-  重置成功后他别的设备全部退出，连错锁定清零。重置码只存 SHA-256。
+  重置码 15 分钟有效、只能用一次，一个人同时只有一个有效的。同一个来源 IP 输错 5 次停这个来源
+  15 分钟（429），码不作废，各个来源互不影响。重新生成一个就从头数。
+  改了密码、换了或解绑了邮箱，没用的重置码一起作废。
+  重置成功后他别的设备全部退出，连错锁定清零；邮箱和账号邮箱不同的 Google 绑定也解掉（通知邮件里
+  会说），要用就重新绑一次。重置码只存 SHA-256。
 - 删号要再输一次密码，删掉这个人的名单、价值区、设备、通知设置和推送记账。命令行建的、
   没设过密码的账号不能在 app 里删。
 
@@ -146,7 +151,8 @@ app 用原生 Google 登录拿到 ID token 交给服务器，`app/mobile/google.
 过期、签发方，`aud` 必须在 `MOBILE_GOOGLE_CLIENT_IDS` 里。通过后认 `sub`（Google 账号编号）；
 `email` 只在 Google 说验证过时才用。对应到人的顺序：绑过这个 `sub` 的人 → 没绑过但邮箱和某人
 **验证过**的邮箱相同（两边都验证过，当成本人，顺手绑上）→ 都没有就要邀请码开号（不设密码，
-Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号 / 换绑时重新用 Google 确认一次代替密码；没设密码不能
+Google 邮箱记成他的邮箱）。按邮箱自动绑上的会给账号邮箱发一封通知；这个人自己解绑过 Google、或者
+已经绑着另一个 Google 账号时不自动绑，回 400 让他先用原来的方式登录，再到「设置 → 登录方式」里绑。没密码的人改密码 / 删号 / 换绑时重新用 Google 确认一次代替密码；没设密码不能
 解绑 Google（不然再也登不进来）。
 
 ### 绑定邮箱和邮件找回
@@ -154,7 +160,7 @@ Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号 / 换绑�
 邮箱要先发 6 位验证码（30 分钟有效，错 5 次作废，一分钟内不重发）填对了才生效，一个邮箱只能绑
 一个人。忘记密码时填用户名或邮箱，服务器给绑定的邮箱发重置码（和管理员生成的是同一种码、同样
 15 分钟有效），之后照旧走 `/auth/reset`。找不到人、没绑邮箱、发信失败，回应都一样，不让人试出谁有
-账号。发信走 Resend（`app/mobile/mail.py`），没配 key 时这几个接口回 503，app 里显示未开通，
+账号；信在回应之后才发，快慢也一样。发信走 Resend（`app/mobile/mail.py`），没配 key 时这几个接口回 503，app 里显示未开通，
 管理员重置码照常能用。
 
 ### 敏感操作要再确认一次
@@ -174,7 +180,8 @@ Google 邮箱记成他的邮箱）。没密码的人改密码 / 删号 / 换绑�
   拿着偷来的 token 的人不能靠它们试密码。
 - 改动之后发通知邮件（开通了邮件、而且这个人绑着邮箱时）：邮箱被换掉 / 解绑 → 发到**原来的**
   邮箱；绑定 / 换绑 / 解绑 Google、密码被重置码改掉 → 发到绑定的邮箱。回应发出去以后才发信，
-  发不出去只记日志，不影响这次操作。通知里提到别的邮箱时只写 `a***@example.com`。
+  发不出去只记日志，不影响这次操作。发到原来邮箱的那两种写的是「找管理员」：邮箱已经换掉，「忘记密码」
+  的信不会再发到那里。通知里提到别的邮箱时只写 `a***@example.com`。
 
 ### 登录设备
 
@@ -211,7 +218,8 @@ app 要把本机重新登记一次（再调一次 `PUT /me/devices`）。每台�
 `enable-user 名字`（管理员互相停用不了，要停用管理员只能走这里）。
 
 备份：`python -m app.mobile.store backup 路径` 在线备份一份（服务照跑）并做完整性检查；droplet 上
-每天怎么跑见 README「部署到 droplet」。
+每天怎么跑见 README「部署到 droplet」。备份之前先清掉过期的东西：没完成的注册、过期的连错记录
+（带着来源 IP）、邀请码上已删号的用户名（写成「已删除」）。隐私政策里的「一天左右」靠的就是它。
 
 库文件默认在 `jobs/mobile/mobile.db`（compose 里 `jobs` 是持久卷），可以用环境变量 `MOBILE_DB` 改。
 
@@ -853,7 +861,7 @@ handle {
 - 动态的历史最多 14 天，而且是按现在的名单和价值区重算的（见「动态的历史」）；不带 `days` 时
   仍然只有最近一份扫描。
 - 用户自己填的价值区没有「上一次的位置」可比，所以「进入价值区」这类事件只有默认区间能报。
-- 没有邮箱验证和自助找回密码（忘了要找管理员生成重置码）。
+- 没绑邮箱的账号不能自助找回密码（要找管理员生成重置码）。
 - 盘中提醒靠每分钟取一次报价：两轮之间一闪而过的价（冲到又回来）看不到；报价源是 Yahoo 的
   非正式接口。
 - 限流的计数在进程内存里：单进程部署没问题，多进程要换成共享存储。

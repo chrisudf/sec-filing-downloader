@@ -81,7 +81,7 @@ class ResetBody(BaseModel):
 
 
 def _account_error(e: store.AccountError) -> edgar.EdgarError:
-    status = 429 if e.locked else 403 if e.code == "account_disabled" else 400
+    status = 429 if e.locked else {"account_disabled": 403, "busy": 503}.get(e.code, 400)
     return edgar.EdgarError(status, str(e), code=e.code)
 
 
@@ -112,14 +112,15 @@ def login(body: LoginBody, request: Request):
 
 
 @router.post("/auth/reset", dependencies=[Depends(auth_gate)])
-def reset_password(body: ResetBody, background: BackgroundTasks):
+def reset_password(body: ResetBody, background: BackgroundTasks, request: Request):
     try:
-        user, token = store.reset_password(body.username, body.code, body.password)
+        user, token = store.reset_password(body.username, body.code, body.password,
+                                           ip=mobile_limit.client_ip(request))
     except store.AccountError as e:
         raise _account_error(e) from None
     # 重置码可能是管理员给的、也可能是别人拿到了他的邮箱：告诉本人一声
     _notify_mail(background, store.get_email(user["id"]),
-                 mobile_mail.password_reset_text(user["name"]))
+                 mobile_mail.password_reset_text(user["name"], user["google_removed"]))
     return {"token": token, "user": _public_user(user)}
 
 
@@ -190,7 +191,7 @@ def reauth(body: ReauthBody, user: dict = Depends(current_user)):
 
 
 def _notify_mail(background: BackgroundTasks, to: str | None, subject_text: tuple[str, str]) -> None:
-    """「你的账号刚被改了」的通知：回应发出去以后再发信，发不出去只记日志，不影响这次操作。
+    """「你的账号刚被改了」的通知、找回密码的信：回应发出去以后再发，发不出去只记日志，不影响这次操作。
     没开通邮件、这个人没绑邮箱就不发。"""
     if not to or not mobile_mail.enabled():
         return
@@ -264,7 +265,7 @@ def auth_config():
 
 
 @router.post("/auth/google", dependencies=[Depends(auth_gate)])
-def google_auth(body: GoogleBody):
+def google_auth(body: GoogleBody, background: BackgroundTasks):
     """用 Google 登录。这个 Google 账号还没对应到人时：没带邀请码回 409 code=need_invite
     （app 接着问邀请码和用户名再调一次），带了就开号。"""
     try:
@@ -279,6 +280,9 @@ def google_auth(body: GoogleBody):
     except store.AccountError as e:
         raise _account_error(e) from None
     user, token = found
+    if user.get("google_linked"):       # 按邮箱自动绑上的，和手动绑一样告诉本人
+        _notify_mail(background, store.get_email(user["id"]),
+                     mobile_mail.google_linked_text(user["name"], g["email"]))
     return {"token": token, "user": _public_user(user)}
 
 
@@ -348,12 +352,15 @@ def register_start(body: SignupBody, request: Request):
     """邮箱注册第一步：邀请码、用户名、邮箱都能用就发验证码，填对了（/auth/register/verify）才开号。"""
     if not mobile_mail.enabled():
         raise edgar.EdgarError(503, "服务器还没开通邮件")
-    throttle(mobile_limit.MAIL, mobile_limit.client_ip(request))
+    # 真要发信了才扣额度：邀请码、用户名填错几次，不该让同一个家里的人一小时不能注册
+    who = mobile_limit.client_ip(request)
+    throttle(mobile_limit.MAIL, who, count=False)
     try:
         email, code = store.start_signup(body.invite, body.username, body.password, body.email)
     except store.AccountError as e:
         raise _account_error(e) from None
     try:
+        throttle(mobile_limit.MAIL, who)
         _send(email, mobile_mail.signup_text(code, store.EMAIL_CODE_MINUTES))
     except edgar.EdgarError:
         store.drop_signup(email, code)
@@ -362,9 +369,9 @@ def register_start(body: SignupBody, request: Request):
 
 
 @router.post("/auth/register/verify", dependencies=[Depends(auth_gate)])
-def register_verify(body: SignupVerifyBody):
+def register_verify(body: SignupVerifyBody, request: Request):
     try:
-        user, token = store.confirm_signup(body.email, body.code)
+        user, token = store.confirm_signup(body.email, body.code, ip=mobile_limit.client_ip(request))
     except store.AccountError as e:
         raise _account_error(e) from None
     return {"token": token, "user": _public_user(user)}
@@ -380,12 +387,17 @@ def start_email(body: EmailBody, user: dict = Depends(current_user)):
         _require_reauth(user, body.password, body.id_token)
     except store.AccountError as e:
         raise _account_error(e) from None
-    throttle(mobile_limit.MAIL, str(user["id"]))
+    throttle(mobile_limit.MAIL, str(user["id"]), count=False)
     try:
         email, code = store.start_email_verify(user["id"], body.email)
     except store.AccountError as e:
         raise _account_error(e) from None
-    _send(email, mobile_mail.verify_text(code, store.EMAIL_CODE_MINUTES))
+    try:
+        throttle(mobile_limit.MAIL, str(user["id"]))
+        _send(email, mobile_mail.verify_text(code, store.EMAIL_CODE_MINUTES))
+    except edgar.EdgarError:
+        store.drop_email_code(user["id"], code)
+        raise
     return {"sent": email, "minutes": store.EMAIL_CODE_MINUTES}
 
 
@@ -431,18 +443,14 @@ def remove_email(background: BackgroundTasks, user: dict = Depends(current_user)
 
 
 @router.post("/auth/forgot", dependencies=[Depends(auth_gate)])
-def forgot(body: ForgotBody, request: Request):
+def forgot(body: ForgotBody, request: Request, background: BackgroundTasks):
     """忘记密码：给这个用户名 / 邮箱绑定的邮箱发重置码，之后走 /auth/reset。
-    有没有这个人、绑没绑邮箱，回应都一样（不让人试出谁有账号）。"""
+    有没有这个人、绑没绑邮箱，回应都一样（不让人试出谁有账号）：额度一律先扣，信在回应之后发。"""
     if not mobile_mail.enabled():
         raise edgar.EdgarError(503, "服务器还没开通邮件，找管理员要重置码")
     throttle(mobile_limit.MAIL, mobile_limit.client_ip(request))
     found = store.start_email_reset(body.login)
     if found:
         email, name, code = found
-        try:
-            mobile_mail.send(email, *mobile_mail.reset_text(name, code, store.RESET_MINUTES))
-        except mobile_mail.MailError as e:
-            # 不把「发失败」告诉对方：那等于告诉他这个人存在并且绑了邮箱
-            log.warning("mobile mail (reset): %s", e)
+        _notify_mail(background, email, mobile_mail.reset_text(name, code, store.RESET_MINUTES))
     return {"ok": True, "minutes": store.RESET_MINUTES}
