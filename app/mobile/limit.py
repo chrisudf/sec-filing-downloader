@@ -40,8 +40,8 @@ class Limiter:
     def reset(self) -> None:
         self._hits.clear()
 
-    def allow(self, bucket: tuple, who: str) -> float:
-        """记一次。没超返回 0；超了返回还要等几秒（这一次不计数）。"""
+    def allow(self, bucket: tuple, who: str, *, count: bool = True) -> float:
+        """记一次。没超返回 0；超了返回还要等几秒（这一次不计数）。count=False 只看不记。"""
         name, limit, per = bucket
         now = self._clock()
         q = self._hits.setdefault((name, who), deque())
@@ -49,6 +49,8 @@ class Limiter:
             q.popleft()
         if len(q) >= limit:
             return max(per - (now - q[0]), 0.1)
+        if not count:
+            return 0.0
         q.append(now)
         if len(self._hits) > _MAX_KEYS:
             self._prune(now)

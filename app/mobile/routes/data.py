@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import os
 
 from fastapi import APIRouter, Depends, Header, Query, Request, WebSocket, WebSocketDisconnect
@@ -371,6 +372,14 @@ STREAM_AUTH_TIMEOUT = 10.0      # 连上后多久内要发 token
 STREAM_RECHECK = 300.0          # 多久重查一次 token（退出登录 / 改密码后别的设备要断）
 
 
+async def _receive(ws: WebSocket):
+    """收一条消息并解析。二进制帧、不是 JSON、嵌套太深都算格式不对，抛 ValueError。"""
+    try:
+        return json.loads(await ws.receive_text())
+    except (KeyError, TypeError, RecursionError) as e:
+        raise ValueError("消息格式不对") from e
+
+
 @router.websocket("/stream")
 async def stream(ws: WebSocket):
     """推送报价。协议见 mobile_stream 文件头。token 走第一条消息而不是 URL：
@@ -380,8 +389,9 @@ async def stream(ws: WebSocket):
         await ws.close(4403)
         return
     try:
-        first = await asyncio.wait_for(ws.receive_json(), STREAM_AUTH_TIMEOUT)
+        first = await asyncio.wait_for(_receive(ws), STREAM_AUTH_TIMEOUT)
         token = str(first.get("token") or "") if isinstance(first, dict) else ""
+        token.encode()                  # 带孤立代理字符的转不了 UTF-8，这里就抛 ValueError
     except ValueError:
         await ws.close(1003)
         return
@@ -401,7 +411,7 @@ async def stream(ws: WebSocket):
     try:
         while True:
             try:
-                msg = await asyncio.wait_for(ws.receive_json(), STREAM_RECHECK)
+                msg = await asyncio.wait_for(_receive(ws), STREAM_RECHECK)
             except asyncio.TimeoutError:
                 msg = None
             if store.user_for_token(token) is None:
@@ -441,7 +451,8 @@ def scan_tickers(authorization: str | None = Header(default=None)):
     if not key:
         raise edgar.EdgarError(404, "未启用")
     scheme, _, given = (authorization or "").partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip(), key):
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+            given.strip().encode(), key.encode()):         # 比 bytes：带非英文字符的 str 会抛错
         raise edgar.EdgarError(401, "密钥不对")
     known = set(scanner_config(tc.SCANNER_DIR)["tickers"])
     # 手机默认名单里 scanner 没有的排最前：跟随默认的人在库里没有名单行，watched_tickers 数不到

@@ -27,7 +27,7 @@ def test_reset_code_sets_password_and_signs_out_everywhere(db):
     assert len(code) == 8 and set(code) <= set(store.RESET_ALPHABET)
     assert code.encode() not in db.read_bytes()                       # 只存摘要
     user, token = store.reset_password("ALICE", f" {code[:4].lower()}-{code[4:]} ", PW2, path=db)
-    assert user == {"id": uid, "name": "alice", "is_owner": False}
+    assert user == {"id": uid, "name": "alice", "is_owner": False, "google_removed": False}
     assert store.user_for_token(old_token, path=db) is None           # 旧设备全部退出
     assert store.user_for_token(token, path=db)["id"] == uid
     store.login("alice", PW2, path=db)

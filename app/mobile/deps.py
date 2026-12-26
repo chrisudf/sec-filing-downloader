@@ -42,8 +42,9 @@ def owner_confirmed(user: dict = Depends(owner_user)) -> dict:
     return user
 
 
-def throttle(bucket: tuple, who: str) -> None:
-    wait = mobile_limit.limiter.allow(bucket, who)
+def throttle(bucket: tuple, who: str, *, count: bool = True) -> None:
+    """超了回 429。count=False：只看还有没有额度，先不扣。"""
+    wait = mobile_limit.limiter.allow(bucket, who, count=count)
     if wait:
         raise edgar.EdgarError(429, f"请求太频繁，{int(wait) + 1} 秒后再试")
 
