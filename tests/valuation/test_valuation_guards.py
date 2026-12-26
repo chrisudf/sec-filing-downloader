@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from app.services.valuation_checks import _validate_judgment
+from valuation.xbrl_basis import consecutive
 
 # ---- 按 test_pure.py 的手法，从生产源码逐字抽出 vintage_warnings 再 exec。
 # engine.py 是模块级脚本（import 即执行、要 sys.argv），不能直接 import；
@@ -29,13 +30,13 @@ _SEG = [ast.get_source_segment(_SRC, n) for n in ast.parse(_SRC).body
                        "dcf_nm_check", "leg_multiple_crosscheck", "blend_legs",
                        "fcf_caliber_warnings", "estimate_change_evidence",
                        "trailing_basis_position", "dual_basis_warning",
-                       "_pctile_rank")]
+                       "_pctile_rank", "steady_thin_margin", "no_fcf_anchor")]
 # _isnum 是这些函数共用的模块级谓词（排除 bool），必须一起抽——
 # 否则 exec 出来的命名空间里没有它，全部 NameError
-assert len(_SEG) == 18, _SEG
+assert len(_SEG) == 20, _SEG
 # 抽出来的函数在裸命名空间里 exec —— 生产代码里的模块级 import 不会跟着来。
 # estimate_change_evidence 用了 json/re，不喂进去就是 NameError（实测）。
-_NS = {"json": json, "re": re, "date": date}
+_NS = {"json": json, "re": re, "date": date, "consecutive": consecutive, "PE_OPM_FLOOR": 0.02}
 exec(chr(10).join(_SEG), _NS)
 _isnum = _NS["_isnum"]
 vintage_warnings = _NS["vintage_warnings"]
@@ -1130,7 +1131,7 @@ def test_std_seg1_share_type_guard():
 def test_prev_core_includes_other_income_and_segments():
     from app.services.valuation_service import _prev_core
     prev = dict(_mk(), date="2026-09-01", ticker="AMZN", price=200.0,
-                semantics_version=4, manifest_latest="2026-06-30")
+                semantics_version=5, manifest_latest="2026-06-30")
     core = _prev_core(prev)
     for k in ("other_income", "other_income_note", "seg1", "seg2", "seg1_share",
               "date", "adj_ni", "net_cash", "fwd_shares", "scenarios", "rationale"):
@@ -1617,7 +1618,7 @@ def test_cover_band_edges(q, kind):
 
 def _stale(**kw):
     from app.services.valuation_service import _prev_stale_reason
-    prev = dict(ticker="JOYY", semantics_version=4, manifest_latest="2025-12-31",
+    prev = dict(ticker="JOYY", semantics_version=5, manifest_latest="2025-12-31",
                 price=80.0, adr_multiple=22.0)
     prev.update(kw.pop("prev", {}))
     args = dict(ticker="JOYY", mode="standard", latest_report="2025-12-31", price=80.0,
@@ -1630,7 +1631,7 @@ def test_prev_stale_reason_existing_triggers():
     """抽成纯函数前后同答：标的、语义版本、新报告期、现价 >15%。"""
     assert _stale() is None
     assert _stale(ticker="BIDU") == "标的不符"
-    assert "语义版本 v4 != v3" in _stale(mode="financials")
+    assert "语义版本 v5 != v4" in _stale(mode="financials")
     assert "出现新报告期 2026-06-30" in _stale(latest_report="2026-06-30")
     assert "+19%" in _stale(price=95.0)
     assert _stale(price=91.0) is None                 # +13.75% 不失效
@@ -1643,7 +1644,7 @@ def test_prev_stale_reason_adr_basis_change():
     assert _stale(adr_multiple=22.1) is None          # 0.5% 内是同一口径
     # 旧 config 没有 adr_multiple 键：按 1 处理——本土票不变，改成 ADR 的失效
     from app.services.valuation_service import _prev_stale_reason
-    old = dict(ticker="SKM", semantics_version=4, price=35.0)
+    old = dict(ticker="SKM", semantics_version=5, price=35.0)
     assert _prev_stale_reason(old, ticker="SKM", mode="standard", latest_report="",
                               price=35.0, adr_multiple=1.0) is None
     assert "5/9" in _prev_stale_reason(old, ticker="SKM", mode="standard", latest_report="",

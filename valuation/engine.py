@@ -562,9 +562,14 @@ def other_income_crosscheck(facts, other_income, eps1, fwd_shares,
     def _ttm(name):
         # facts 存原始美元，cfg / ttm_m 一律 $M —— 与 engine 其余处的 /1e6 同源。
         # 不换算会把 AMZN 的差额印成 "-81,753,999,000M"（首版实测）。
-        q = (facts or {}).get(name + "_quarterly") or {}
-        vals = [v for _, v in sorted(q.items())[-4:] if _isnum(v)]
-        return sum(vals) / 1e6 if len(vals) == 4 else None
+        # 四季要连着、末季离最新数据不超过 120 天，否则不是 TTM（SPCX 缺两季、META 停在 2012 年）
+        q = sorted(((facts or {}).get(name + "_quarterly") or {}).items())[-4:]
+        if len(q) != 4 or not all(_isnum(v) for _, v in q) or not consecutive([k for k, _ in q]):
+            return None
+        anchor = (facts or {}).get("data_latest")
+        if anchor and (date.fromisoformat(anchor) - date.fromisoformat(q[-1][0])).days > 120:
+            return None
+        return sum(v for _, v in q) / 1e6
 
     ii, ie, on = (_ttm("interest_income"), _ttm("interest_expense_nonop"),
                   _ttm("other_nonop"))
@@ -650,6 +655,42 @@ def hist_fcf_margins(facts):
     return out
 
 
+PE_OPM_FLOOR = 0.02      # 营业利润率、FCF 率低于 2% 视为近零，PE 腿、DCF 腿不进综合
+
+
+def steady_thin_margin(margins, latest, years=5, floor=PE_OPM_FLOOR):
+    """天生薄利、但年年稳定为正的公司（药品分销、超市）自己的界线 -> 小数，或 None（按 2% 判）。
+
+    2% 是给「接近不赚钱」的公司设的。麦克森营业利润率十年都在 1.5% 上下，每股盈利 30 多美元，
+    照 2% 判就成了「没有定价意义」。近 5 个财年都为正、最差一年不低于中位数的一半，才算稳定；
+    界线取中位数的一半。只看申报的历史，不看情景假设——判断层改假设不能把腿投票回来。
+    latest = 最近一个财年末：那年已经不报这个数的（伯克希尔的营业利润停在 2012 年）不算。"""
+    last = margins[-years:]
+    if len(last) < 4 or last[-1][0] != latest or int(latest[:4]) - int(last[0][0][:4]) > years:
+        return None
+    m = [v for _, v in last]
+    if min(m) <= 0:
+        return None
+    med = sorted(m)[len(m) // 2]
+    if min(m) < med / 2 or med / 2 >= floor:
+        return None
+    return med / 2
+
+
+def hist_op_margins(facts):
+    """历年营业利润率 -> [(财年末, 利润率), ...]，只用公司自己申报的营业利润。"""
+    facts = facts or {}
+    rev, op = facts.get("revenue_annual") or {}, facts.get("op_income_annual") or {}
+    derived = set((facts.get("op_income_derived") or {}).get("annual", ()))
+    return [(k, op[k] / rev[k]) for k in sorted(rev)
+            if k not in derived and _isnum(op.get(k)) and _isnum(rev[k]) and rev[k] > 0]
+
+
+def no_fcf_anchor(fcf_base, rev0, fcf_floor=None):
+    """TTM 自由现金流小到当不了锚。dcf_nm_check 和 dcf_diag_warnings 共用这一条，不能各写各的。"""
+    return not fcf_base > (PE_OPM_FLOOR if fcf_floor is None else fcf_floor) * rev0
+
+
 def terminal_margin_warnings(hist, scenarios, gate=1.0, window=10, tol=0.005):
     """终值 FCF 利润率 vs 该公司自己的历史最好年份 -> [[level, msg], ...]。
 
@@ -721,6 +762,20 @@ def terminal_sensitivity(dcf_fn, tv_pv_share, margins, base_ps, delta=0.02, gate
              f"（±{max(abs(ps_hi - base_ps), abs(base_ps - ps_lo)) / abs(base_ps):.0%}）。"
              "读 DCF 腿之前先确认这个数有依据"]]
 
+
+def inverted_blends(scenarios):
+    """三档综合价没有按 bear ≤ base ≤ bull 排 -> [[level, msg]]。
+
+    校验层只管假设的排序。某一档的腿被剔掉以后，各档其实在用不同的方法，bear 可能高过 base。
+    只打黄旗：打红旗会退回判断层，最省力的消法是去凑假设。"""
+    v = [(n, scenarios[n]) for n in ("bear", "base", "bull") if n in scenarios]
+    if all(a["blend"] <= b["blend"] for (_, a), (_, b) in zip(v, v[1:])):
+        return []
+    legs = "；".join(f"{n} {s['blend']:,.1f}（{'+'.join(m.upper() for m in s['blend_methods'])}）" for n, s in v)
+    return [["yellow", f"三档综合价倒挂：{legs}——各档参与综合的方法不同或假设互相抵消，"
+                       "高低不能直接当悲观、乐观读，请分别看各法"]]
+
+
 VINTAGE = _vintage(manifest, cfg["date"])
 # PENDING_10Q（业绩 8-K 已出、10-Q 未交）：本次运行的判断层已被强制按新闻稿滚动
 # TTM（ttm_revenue_override），估的是 8-K 覆盖的那个季度——vintage 归档键若仍用
@@ -751,6 +806,18 @@ def dcf(rev0, g0, gN, margins, wacc, tg, net_cash, shares, years=10):
                 tv_pv_share=round(tv_pv / (pv + tv_pv), 4) if pv + tv_pv > 0 else None,
                 pv_explicit=round(pv), tv_pv=round(tv_pv))
     return equity / shares, equity, diag
+
+
+def in_musd(series, keys):
+    """各期的值（$M）；没有申报的期是 None，不是 0——写成 0 会把自由现金流算成经营现金流。"""
+    return [round(series[k] / 1e6) if _isnum((series or {}).get(k)) else None for k in keys]
+
+
+def _near(series, end, max_days=100):
+    """时点科目离 end 不超过 max_days 的最近一期的值；没有就 None。"""
+    s = [(k, v) for k, v in (series or {}).items()
+         if abs((date.fromisoformat(k) - date.fromisoformat(end)).days) <= max_days]
+    return max(s)[1] if s else None
 
 
 def tail(dic, n):
@@ -1003,7 +1070,7 @@ def finance_lease_check(facts, shares, mcap, in_net_cash, blend_methods, weights
              "租赁设备算进资本开支，口径才一致"]], diag
 
 
-def dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0):
+def dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0, fcf_floor=None):
     """DCF 腿的 n.m. 闸（对称补齐 pe_nm / sotp_nm）-> (nm: bool, reason: str|None)。
 
     此前 PE 腿有 `pe_nm`、SOTP 腿有 `sotp_nm`，唯独 DCF 腿在 blend_methods 里
@@ -1020,7 +1087,8 @@ def dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0):
       ① pre_fcf：TTM FCF <= 2% 营收。与 dcf_diag_warnings 同一条谓词——那里
          据此承认『DCF权益/TTM FCF』护栏"未生效"。**校验一条腿的护栏跑不起来
          时，这条腿不该有投票权**，这是同一个事实的两半。判据取自 reported TTM，
-         与情景假设无关。
+         与情景假设无关。天生薄利但年年为正的公司另有界线（fcf_floor，见
+         steady_thin_margin），同样只取自申报的历史。
       ② dcf_ps <= 0：负数进算术平均没有估值语义（今天已是 red，但仍留在综合里）。
       ③ pv_explicit <= 0 的退化形态（tv_pv_share 为 None 而 tv_pv > 0）：显式期
          现值非正 = 估值 100% 押终值，比 >75% 更极端。
@@ -1031,9 +1099,9 @@ def dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0):
     """
     if dcf_ps <= 0:
         return True, f"DCF 每股价值 {dcf_ps:.1f} <= 0"
-    if not (fcf_base > 0.02 * rev0):
+    if no_fcf_anchor(fcf_base, rev0, fcf_floor):
         return True, (f"TTM FCF {fcf_base:,.0f}M 占营收 {fcf_base / rev0:.1%} "
-                      "(<=2%)，『DCF权益/TTM FCF』护栏无法生效")
+                      f"(<={(PE_OPM_FLOOR if fcf_floor is None else fcf_floor) * 100:.2g}%)，『DCF权益/TTM FCF』护栏无法生效")
     if ddiag.get("tv_pv_share") is None and (ddiag.get("tv_pv") or 0) > 0:
         return True, (f"显式期现值非正（{ddiag.get('pv_explicit') or 0:,.0f}M），"
                       "估值 100% 押终值")
@@ -1153,7 +1221,7 @@ def blend_legs(vals, blend_methods, weights):
     return blend, spread, rng
 
 
-def dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, ocf):
+def dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, ocf, fcf_floor=None):
     """DCF 三道巡航护栏（第10年营收倍数 / 终值占比 / P/FCF 界外）-> [[level, msg]]。
 
     从情景循环抽出的纯函数（派生诊断量写回 ddiag），便于按 test_valuation_guards
@@ -1171,7 +1239,7 @@ def dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, ocf):
     warnings = []
     # pre-FCF 判据 = P/FCF 护栏闸门的补集（fcf_base <= 2% 营收），两处必须同一条：
     # 各设一条会出现"P/FCF 护栏认定无意义、TV 红旗却按有意义打回"的自相矛盾
-    pre_fcf = not (fcf_base > 0.02 * rev0)
+    pre_fcf = no_fcf_anchor(fcf_base, rev0, fcf_floor)
     if ddiag["yrN_rev_multiple"] and ddiag["yrN_rev_multiple"] > 8:
         warnings.append(["red", f"DCF 第10年营收为 TTM 的 {ddiag['yrN_rev_multiple']:.1f} 倍"
                                 "（>8x，隐含 10 年 CAGR >23%）——增长路径过于激进"])
@@ -1452,22 +1520,33 @@ if MODE == "financials":
     gw = facts.get("goodwill_instant") or {}
     it = facts.get("intangibles_instant") or {}
     eq_end, eq_val = list(eq.items())[-1]
+    # 优先股不归普通股股东（GS 占权益 12%）。有的公司只在年报里标（BAC），所以放宽到一年多；
+    # 更早的是停用的标签（JPM 有一个停在 2009 年），不用
+    pref_eq = _near(facts.get("preferred_equity_instant"), eq_end, 400) or 0
     tbv = round((eq_val - (list(gw.values())[-1] if gw else 0)
-                 - (list(it.values())[-1] if it else 0)) / 1e6)
+                 - (list(it.values())[-1] if it else 0) - pref_eq) / 1e6)
     # 每股 TBV 的分母用**时点流通股**，与 ptbv_band 的历史序列同源（PR #3 review）：
     # TBV 是时点存量，配加权平均稀释股数是流量均值配存量——增发季（SOFI 型）加权数
     # ≈期末股数的一半，当前每股 TBV 被高估近一倍，拿它去比一条按时点股数算出来的
     # 历史带，等于两个口径相减，锚给出的目标价系统性偏错。
     # 注意只换这一个分母：adj_eps 必须继续用加权稀释股数（GAAP EPS 口径），
     # 把 cfg["shares"] 全局换掉会把 EPS 一起算错。
-    _sho = facts.get("shares_outstanding_instant") or {}
-    if _sho:
-        tbv_shares = round(list(_sho.values())[-1] / 1e6, 1)
+    # 时点股数也要和权益同期、大于 0：IBKR 的停在 2015 年，HOOD 的最后一期是 0
+    _sho = _near(facts.get("shares_outstanding_instant"), eq_end)
+    if _sho and _sho > 0:
+        # XBRL 是普通股股数，cfg["shares"] 已折成 ADR，这里也要折
+        tbv_shares = round(_sho / 1e6 / (cfg.get("adr_multiple") or 1.0), 4)
         tbv_shares_basis = "instant"
     else:
         tbv_shares = cfg["shares"]
         tbv_shares_basis = "weighted_avg_fallback"
     tbv_ps = tbv / tbv_shares
+    # 有形账面值为负或薄到股价的 1/25 以下（目标 P/TBV 上限才 8 倍）：靠收购长大的券商
+    # （LPLA）常见，这时「账面值 × 倍数」没有意义
+    tbv_nm = tbv <= 0 or tbv_ps < cfg["price"] / 25
+    # 优先股股息：每股盈利是归普通股的。按最近十二个月的金额从净利里扣，它不随利润涨跌
+    pref_div = (facts.get("preferred_dividends_ttm") or 0) / 1e6
+    adj_ni_common = cfg["adj_ni"] - pref_div
 
     out = dict(
         ticker=cfg["ticker"], name=cfg["name"], date=cfg["date"], mode="financials",
@@ -1477,7 +1556,9 @@ if MODE == "financials":
         # v3（2026-09-06）：跨情景排序 + 亏损协议（nm<=0 → pe=0，PE 腿 n.m. 剔出
         # 综合）+ 微利守卫——亏损/微利票的综合从「假微利 × 倍数」变成 P/TBV 单腿，
         # 目标价的产生方式结构性改变，v2 样本不可与 v3 混聚，连续性锚跨版本失效重建
-        semantics_version=3,
+        # v4（2026-12-26）：有形账面值和每股盈利都改成归普通股（减优先股、减优先股股息）；
+        # 有形账面值为负或太薄时 P/TBV 腿退出综合
+        semantics_version=4,
         blend_weights={m: BLEND_W[m] for m in ("pe", "ptbv")},
         meta=dict(price=cfg["price"], mcap=cfg["mcap"], shares=cfg["shares"],
                   fwd_shares=cfg["fwd_shares"], fwd_label=cfg["fwd_label"],
@@ -1485,6 +1566,8 @@ if MODE == "financials":
                   # 分母与口径都要可见：报告/verify 要用同一个数，读者也要能看出
                   # 这次是时点股数还是退回了加权稀释
                   tbv_shares=tbv_shares, tbv_shares_basis=tbv_shares_basis,
+                  preferred_equity=round(pref_eq / 1e6), preferred_dividends=round(pref_div, 6),
+                  ptbv_nm=tbv_nm, judge=cfg.get("judge"),
                   adr_multiple=cfg.get("adr_multiple", 1.0),
                   currency=cfg.get("currency", "USD"), vintage=VINTAGE,
                   # XBRL 结构化数据的期末——与 vintage.report_end（定期报告期末）
@@ -1492,9 +1575,9 @@ if MODE == "financials":
                   # （TSM 实测 report_end=2026-06-30 而 data_latest=2024-12-31），
                   # 报告里标注"哪些行还停在旧窗口"必须用这个。
                   data_latest=facts.get("data_latest")),
-        ttm=ttm_m, adj_ni=cfg["adj_ni"], adj_eps=round(cfg["adj_ni"] / cfg["shares"], 2),
+        ttm=ttm_m, adj_ni=cfg["adj_ni"], adj_eps=round(adj_ni_common / cfg["shares"], 2),
         rev0_musd=rev0,         # 未取整的营收基准，Excel 用它（见 standard 分支）
-        rote_ttm=round(cfg["adj_ni"] / tbv, 4),
+        rote_ttm=None if tbv_nm else round(adj_ni_common / tbv, 4),
         notes=cfg["notes"], rationale=cfg["rationale"], adj_note=cfg["adj_note"],
         rev0_note=rev0_note, scenarios={}, manifest=manifest,
         # 情景无关警告的全局通道（0015，与 standard 同构）
@@ -1504,18 +1587,22 @@ if MODE == "financials":
     for name, s in cfg["scenarios"].items():
         rev1 = rev0 * (1 + s["g"])
         ni1 = rev1 * s["nm"]
-        eps1 = ni1 / cfg["fwd_shares"]
+        eps1 = (ni1 - pref_div) / cfg["fwd_shares"]
         pe_ps = eps1 * s["pe"]
         ptbv_ps = tbv_ps * s["ptbv"]
-        rote1 = ni1 / tbv
-        justified = (rote1 - s["tg"]) / (s["wacc"] - s["tg"])
+        rote1 = None if tbv_nm else (ni1 - pref_div) / tbv
+        justified = None if tbv_nm else (rote1 - s["tg"]) / (s["wacc"] - s["tg"])
         # 近零/亏损守卫（fin v3，镜像 standard 的 pe_nm）：亏损（校验层已强制
         # pe=0）或微利（nm<1%）时「盈利×倍数」是除法事故不是估值——刚扭亏票
         # 的 bear 假微利 × 15-30x 会把一个 ≈0 的数字当估值腿拖低综合（standard
         # 的 COIN 实测同型）。PE 腿标 n.m. 退出综合，综合退化为 P/TBV 单腿；
         # pe_target 仍照算并展示——退出综合 ≠ 隐藏。
         pe_nm = eps1 <= 0 or s["nm"] < 0.01
-        blend_methods = (["pe"] if not pe_nm else []) + ["ptbv"]
+        blend_methods = (["pe"] if not pe_nm else []) + ([] if tbv_nm else ["ptbv"])
+        # 两条腿都不能用时留一条占位并打红旗，不交出空的综合价
+        _all_nm = not blend_methods
+        if _all_nm:
+            blend_methods = ["pe"]
         _vals = {"pe": pe_ps, "ptbv": ptbv_ps}
         _wsum = sum(BLEND_W[m] for m in blend_methods)
         blend = (sum(_vals[m] * BLEND_W[m] for m in blend_methods) / _wsum
@@ -1529,9 +1616,10 @@ if MODE == "financials":
         # financials 此前无 warnings/diagnostics 通道——TODO 里挂了两轮的项，
         # 带子进来时必须一起开通，否则检查结果没地方去
         ddiag = {}
-        warnings = pe_band_check(name, s["ptbv"], facts.get("ptbv_band"), ddiag,
-                                 label="P/TBV", diag_key="ptbv_vs_history",
-                                 hard_cap=8)   # fin 校验层的 ptbv 硬上界是 8，不是 60
+        warnings = [] if tbv_nm else pe_band_check(
+            name, s["ptbv"], facts.get("ptbv_band"), ddiag,
+            label="P/TBV", diag_key="ptbv_vs_history",
+            hard_cap=8)   # fin 校验层的 ptbv 硬上界是 8，不是 60
         # 目标 PE 的历史带比对：pe_band 对 financials facts 同样生成（fetch_facts
         # 的 PE 带无 mode 门禁），此前却只查了 P/TBV 腿——PE 腿的倍数假设无任何
         # 历史对照。PE 腿 n.m. 时跳过：对已声明不适用的倍数比对只会产出必然的
@@ -1541,15 +1629,20 @@ if MODE == "financials":
         if pe_nm:
             warnings.append(["yellow",
                              f"{name} PE 腿 n.m.（eps1 {eps1:.2f} / nm {s['nm']:.1%}——亏损或"
-                             "微利下『盈利×倍数』无定价意义），综合退化为 P/TBV 单腿"])
+                             "微利下『盈利×倍数』无定价意义）"
+                             + ("" if tbv_nm else "，综合退化为 P/TBV 单腿")])
+        if _all_nm:
+            warnings.append(["red", f"{name} PE 与 P/TBV 两条腿都不适用，综合价只是 PE 腿占位"
+                                    "——该情景没有可用的估值支撑"])
         if spread and spread > 2:
             warnings.append(["yellow", f"方法离散度 {spread}x（>2x）——各法分歧大，"
                                        "综合可信度降低"])
         out["scenarios"][name] = dict(
             assumptions=s, rev1=round(rev1), ni1=round(ni1), eps1=round(eps1, 2),
-            pe_target=round(pe_ps, 1), ptbv_ps=round(ptbv_ps, 1),
-            rote1=round(rote1, 4), justified_ptbv=round(justified, 2),
-            justified_ps=round(tbv_ps * justified, 1),
+            pe_target=round(pe_ps, 1), ptbv_ps=None if tbv_nm else round(ptbv_ps, 1),
+            rote1=None if tbv_nm else round(rote1, 4),
+            justified_ptbv=None if tbv_nm else round(justified, 2),
+            justified_ps=None if tbv_nm else round(tbv_ps * justified, 1),
             blend=round(blend, 1), upside=round(blend / cfg["price"] - 1, 4),
             # eps1<=0 时 fwd_pe 是负数假读数（nm=0 更会直接除零），与 standard 同法置 None
             fwd_pe=round(cfg["price"] / eps1, 1) if eps1 > 0 else None,
@@ -1571,6 +1664,25 @@ if MODE == "financials":
         out["scenarios"]["base"]["warnings"].append(
             ["yellow", f"base 综合较现价偏离 {_dev:+.0%}（>±35%）——请核对 base 假设"
                        "或在注记中显式说明为何与市场定价分歧"])
+    out["warnings_global"] += inverted_blends(out["scenarios"])
+    if tbv_nm:
+        out["warnings_global"].append(
+            ["yellow", f"每股有形账面值 {tbv_ps:.2f}（权益减商誉、无形资产、优先股后 {tbv:,}M）为负或不到股价的 "
+                       "1/25，『账面值 × 倍数』没有意义：P/TBV 腿退出综合，只看 PE 腿"])
+    if pref_div > 0.01 * abs(cfg["adj_ni"]) and not pref_eq:
+        out["warnings_global"].append(
+            ["yellow", f"净利里有 {pref_div:,.0f}M 不归普通股，但 XBRL 没单独标优先股金额：有形账面值可能没扣优先股，"
+                       "P/TBV 法会偏高，请对照资产负债表"])
+    if pref_eq > 0.01 * eq_val and not pref_div:
+        out["warnings_global"].append(
+            ["yellow", f"权益里有 {pref_eq / 1e6:,.0f}M 优先股，但 XBRL 里取不到优先股股息：每股盈利没有扣，"
+                       "PE 法会偏高，请对照利润表的「归普通股股东净利」"])
+    if tbv_shares_basis != "instant":
+        _last = max(facts.get("shares_outstanding_instant") or {}, default=None)
+        out["warnings_global"].append(
+            ["yellow", "每股有形账面值的分母退回加权稀释股数："
+                       + (f"XBRL 时点流通股停在 {_last} 或为 0" if _last else "XBRL 没有时点流通股")
+                       + "。刚增发过的公司每股值会偏高"])
     # 时效护栏：fin cfg 没有 net_cash 假设——vintage_warnings 内部把资产负债表
     # 锚退到 TBV 口径（见该函数注释），时点混用逻辑与 standard 同构。
     # 数据事实与情景无关，进全局通道（0015）
@@ -1590,7 +1702,8 @@ if MODE == "financials":
     s = cfg["scenarios"]["base"]
     rote_b = out["scenarios"]["base"]["rote1"]
     sens = {}
-    for w in (s["wacc"] - 0.01, s["wacc"] - 0.005, s["wacc"], s["wacc"] + 0.005, s["wacc"] + 0.01):
+    for w in () if tbv_nm else (s["wacc"] - 0.01, s["wacc"] - 0.005, s["wacc"],
+                                s["wacc"] + 0.005, s["wacc"] + 0.01):
         row = {}
         for g in (s["tg"] - 0.01, s["tg"] - 0.005, s["tg"], s["tg"] + 0.005, s["tg"] + 0.01):
             row[round(g, 4)] = round(tbv_ps * (rote_b - g) / (round(w, 4) - g), 1)
@@ -1600,19 +1713,20 @@ if MODE == "financials":
     a_keys, a_rev = tail(facts["revenue_annual"], 8)
     hist_a = dict(labels=a_keys, rev=[round(v / 1e6) for v in a_rev])
     for m, key in (("op", "pretax_income_annual"), ("ni", "net_income_annual")):
-        hist_a[m] = [round(facts[key].get(k, 0) / 1e6) for k in a_keys]
+        hist_a[m] = in_musd(facts[key], a_keys)
     hist_a["eps"] = [facts["eps_diluted_annual"].get(k) for k in a_keys]
     q_keys, q_rev = tail(facts["revenue_quarterly"], 8)
     hist_q = dict(labels=q_keys, rev=[round(v / 1e6) for v in q_rev])
     for m, key in (("op", "pretax_income_quarterly"), ("ni", "net_income_quarterly")):
-        hist_q[m] = [round(facts[key].get(k, 0) / 1e6) for k in q_keys]
+        hist_q[m] = in_musd(facts[key], q_keys)
     out["history"] = dict(annual=hist_a, quarterly=hist_q)
 
     json.dump(out, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print(f"===== {cfg['ticker']} @ ${cfg['price']} (financials) =====")
     print(f"TTM: rev {ttm_m['revenue']:,} pretax {ttm_m['pretax_income']:,} "
           f"adjNI {cfg['adj_ni']:,} adjEPS {out['adj_eps']} | TBV {tbv:,} "
-          f"(${out['meta']['tbv_ps']}/股, ROTE {out['rote_ttm']:.1%})")
+          f"(${out['meta']['tbv_ps']}/股, ROTE "
+          + ("n.m." if out["rote_ttm"] is None else f"{out['rote_ttm']:.1%}") + ")")
     for lv, msg in out["warnings_global"]:
         print(f"全局  {'⛔' if lv == 'red' else '⚠️'} {msg}")
     for n, v in out["scenarios"].items():
@@ -1620,8 +1734,9 @@ if MODE == "financials":
         # 只标出它没参与综合
         print(f"{n:5s}| EPS1 {v['eps1']:7.2f} | PE法 {v['pe_target']:8.1f}"
               f"{' ' if 'pe' in v['blend_methods'] else 'x'}| "
-              f"P/TBV法 {v['ptbv_ps']:8.1f} (justified {v['justified_ptbv']:.2f}x) | "
-              f"综合 {v['blend']:8.1f} | {v['upside']:+.1%}")
+              + ("P/TBV法     n.m. | " if v["ptbv_ps"] is None else
+                 f"P/TBV法 {v['ptbv_ps']:8.1f} (justified {v['justified_ptbv']:.2f}x) | ")
+              + f"综合 {v['blend']:8.1f} | {v['upside']:+.1%}")
         for lv, msg in v["warnings"]:
             print(f"      {'⛔' if lv == 'red' else '⚠️'} {msg}")
     sys.exit(0)
@@ -1667,6 +1782,15 @@ if cfg.get("strategic_holdings"):
 else:
     _HOLD, _HOLD_D, _HOLD_W = 0.0, None, []
 _hold_ps = _HOLD / cfg["shares"]
+# 天生薄利的公司用自己的历史定界线（没有就是 None，照 2% 判）
+_hist_fcf = hist_fcf_margins(facts)
+_fy_last = max(facts.get("revenue_annual") or {}, default="")
+_opm_floor = steady_thin_margin(hist_op_margins(facts), _fy_last)
+_fcf_floor = steady_thin_margin(_hist_fcf, _fy_last)
+# 优先股股息：每股盈利是归普通股的，历史 PE 带也是（ORCL 2026 年发了优先股）
+_pref_div = (facts.get("preferred_dividends_ttm") or 0) / 1e6
+# 覆盖营收基准时经营现金流也按同一比例换算（和 fcf_base 一样），否则备用倍数的分子分母差一截
+_cfo_base = (ttm_m["cfo"] / rev0_reported * rev0) if rev0_reported else ttm_m["cfo"]
 
 out = dict(
     ticker=cfg["ticker"], name=cfg["name"], date=cfg["date"], mode="standard",
@@ -1677,7 +1801,9 @@ out = dict(
     # PE 的产生方式与目标价水平，锚前(≤v2)/锚后(v3) 样本不可直接对比或混聚。
     # v4（2026-09-06）：服务器前置注入十年 FCF 锚表、OI&E 组件+税前−营业利润残差行、
     # 期后 filing 索引——终值 margins 与 other_income 的锚来源改变，隔离理由同 v3
-    semantics_version=4,
+    # v5（2026-12-26）：天生薄利的公司不再按 2% 一刀切剔腿；SOTP 腿算出负数时退出综合；
+    # 每股盈利扣优先股股息
+    semantics_version=5,
     config_semantics_version=cfg.get("semantics_version", 1),
     # 只记录可能参与综合的腿：SOTP 降级为参考项时 W_SOTP 惰性——记进去会让
     # compare/trend 把两次数值完全相同的运行当成口径不同
@@ -1688,8 +1814,13 @@ out = dict(
               seg1=cfg["seg1"], seg2=cfg["seg2"], seg1_share=cfg["seg1_share"],
               sotp_in_blend=sotp_in_blend,
               adr_multiple=cfg.get("adr_multiple", 1.0), currency=cfg.get("currency", "USD"),
-              vintage=VINTAGE, data_latest=facts.get("data_latest")),
-    ttm=ttm_m, adj_ni=cfg["adj_ni"], adj_eps=round(cfg["adj_ni"] / cfg["shares"], 2),
+              vintage=VINTAGE, data_latest=facts.get("data_latest"),
+              # 哪家模型给的假设：换模型的差别不能读成基本面变化（compare / trend 用）
+              judge=cfg.get("judge"),
+              # PE 腿参与综合的营业利润率下限：工作簿的综合价公式用同一个数
+              preferred_dividends=round(_pref_div, 6),
+              pe_opm_floor=round(PE_OPM_FLOOR if _opm_floor is None else _opm_floor, 5)),
+    ttm=ttm_m, adj_ni=cfg["adj_ni"], adj_eps=round((cfg["adj_ni"] - _pref_div) / cfg["shares"], 2),
     # 未取整的营收基准（$M）。Excel 的公式从它起算：用取整到百万的 ttm.revenue 的话，股价高、营收小
     # 的公司（几百美元 / 一两亿营收）每股差出容差，任务在最后的复核一步失败
     rev0_musd=rev0,
@@ -1710,7 +1841,7 @@ for name, s in cfg["scenarios"].items():
     rev1 = rev0 * (1 + s["g"])
     op1 = rev1 * s["opm"]
     ni1 = (op1 + cfg["other_income"]) * (1 - s["tax"])
-    eps1 = _eps1_raw[name] = ni1 / cfg["fwd_shares"]
+    eps1 = _eps1_raw[name] = (ni1 - _pref_div) / cfg["fwd_shares"]
     pe_target = eps1 * s["pe"]
     # dcf_ps / dcf_eq 是**经营**口径（不含战略持股），只喂护栏；进综合与报告的是
     # dcf_leg = 经营 + 持股（0033）
@@ -1725,19 +1856,22 @@ for name, s in cfg["scenarios"].items():
     # g 全负 + opm≈0，PE 腿把 blend 拖出 60% 全距）。PE 腿标 n.m. 退出综合，
     # 综合退化为 DCF(+SOTP)；有 ps_band 时在红旗区给 P/S 参考价（不入综合）。
     # pe_target 仍照算并展示——退出综合 ≠ 隐藏。
-    pe_nm = eps1 <= 0 or s["opm"] < 0.02
+    pe_nm = eps1 <= 0 or s["opm"] < out["meta"]["pe_opm_floor"]
     # SOTP 腿同理：EV/EBIT 对负 EBIT 不成立。此前只守 PE 腿，未盈利标的（RKLB 型
     # 结构性营业亏损）的 sotp_eq = 负 EBIT×倍数 + 净现金 会照旧进综合——校验层要求
     # 亏损情景写 m1=m2=0，那样 sotp_ps 退化成"每股净现金"，一个纯现金数字冒充估值腿
     # 混进综合，同样不是估值。
     sotp_nm = op1 <= 0
+    # 营业利润为正、但净负债超过企业价值时 SOTP 也会算出负数（CHTR 的 bear 是 −178）。和 DCF 腿
+    # 一样按不含持股的经营价值判。单独一个变量：下面两条腿倍数的对照照常要跑
+    sotp_neg = not sotp_nm and sotp_eq - _HOLD <= 0
     # DCF 腿同理（0023）：此前 "dcf" 在下面这行里硬编码恒在，是三条腿里唯一
     # 没有 n.m. 通道的。判据见 dcf_nm_check——只用 reported TTM FCF 一类不可被
     # 假设层反向调节的量。
-    dcf_nm, dcf_nm_reason = dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0)
+    dcf_nm, dcf_nm_reason = dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0, _fcf_floor)
     blend_methods = ((["pe"] if not pe_nm else [])
                      + ([] if dcf_nm else ["dcf"])
-                     + (["sotp"] if sotp_in_blend and not sotp_nm else []))
+                     + (["sotp"] if sotp_in_blend and not (sotp_nm or sotp_neg) else []))
     _vals = {"pe": pe_target, "dcf": dcf_leg, "sotp": sotp_ps}
     # 三条腿全 n.m. 时不能交出空综合：退回 DCF 单腿并在下面打 red。让"无腿可用"
     # 显式失败一次，好过静默 None 流进 Excel 公式与 compare/trend
@@ -1751,7 +1885,7 @@ for name, s in cfg["scenarios"].items():
     #      yellow=呈现层警示。全部随报告红旗区展示，不静默）----
     # DCF 三道巡航护栏抽成 dcf_diag_warnings（0009）：TV 占比对 pre-FCF 发行人
     # 降级 yellow、pv_explicit<=0 的 None 逃逸补检、OCF 兜底措辞如实反映闸门
-    warnings = dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, ttm_m.get("cfo"))
+    warnings = dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, _cfo_base, _fcf_floor)
     if cfg["adj_ni"] > 0:
         p_ni = blend * cfg["shares"] / cfg["adj_ni"]
         ddiag["blend_p_adjni"] = round(p_ni, 1)
@@ -1791,6 +1925,10 @@ for name, s in cfg["scenarios"].items():
                          f"{name} SOTP 腿 n.m.（{cfg['fwd_label']} 营业利润 {op1:,.0f}M <= 0——"
                          "EV/EBIT 对负 EBIT 不适用），已剔出综合；综合仅取 "
                          + "+".join(m.upper() for m in blend_methods)])
+    if sotp_in_blend and sotp_neg:
+        warnings.append(["yellow",
+                         f"{name} SOTP 腿 n.m.（每股 {sotp_ps - _hold_ps:.1f}：净负债超过分部加总的企业价值），"
+                         "已剔出综合；综合仅取 " + "+".join(m.upper() for m in blend_methods)])
     # 目标 PE 为 0（校验层对亏损情景的约定值）或 PE 腿已 n.m. 时不做历史带比对：
     # 它比的是"目标倍数在自身历史分布里的位置"，对一个已声明不适用的倍数比对，
     # 只会产出必然的「该票历史上从未出现过」黄旗
@@ -1843,6 +1981,7 @@ if abs(_dev) > 0.35:
         ["yellow", f"base 综合较现价偏离 {_dev:+.0%}（>±35%）——请核对 base 假设"
                    "或在注记中显式说明为何与市场定价分歧"])
 
+out["warnings_global"] += inverted_blends(out["scenarios"])
 # 时效/期后事件/时点一致性是数据事实，与哪个情景无关——进全局通道（0015）
 out["warnings_global"] += vintage_warnings(
     cfg, VINTAGE, facts.get("dividends_quarterly"))
@@ -1884,7 +2023,6 @@ out["warnings_global"] += _HOLD_W
 # 假设里最不受约束的——原有三道护栏（第10年营收 >8x / 终值占比 >75% /
 # P/FCF 界外）都管不到它。AMZN 实测 base 终值 9% 高于历史八年峰值 7.7%、
 # 终值占 EV 74%（差 1pp 没触发红旗），三档全部一声不吭。
-_hist_fcf = hist_fcf_margins(facts)
 out["scenarios"]["base"]["warnings"] += terminal_margin_warnings(_hist_fcf, cfg["scenarios"])
 _bcfg, _bout = cfg["scenarios"]["base"], out["scenarios"]["base"]
 # 股本基必须与被包夹的 base dcf_ps 一致（cfg["shares"]，同其余全部 dcf() 调用）：
@@ -2045,13 +2183,22 @@ if facts.get("rule_of_40"):
 
 # 反向 DCF：base 口径下现价隐含的起始增速
 s = cfg["scenarios"]["base"]
-lo, hi = -0.20, 0.80
+
+
+def _worth(g0):
+    """起始增速为 g0 时的股权价值（$M）。市值里含市场给战略持股的价（0033），所以要加上持股。"""
+    return dcf(rev0, g0, s["gN"], s["margins"], s["wacc"], s["tg"],
+               cfg["net_cash"], cfg["shares"])[1] + _HOLD
+
+
+REV_DCF_LO, REV_DCF_HI = -0.20, 0.80
+lo, hi = REV_DCF_LO, REV_DCF_HI
+# 答案在搜索范围以外时，二分只会停在边上：RKLB 印过「隐含增速 80.0%」，实际约 98%
+out["reverse_dcf_bound"] = ("above" if _worth(hi) < cfg["mcap"]
+                            else "below" if _worth(lo) > cfg["mcap"] else None)
 for _ in range(60):
     mid = (lo + hi) / 2
-    _, eq, _d = dcf(rev0, mid, s["gN"], s["margins"], s["wacc"], s["tg"],
-                    cfg["net_cash"], cfg["shares"])
-    # 市值里含市场给战略持股的价（0033）：经营部分 + 持股 才与市值同口径
-    if eq + _HOLD < cfg["mcap"]:
+    if _worth(mid) < cfg["mcap"]:
         lo = mid
     else:
         hi = mid
@@ -2064,7 +2211,7 @@ for w in (s["wacc"] - 0.01, s["wacc"] - 0.005, s["wacc"], s["wacc"] + 0.005, s["
     for g in (s["tg"] - 0.01, s["tg"] - 0.005, s["tg"], s["tg"] + 0.005, s["tg"] + 0.01):
         ps, _, _d = dcf(rev0, s["g0"], s["gN"], s["margins"], round(w, 4), round(g, 4),
                         cfg["net_cash"], cfg["shares"])
-        row[round(g, 4)] = round(ps + _hold_ps)
+        row[round(g, 4)] = round(ps + _hold_ps, 1)
     sens[round(w, 4)] = row
 out["sensitivity"] = sens
 
@@ -2072,13 +2219,13 @@ a_keys, a_rev = tail(facts["revenue_annual"], 8)
 hist_a = dict(labels=a_keys, rev=[round(v / 1e6) for v in a_rev])
 for m, key in (("op", "op_income_annual"), ("ni", "net_income_annual"),
                ("cfo", "cfo_annual"), ("capex", "capex_annual")):
-    hist_a[m] = [round(facts.get(key, {}).get(k, 0) / 1e6) for k in a_keys]
+    hist_a[m] = in_musd(facts.get(key), a_keys)
 hist_a["eps"] = [facts["eps_diluted_annual"].get(k) for k in a_keys]
 
 q_keys, q_rev = tail(facts["revenue_quarterly"], 8)
 hist_q = dict(labels=q_keys, rev=[round(v / 1e6) for v in q_rev])
 for m, key in (("op", "op_income_quarterly"), ("ni", "net_income_quarterly")):
-    hist_q[m] = [round(facts[key].get(k, 0) / 1e6) for k in q_keys]
+    hist_q[m] = in_musd(facts[key], q_keys)
 out["history"] = dict(annual=hist_a, quarterly=hist_q)
 
 json.dump(out, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
@@ -2086,7 +2233,8 @@ json.dump(out, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 print(f"===== {cfg['ticker']} @ ${cfg['price']} (semantics v{out['semantics_version']}) =====")
 print(f"TTM: rev {ttm_m['revenue']:,} op {ttm_m['op_income']:,} adjNI {cfg['adj_ni']:,} "
       f"adjEPS {out['adj_eps']} FCF {ttm_m['fcf']:,}")
-print(f"反向DCF隐含起始增速: {out['reverse_dcf']:.1%}（base 利润率/WACC 条件下）")
+print(f"反向DCF隐含起始增速: "
+      f"{ {'above': '高于 ', 'below': '低于 '}.get(out['reverse_dcf_bound'], '')}{out['reverse_dcf']:.1%}（base 利润率/WACC 条件下）")
 if _HOLD_D:
     print(f"战略持股（{_HOLD_D['status']}）: 账面 {_HOLD_D['carrying_musd']:,.0f}M → 计入 "
           f"{_HOLD_D['value_musd']:,.0f}M（每股 {_HOLD_D['per_share']}），只进 DCF 与 SOTP")

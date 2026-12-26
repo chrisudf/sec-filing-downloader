@@ -412,3 +412,84 @@ def test_ttm_gap_says_stale_only_when_it_is():
                        "net_income": item(*q[:3])}, core)
     assert "凑不齐" in t["op_income"]["error"]
     assert t["net_income"]["error"] == "口径滞后：最新期 2026-06-30"
+
+
+# ---------------------------------------------------------------- 优先股
+
+def _inst(*rows):
+    return {"units": {"USD": [dict(end=e, val=v, filed=f, form="10-Q") for e, v, f in rows]}}
+
+
+def _bank():
+    """四个季度：净利 100、归普通股 95；2025 年报起标优先股。"""
+    q = [("2025-10-01", "2025-12-31"), ("2026-01-01", "2026-03-31"),
+         ("2026-04-01", "2026-06-30"), ("2026-07-01", "2026-09-30")]
+    filed = ["2026-02-10", "2026-05-05", "2026-08-05", "2026-11-05"]
+    return {"NetIncomeLoss": D(*[(a, b, 100 * M, f) for (a, b), f in zip(q, filed)]),
+            "NetIncomeLossAvailableToCommonStockholdersBasic":
+                D(*[(a, b, 95 * M, f) for (a, b), f in zip(q, filed)]),
+            "PreferredStockValue": _inst(("2026-09-30", 1000 * M, "2026-11-05"))}
+
+
+def test_band_earnings_belong_to_common_holders():
+    """GS 2025 年净利 ÷ 股数是 54.08 美元，申报的稀释 EPS 是 51.32：差的就是优先股股息。"""
+    facts = _bank()
+    assert {r["val"] for r in pb.net_income_rows(facts)[1].values()} == {95 * M}
+    del facts["PreferredStockValue"]            # 没发过优先股：两个标签的差别是别的原因，不动
+    assert {r["val"] for r in pb.net_income_rows(facts)[1].values()} == {100 * M}
+
+
+def test_common_income_from_another_scope_is_not_used():
+    """差得太多的不是优先股股息，是两个标签的合并范围不同。"""
+    facts = _bank()
+    for r in facts["NetIncomeLossAvailableToCommonStockholdersBasic"]["units"]["USD"]:
+        r["val"] = 20 * M
+    assert {r["val"] for r in pb.net_income_rows(facts)[1].values()} == {100 * M}
+
+
+def _untagged_quarters():
+    """花旗：2025 年报标了归普通股净利（年净利 400、归普通股 380），2026 年的季报不再标。"""
+    f = _bank()
+    f["NetIncomeLoss"]["units"]["USD"] += D(("2025-01-01", "2025-12-31", 400 * M, "2026-02-10"))["units"]["USD"]
+    f["NetIncomeLossAvailableToCommonStockholdersBasic"] = D(("2025-01-01", "2025-12-31", 380 * M, "2026-02-10"))
+    return f
+
+
+def test_untagged_quarters_use_last_years_difference():
+    f = _untagged_quarters()
+    a, q, _ = pb.net_income_rows(f)
+    assert a["2025-12-31"]["val"] == 380 * M
+    assert [q[k]["val"] for k in ("2026-03-31", "2026-06-30", "2026-09-30")] == [95 * M] * 3
+    f["PreferredStockValue"] = _inst(("2026-09-30", 0, "2026-11-05"))      # 已经赎回：不再扣
+    assert pb.net_income_rows(f)[1]["2026-09-30"]["val"] == 100 * M
+
+
+@pytest.mark.parametrize("preferred, want", [
+    ({"2025-12-31": 1e9}, 20 * M), ({"2025-12-31": 1e9, "2026-09-30": 0}, None), ({}, None),
+    ({"2014-12-31": 1e9}, None)])
+def test_preferred_dividends_fall_back_to_the_last_annual_report(preferred, want):
+    def item(annual, quarterly):
+        return {k: {e: {"val": v, "filed": "2026-11-05"} for e, v in d.items()}
+                for k, d in (("annual", annual), ("quarterly", quarterly))} | {"ytd": {}, "breaks": []}
+    q = dict.fromkeys(("2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"), 100 * M)
+    items = {"net_income": item({"2025-12-31": 400 * M}, q),
+             "net_income_common": item({"2025-12-31": 380 * M}, {})}
+    ttm = {"net_income": {"value": 400 * M, "end": "2026-09-30", "quarters": list(q)}}
+    assert ff._preferred_dividends_ttm(items, ttm, preferred) == want
+
+
+@pytest.mark.parametrize("common, want", [(380 * M, 20 * M), (400 * M, None), (450 * M, None),
+                                          (100 * M, None), (None, None)])
+def test_preferred_dividends_ttm(common, want):
+    def item(v):
+        return {"annual": {"2025-12-31": {"val": v, "filed": "2026-02-10"}} if v is not None else {},
+                "quarterly": {}, "ytd": {}, "breaks": []}
+    ttm = {"net_income": {"value": 400 * M, "end": "2025-12-31", "fiscal": True}}
+    got = ff._preferred_dividends_ttm({"net_income": item(400 * M), "net_income_common": item(common)}, ttm,
+                                      {"2025-12-31": 1e9})
+    assert got == want
+
+
+def test_preferred_tags_match_between_modules():
+    assert ff.SPEC["preferred_equity"]["tags"] == pb.PREF_TAGS
+    assert ff.SPEC["net_income_common"]["tags"] == [pb.NI_COMMON]

@@ -114,18 +114,15 @@ def test_oie_missing_series_named_explicitly():
 
 def test_semantics_version_literals_consistent():
     vs = (ROOT / "app" / "services" / "valuation_service.py").read_text(encoding="utf-8")
-    # cfg 构造点与连续性失效触发器必须同为 standard v4 / financials v3
-    # （fin v3 = 跨情景排序 + 亏损协议，2026-09-06 补课）
-    assert 'semantics_version=4 if mode == "standard" else 3' in vs
-    assert '(4 if mode == "standard" else 3)' in vs
+    # cfg 构造点与连续性失效触发器必须和引擎输出的版本一致
+    assert 'semantics_version=5 if mode == "standard" else 4' in vs
+    assert '(5 if mode == "standard" else 4)' in vs
     eng = (ROOT / "valuation" / "engine.py").read_text(encoding="utf-8")
     # 只认代码赋值（行首缩进 + 赋值），不扫注释——历史注释里合法地留着旧版本号
     lits = set(re.findall(r"^\s*semantics_version=(\d+),", eng, re.M))
-    assert "4" in lits, "standard 引擎输出未升到 v4"
-    assert "3" in lits, "financials 引擎输出未升到 fin v3"
-    assert "2" not in lits, "engine 里残留 semantics_version=2 赋值"
+    assert lits == {"4", "5"}, "engine 输出的版本：financials 4、standard 5"
     br = (ROOT / "valuation" / "build_report.py").read_text(encoding="utf-8")
-    assert 'd.get("semantics_version", 1) >= 4' in br, "报告的语义版本说明缺 v4 分支"
+    assert 'd.get("semantics_version", 1) >= 5' in br, "报告的语义版本说明缺 v5 分支"
 
 
 # ---- 期后 filing 索引（0002）：过滤/排版纯函数 ----

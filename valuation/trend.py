@@ -20,6 +20,10 @@ compare.py 是两期对比，本脚本是 N 期趋势——布局对齐所追踪
   1 ≤ ratio < 2 弱信号
   ratio ≥ 2     显著
 
+SE 有下限：同一输入重跑，综合价的变异系数实测 base ≈3.5%、bear ≈12%（NVDA 5 次，见
+docs/todo/valuation.md；bull 没测过，按 12% 算）。重跑会参考上一次的假设，样本之间不独立，
+组内离散往往只有零点几个百分点，照它算什么变化都「显著」。
+
 n < 2 时无法估计组内噪声，只报变化幅度、不下判断——**这不是统计检验**
 （n=3 时任何秩检验都到不了 p<0.05），只是把噪声量级摆到变化旁边做量纲对照。
 要让它有意义，每个报告期至少跑 3 次。
@@ -34,6 +38,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vintages  # noqa: E402
 
 
+# 同一输入重跑的综合价变异系数，作标准误的下限（见模块说明）
+NOISE_CV = {"base": 0.035, "bear": 0.12, "bull": 0.12}
+
+
 def agg(samples, scenario, field, top=False):
     """取一组样本里某字段的 (中位数, n, 样本标准差)。top=True 读顶层字段。"""
     vals = [(s if top else s.get("scenarios", {}).get(scenario, {})).get(field)
@@ -43,6 +51,11 @@ def agg(samples, scenario, field, top=False):
         return None, 0, None
     return (st.median(vals), len(vals),
             st.stdev(vals) if len(vals) >= 2 else None)
+
+
+def _implied_shares(samples):
+    v = [s["adj_ni"] / s["adj_eps"] for s in samples if s.get("adj_ni") and s.get("adj_eps")]
+    return st.median(v) if v else None
 
 
 def fmt(v, spec=",.1f", dash="—"):
@@ -150,6 +163,12 @@ def main():
             "price": agg(used, "", "price", top=True)[0],
             "adj_eps": agg(used, "", "adj_eps", top=True)[0],
             "ttm_revenue": agg(used, "", "ttm_revenue", top=True)[0],
+            "judges": sorted({s["judge"] for s in used if s.get("judge")}),
+            # 老归档没存股本，用 净利 ÷ EPS 反推，够看出拆股
+            "shares": agg(used, "", "shares", top=True)[0] or _implied_shares(used),
+            "adr": used[-1].get("adr_multiple"),
+            "holdings": bool(used[0].get("strategic_holdings_ps")),
+            "legs": (used[0].get("scenarios") or {}).get(SC, {}).get("blend_methods"),
             "run_dates": sorted({s["run_date"] for s in used}),
         })
 
@@ -174,8 +193,9 @@ def main():
             else:
                 print(f"{r['report_end']:<12}{0:>3}   （{r['dropped']} 次运行全部带 red 红旗，已排除）")
             continue
-        disp = (f"±{100 * r['blend_sd'] / r['blend']:.1f}%"
-                if r["blend_sd"] and r["blend"] else "n=1")
+        disp = ("n=1" if r["n"] < 2 or not r["blend"] else
+                f"±0%（{r['n']} 次相同）" if not r["blend_sd"] else
+                f"±{100 * r['blend_sd'] / r['blend']:.1f}%")
         print(f"{r['report_end']:<12}{r['n']:>3}{fmt(r['ttm_revenue'], ',.0f'):>12}"
               f"{fmt(r['adj_eps'], '.2f'):>10}{fmt(r['eps1'], '.2f'):>10}"
               f"{fmt(r['pe'], 'g'):>7}{fmt(r['pe_pctile'], '.0f'):>7}"
@@ -195,13 +215,17 @@ def main():
             if not (p["blend"] and q["blend"]):
                 continue
             d = q["blend"] / p["blend"] - 1
-            if p["blend_sd"] and q["blend_sd"] and p["n"] >= 2 and q["n"] >= 2:
+            if p["n"] >= 2 and q["n"] >= 2 and not (p["blend_sd"] or q["blend_sd"]):
+                tag = "两期各自重跑的结果完全相同，测不出噪声 → 无法判定"
+            elif p["n"] >= 2 and q["n"] >= 2:
                 se = (p["blend_sd"] ** 2 / p["n"] + q["blend_sd"] ** 2 / q["n"]) ** 0.5
-                ratio = abs(q["blend"] - p["blend"]) / se if se else float("inf")
+                floor = NOISE_CV[SC] * (abs(p["blend"]) + abs(q["blend"])) / 2
+                ratio = abs(q["blend"] - p["blend"]) / max(se, floor)
                 verdict = ("噪声内，不可区分" if ratio < 1 else
                            "弱信号" if ratio < 2 else "显著")
                 # 两位小数：0.98 显示成 1.0 会和"< 1 判噪声内"看起来自相矛盾
-                tag = f"|Δ|/SE = {ratio:.2f} → {verdict}"
+                tag = f"|Δ|/SE = {ratio:.2f} → {verdict}" + (
+                    f"（SE 用实测噪声下限 {NOISE_CV[SC]:.1%}）" if floor > se else "")
             else:
                 tag = "样本不足（需每期 ≥2 次运行）→ 无法判定"
             # 复合键只隔离同格混聚；跨报告期的语义切换（v2→v3 锚上线）表现为
@@ -209,6 +233,15 @@ def main():
             if p.get("semantics") != q.get("semantics"):
                 tag += (f"  ⚠ 语义 v{p.get('semantics')}→v{q.get('semantics')}，"
                         "变化含口径成分，先归因语义再谈基本面")
+            if p["judges"] and q["judges"] and p["judges"] != q["judges"]:
+                tag += f"  ⚠ 换了模型（{'/'.join(p['judges'])} → {'/'.join(q['judges'])}）"
+            if p["holdings"] != q["holdings"]:
+                tag += "  ⚠ 一期计入战略持股、一期没有"
+            if p["legs"] and q["legs"] and set(p["legs"]) != set(q["legs"]):
+                tag += "  ⚠ 参与综合的方法不同"
+            split = vintages.share_note(p["shares"], q["shares"], p["adr"], q["adr"])
+            if split:
+                tag = f"⚠ 股本 {p['shares']:,.0f}M → {q['shares']:,.0f}M，{split}：每股数没有折算，不能直接比"
             print(f"  {p['report_end']} → {q['report_end']}  "
                   f"{p['blend']:,.1f} → {q['blend']:,.1f} ({d:+.1%})  |  {tag}")
 

@@ -27,8 +27,9 @@
 overrides 文件（默认读 repo 根 ref_table_overrides.json，样例见
 ref_table_overrides.example.json）:
   {"AMZN": {"band": [23.5, 27.5, 31.5], "band_note": "参考表 2026-08",
-            "eps_fy1": 9.06, "eps_fy1_note": "剔 Anthropic 一次性(税前 $53.4B)",
-            "eps_fy2": null}}
+            "eps_FY2026": 9.06, "eps_FY2026_note": "剔 Anthropic 一次性(税前 $53.4B)"}}
+EPS 按财年写（FY + 财年截止的日历年，就是输出里的标签）。旧写法 eps_fy1 / eps_fy2 仍认，
+但它跟着「本财年」走：过了财年末，为去年填的数会套到今年头上。
 """
 import argparse
 import json
@@ -108,7 +109,7 @@ def one_time_warning(trend):
     if abs(j0) > 0.15 and abs(j0) > 2.5 * abs(j1):
         return (f"⚠ FY1 consensus 90 天内变动 {j0:+.0%} 而 FY2 仅 {j1:+.0%}——疑似一次性"
                 "项目进入 GAAP 口径 consensus（AMZN 2026 Anthropic 型）。参考表口径是"
-                "剔一次性的，建议在 overrides 里钉死 eps_fy1（并写 note 留痕）。")
+                "剔一次性的，建议在 overrides 里按财年钉死 EPS（如 eps_FY2026，并写 note 留痕）。")
     return None
 
 
@@ -136,6 +137,17 @@ def fy_labels(band):
     while nxt < today:   # 财报已出但年报未入 XBRL 的窗口里最多多滚一年
         nxt = next_year(nxt)
     return year_labels(nxt)
+
+
+def eps_override(ov, name, label):
+    """手填的财年 EPS -> (值, 说明)；没填 (None, "")。按财年写的（eps_FY2026）优先。"""
+    fy = label.split("(")[0]
+    if ov.get(f"eps_{fy}") is not None:
+        return float(ov[f"eps_{fy}"]), ov.get(f"eps_{fy}_note", "手拍")
+    if ov.get(f"eps_{name}") is None:
+        return None, ""
+    return float(ov[f"eps_{name}"]), (ov.get(f"eps_{name}_note", "手拍")
+                                      + f"；⚠ 旧写法，过了财年末会套到下一年，建议改成 eps_{fy}")
 
 
 def snapshot(ticker, row, keep=True):
@@ -242,9 +254,9 @@ def main():
     rows_now = {}
     for name, lab in (("fy1", fy1_lab), ("fy2", fy2_lab)):
         c = cons.get(name)
-        eps_ov = ov.get(f"eps_{name}")
+        eps_ov, note = eps_override(ov, name, lab)
         if eps_ov is not None:
-            eps, src = float(eps_ov), f"override（{ov.get(f'eps_{name}_note', '手拍')}）"
+            eps, src = eps_ov, f"override（{note}）"
         elif c:
             eps, src = c["avg"], f"consensus {c['n']} 分析师，区间 {c['low']:.2f}~{c['high']:.2f}"
         else:

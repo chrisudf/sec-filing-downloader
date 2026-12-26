@@ -334,7 +334,7 @@ def _prev_stale_reason(prev: dict, *, ticker: str, mode: str, latest_report: str
     比例一变（#31/#32 改了 21 只 ADR 的比例，JOYY 22→20；以后 HDB 的 FY26 XBRL 进来
     也会 1.5→3），上次的 fwd_shares 就差同样的倍数——连续性纪律「无新证据不改数」
     会把它原样锚住。"""
-    sem = (4 if mode == "standard" else 3)  # 与 cfg 构造点同一映射（test_prompt_injection 钉住）
+    sem = (5 if mode == "standard" else 4)  # 与 cfg 构造点同一映射（test_prompt_injection 钉住）
     if prev.get("ticker") != ticker:
         return "标的不符"
     if prev.get("semantics_version", 1) != sem:
@@ -744,7 +744,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                  price=round(price, 2), mcap=round(mcap / 1e6), shares=shares,
                  mode=mode, adr_multiple=adr_multiple,
                  currency=facts.get("currency", "USD"),
-                 semantics_version=4 if mode == "standard" else 3,
+                 semantics_version=5 if mode == "standard" else 4,
                  manifest_latest=latest_report, judge=judge,
                  # PENDING_10Q 标记进 cfg：engine 据此把 vintage 归档键前滚到 8-K
                  # 覆盖的季度（fwd_window 已 +3 个月），否则这次运行会归进旧

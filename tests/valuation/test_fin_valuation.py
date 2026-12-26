@@ -139,7 +139,7 @@ def _fin_cfg(**over):
         price=10.0, mcap=10000, shares=1000.0, fwd_shares=1050.0,
         fwd_label="NTM 2026-07~2027-06", adj_ni=200.0, adj_note="x",
         notes=["x"], rationale={k: "x" for k in ("g", "nm", "pe", "ptbv", "wacc")},
-        semantics_version=3,
+        semantics_version=4,
         scenarios=dict(bear=sc(-0.05, 0.04, 10, 0.9),
                        base=sc(0.10, 0.10, 15, 1.5),
                        bull=sc(0.20, 0.14, 20, 2.0)),
@@ -168,9 +168,99 @@ def run_fin_engine(tmp_path, cfg, facts, manifest=None):
     return json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
 
 
-def test_fin_engine_semantics_v3(tmp_path):
+def test_fin_engine_semantics_version(tmp_path):
     out = run_fin_engine(tmp_path, _fin_cfg(), _fin_facts())
-    assert out["semantics_version"] == 3
+    assert out["semantics_version"] == 4
+
+
+def _yellow(out):
+    return [m for lv, m in out["warnings_global"] if lv == "yellow"]
+
+
+def test_preferred_stock_belongs_to_preferred_holders(tmp_path):
+    """有形账面值减优先股、每股盈利减优先股股息：GS 的优先股占权益 12%。"""
+    out = run_fin_engine(tmp_path, _fin_cfg(), _fin_facts(
+        preferred_equity_instant={"2025-12-31": 1000e6}, preferred_dividends_ttm=42e6))
+    assert out["meta"]["tbv"] == 3000 and out["meta"]["tbv_ps"] == 3.0
+    b = out["scenarios"]["base"]
+    assert b["ptbv_ps"] == 4.5                                    # 3.0 × 1.5
+    assert b["eps1"] == round((2200 * 0.10 - 42) / 1050, 2)
+    assert out["adj_eps"] == round((200 - 42) / 1000, 2)
+    assert out["rote_ttm"] == round((200 - 42) / 3000, 4)
+
+
+def test_preferred_stock_tag_abandoned_years_ago_is_ignored(tmp_path):
+    out = run_fin_engine(tmp_path, _fin_cfg(),
+                         _fin_facts(preferred_equity_instant={"2013-09-30": 2370e6}))
+    assert out["meta"]["tbv"] == 4000
+
+
+def test_missing_preferred_dividends_are_pointed_out(tmp_path):
+    """反过来：优先股金额有、股息取不到，每股盈利没有扣，要说出来。"""
+    out = run_fin_engine(tmp_path, _fin_cfg(), _fin_facts(preferred_equity_instant={"2025-12-31": 1000e6}))
+    assert any("取不到优先股股息" in m for m in _yellow(out))
+
+
+def test_small_bank_workbook_matches_the_engine(tmp_path):
+    """股数少的银行，优先股股息取整到 0.1M 就会让工作簿和引擎差出容差，整次任务失败。"""
+    facts = _fin_facts(preferred_equity_instant={"2025-12-31": 20e6}, preferred_dividends_ttm=1.05e6,
+                       shares_outstanding_instant={"2026-06-30": 5e6}, equity_instant={"2026-06-30": 200e6},
+                       goodwill_instant={}, intangibles_instant={})
+    facts["ttm"]["revenue"]["value"] = 100e6
+    run_fin_engine(tmp_path, _fin_cfg(price=30.0, mcap=150, shares=5.0, fwd_shares=5.0, adj_ni=10.0), facts)
+    for args in (["build_report.py"], ["verify_report.py"]):
+        r = subprocess.run([sys.executable, str(ROOT / "valuation" / args[0]), str(tmp_path / "out.json"),
+                            str(tmp_path / "r.xlsx")], capture_output=True, text=True, encoding="utf-8",
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_model_is_told_the_engine_takes_preferred_dividends_out():
+    """摘要里的 TBV 和引擎同一个数，并说明净利用扣优先股股息之前的，免得扣两遍。"""
+    from app.services.valuation_prompt import _compact_facts_financials
+    text = _compact_facts_financials(dict(
+        revenue_annual={}, net_income_annual={}, revenue_quarterly={}, net_income_quarterly={},
+        eps_diluted_annual={}, ttm={}, equity_instant={"2026-06-30": 5000e6},
+        preferred_equity_instant={"2013-09-30": 9e9, "2025-12-31": 1000e6}, preferred_dividends_ttm=42e6))
+    assert "TBV 4,000" in text and "TTM 42M" in text and "不要再扣" in text
+
+
+def test_unlabelled_preferred_stock_is_pointed_out(tmp_path):
+    """PNC、MS 有优先股股息，优先股金额却没有单独的标签。"""
+    out = run_fin_engine(tmp_path, _fin_cfg(), _fin_facts(preferred_dividends_ttm=10e6))
+    assert any("没单独标优先股金额" in m for m in _yellow(out))
+
+
+@pytest.mark.parametrize("rows", [{"2015-12-31": 64e6}, {"2026-06-30": 0}, {}])
+def test_share_count_must_be_current_and_positive(tmp_path, rows):
+    """IBKR 的时点股数停在 2015 年，HOOD 的最后一期是 0（以前直接除零崩溃）。"""
+    out = run_fin_engine(tmp_path, _fin_cfg(), _fin_facts(shares_outstanding_instant=rows))
+    assert out["meta"]["tbv_shares_basis"] == "weighted_avg_fallback"
+    assert out["meta"]["tbv_ps"] == 4.0                           # 4,000 / cfg 的 1,000
+    assert any("退回加权稀释股数" in m for m in _yellow(out))
+
+
+def test_instant_shares_are_converted_to_adr(tmp_path):
+    """XBRL 是普通股股数，cfg 的股数已折成 ADR，两边要同一种股。"""
+    out = run_fin_engine(tmp_path, _fin_cfg(adr_multiple=5.0, shares=200.0, fwd_shares=210.0),
+                         _fin_facts())
+    assert out["meta"]["tbv_shares"] == 200.0 and out["meta"]["tbv_ps"] == 20.0
+
+
+def test_negative_tangible_book_drops_the_ptbv_leg(tmp_path):
+    out = run_fin_engine(tmp_path, _fin_cfg(), _fin_facts(goodwill_instant={"2026-06-30": 6000e6}))
+    b = out["scenarios"]["base"]
+    assert b["blend_methods"] == ["pe"] and b["blend"] == b["pe_target"]
+    assert [b[k] for k in ("ptbv_ps", "rote1", "justified_ptbv", "justified_ps")] == [None] * 4
+    assert out["rote_ttm"] is None and out["sensitivity"] == {}
+    assert any("P/TBV 腿退出综合" in m for m in _yellow(out))
+    assert not any(lv == "red" for lv, _ in b["warnings"])
+
+
+def test_no_usable_leg_is_red(tmp_path):
+    out = run_fin_engine(tmp_path, _fin_cfg(bear=dict(nm=-0.02, pe=0)),
+                         _fin_facts(goodwill_instant={"2026-06-30": 6000e6}))
+    assert any(lv == "red" and "两条腿都不适用" in m for lv, m in out["scenarios"]["bear"]["warnings"])
 
 
 def test_fin_engine_normal_scenario_keeps_both_legs(tmp_path):
@@ -315,7 +405,7 @@ def test_fin_prev_persistence_writes_file(tmp_path, monkeypatch):
     cfg = dict(_fin_cfg(), manifest_latest=None)
     vs._persist_prev_config("TFIN", cfg, [], "2026-06-30")
     saved = json.loads((tmp_path / "prev" / "TFIN.json").read_text(encoding="utf-8"))
-    assert saved["semantics_version"] == 3
+    assert saved["semantics_version"] == 4
     assert saved["manifest_latest"] == "2026-06-30"    # 报告期指纹随锚落盘
 
 

@@ -66,3 +66,4 @@
 | 2026-12-26 · 「没有数据」被当成一个值拿去比 | [mobile](docs/lessons/mobile.md) |
 | 2026-12-26 · SEC 断一下，速看就说「没找到新闻稿附件」 | [mobile](docs/lessons/mobile.md) |
 | 2026-12-26 · 数字在原文里找得到，不等于抄对了 | [mobile](docs/lessons/mobile.md) |
+| 2026-12-26 · 一条通用的线，把正常赚钱的公司当成快不赚钱的 | [valuation](docs/lessons/valuation.md) |

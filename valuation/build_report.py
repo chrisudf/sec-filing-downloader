@@ -11,6 +11,7 @@ import sys
 from fractions import Fraction
 
 import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
@@ -23,8 +24,22 @@ def _adr_label(m):
     return f"{m:g}"
 
 
+def _plain(x):
+    """判断层写的文字原样当文字：以等号开头的会被 Excel 当公式，控制字符会让整个文件存不了。"""
+    if isinstance(x, dict):
+        return {k: _plain(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_plain(v) for v in x]
+    if not isinstance(x, str):
+        return x
+    x = ILLEGAL_CHARACTERS_RE.sub("", x)
+    return " " + x if x.startswith("=") else x
+
+
 SP = os.path.dirname(os.path.abspath(__file__))
-d = json.load(open(sys.argv[1], encoding="utf-8"))
+d = _plain(json.load(open(sys.argv[1], encoding="utf-8")))
+if isinstance(d.get("notes"), str):     # 写成一整段时别拆成一字一行
+    d["notes"] = [d["notes"]]
 T = d["ticker"]
 OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
     os.path.dirname(SP), "reports", f"{T}_valuation_{d['date']}.xlsx")
@@ -52,6 +67,8 @@ wb = openpyxl.Workbook()
 
 def put(ws, cell, value, font=BLACK, fmt=None, fill=None, border=True, wrap=False):
     c = ws[cell]
+    if isinstance(value, (dict, list)):
+        value = json.dumps(value, ensure_ascii=False)
     c.value = value
     c.font = font
     if fmt:
@@ -63,6 +80,22 @@ def put(ws, cell, value, font=BLACK, fmt=None, fill=None, border=True, wrap=Fals
     if wrap:
         c.alignment = Alignment(wrap_text=True, vertical="top")
     return c
+
+
+def dash(v):
+    """没有申报的数写横线：写 0 会被读成「是零」，留空又像漏了。"""
+    return "-" if v is None else v
+
+
+def calc(expr, *cells):
+    """用到的格子都是数才算，否则横线。"""
+    return f'=IF(COUNT({",".join(cells)})={len(cells)},{expr},"-")'
+
+
+def at_price(v):
+    """只在原来的现价下成立的读数：读者改了摘要的现价，就提示重跑，不留着旧数。"""
+    v = '"' + v.replace('"', '""') + '"' if isinstance(v, str) else repr(v)
+    return f'=IF($B$4={d["meta"]["price"]!r},{v},"改价后需重跑")'
 
 
 S = d["scenarios"]
@@ -86,6 +119,18 @@ _asof = d["meta"].get("data_latest")
 STALE = (f"；仍为 XBRL 窗口（至 {_asof}），不含最新季度" if _asof
          else "；仍为 XBRL 窗口，不含最新季度") if d.get("rev0_note") else ""
 
+
+def _fwd_note(m):
+    """前瞻股本和现在比是增是减。写死过「回购小幅缩减」，RKLB 实际是增发 3%。"""
+    c = m["fwd_shares"] / m["shares"] - 1
+    return ("和现在的稀释股本持平" if abs(c) < 0.0005 else
+            f"比现在的稀释股本{'多' if c > 0 else '少'} {abs(c):.1%}") + "；三情景共用"
+
+
+def _judge_row():
+    return [("情景假设来自", str(d["meta"]["judge"]))] if d["meta"].get("judge") else []
+
+
 if MODE == "financials":
     # ============================================================
     # 金融股工作簿：摘要 / 情景假设 / PTBV敏感性 / 历史数据 / 出处
@@ -93,6 +138,8 @@ if MODE == "financials":
     # ============================================================
     FM_X2 = '0.00"x"'
     M = d["meta"]
+    TBV_NM = bool(M.get("ptbv_nm"))     # 有形账面值为负或太薄：P/TBV 这一套都不适用
+    _pref_note = f"−优先股 {M['preferred_equity']:,}M" if M.get("preferred_equity") else ""
 
     # ---------- 情景假设 ----------
     ws = wb.active
@@ -102,7 +149,8 @@ if MODE == "financials":
         ws.column_dimensions[col].width = 13
     ws.column_dimensions["E"].width = 66
     put(ws, "A1", f"{T} 情景假设与关键事实（金融股模式）", TITLE, border=False)
-    put(ws, "A2", "黄色格 = 可调整的假设（改动后全表自动重算）；黑字 = 公式；出处见「出处」表",
+    put(ws, "A2", "黄色格 = 可调整的假设，改动后目标价公式自动重算；黑字 = 公式；出处见「出处」表。"
+                  "哪几种方法计入综合、敏感性表、历史分位和红旗是引擎算好的，改动较大时请重跑",
         GREEN, border=False)
     for cell, v in [("A3", "参数"), ("B3", "悲观 Bear"), ("C3", "合理 Base"),
                     ("D3", "乐观 Bull"), ("E3", "依据（判断层，可人工复核）")]:
@@ -124,7 +172,11 @@ if MODE == "financials":
         r += 1
     put(ws, "A11", "前瞻期(NTM)稀释股本 (M)", BOLD)
     put(ws, "B11", M["fwd_shares"], BLUE, fmt="#,##0", fill=YELLOW)
-    put(ws, "E11", "三情景共用", GREEN)
+    put(ws, "E11", _fwd_note(M), GREEN)
+    # 每股盈利和 ROTE 都按归普通股算（老 valuation.json 没有这一项 = 0）
+    put(ws, "A12", "优先股股息 (TTM, $M)", BOLD)
+    put(ws, "B12", M.get("preferred_dividends") or 0, BLUE, fmt=FM_M)
+    put(ws, "E12", "净利里归优先股等、不归普通股的部分；算 EPS 和 ROTE 前先扣掉", GREEN)
 
     put(ws, "A13", "关键事实（SEC XBRL / 财报原文，勿改）", H2, border=False)
     facts_rows = [
@@ -135,7 +187,7 @@ if MODE == "financials":
         ("TTM 报告净利 ($M)", d["ttm"]["net_income"], "含一次性项目的账面口径" + STALE),
         ("TTM 调整后净利 ($M)", d["adj_ni"], d["adj_note"]),
         ("有形账面价值 TBV ($M)", M["tbv"],
-         f"股东权益−商誉−无形资产（XBRL {M['tbv_asof']} 时点）"),
+         f"股东权益−商誉−无形资产{_pref_note}（XBRL {M['tbv_asof']} 时点）"),
         ("稀释股本 (M)", M["shares"], "最新期加权稀释股数"),
     ]
     r = 14   # 行号：rev=14 pretax=15 ni=16 adj=17 tbv=18 shares=19
@@ -145,7 +197,7 @@ if MODE == "financials":
         put(ws, f"E{r}", note, GREEN, wrap=True)
         r += 1
     put(ws, "A20", "TTM 调整后 EPS", BOLD)
-    put(ws, "B20", "=B17/B19", BLACK, fmt=FM_EPS)      # EPS 用加权稀释（GAAP 口径）
+    put(ws, "B20", "=(B17-B12)/B19", BLACK, fmt=FM_EPS)      # EPS 用加权稀释（GAAP 口径）
     put(ws, "A21", "每股 TBV", BOLD)
     # 分母指向 B23（时点流通股）而不是 B19（加权稀释）：与引擎 tbv_ps、ptbv_band 的
     # 历史序列三者同源，否则 verify_report 的「每股TBV」交叉核对会 FAIL。
@@ -153,12 +205,12 @@ if MODE == "financials":
     # 而下游 calc_rows 与 verify_report 都按绝对行号引用 $B$21。
     put(ws, "B21", "=B18/B23", BLACK, fmt=FM_PX)
     put(ws, "A22", "TTM ROTE（调整后）", BOLD)
-    put(ws, "B22", "=B17/B18", BLACK, fmt=FM_PCT)
+    put(ws, "B22", "n.m." if TBV_NM else "=(B17-B12)/B18", BLACK, fmt=FM_PCT)
     put(ws, "A23", "时点流通股 (M)", BOLD)
     put(ws, "B23", M.get("tbv_shares") or M["shares"], BLUE, fmt="#,##0")
     put(ws, "E23", "每股 TBV 的分母（"
         + ("us-gaap 时点流通股" if M.get("tbv_shares_basis") == "instant"
-           else "⚠ 无时点流通股 XBRL，退回加权稀释——增发季每股 TBV 会被高估")
+           else "⚠ 没有同期的时点流通股，退回加权稀释——增发季每股 TBV 会被高估")
         + "）。TBV 是时点存量，配加权平均稀释股数等于流量均值配存量；"
           "历史 P/TBV 带同样按时点股数计算，两者必须同源", GREEN, wrap=True)
 
@@ -166,13 +218,15 @@ if MODE == "financials":
     calc_rows = [
         (f"{FWD} 总净收入 ($M)", "=$B$14*(1+{c}4)", FM_M),
         (f"{FWD} 净利 ($M)", "={c}25*{c}5", FM_M),
-        (f"{FWD} EPS", "={c}26/$B$11", FM_EPS),
+        (f"{FWD} EPS", "=({c}26-$B$12)/$B$11", FM_EPS),
         ("PE 法目标价", "={c}27*{c}6", FM_PX),
-        (f"{FWD} ROTE", "={c}26/$B$18", FM_PCT),
+        (f"{FWD} ROTE", "=({c}26-$B$12)/$B$18", FM_PCT),
         ("justified P/TBV = (ROTE−g)/(WACC−g)", "=({c}29-{c}9)/({c}8-{c}9)", FM_X2),
         ("P/TBV 法目标价", "=$B$21*{c}7", FM_PX),
         ("justified 参考价", "=$B$21*{c}30", FM_PX),
     ]
+    if TBV_NM:
+        calc_rows[4:] = [(label, "n.m.", fmt) for label, _, fmt in calc_rows[4:]]
     for j, (label, f, fmt) in enumerate(calc_rows):   # 行号 25-32
         rr = 25 + j
         put(ws, f"A{rr}", label, BOLD)
@@ -211,18 +265,18 @@ if MODE == "financials":
         put(ws, f"{get_column_letter(2+j)}3", lab, BOLD, fill=HDRFILL)
     for r_i, (label, key, fmt) in enumerate(
             [("总净收入", "rev", FM_M), ("税前利润", "op", FM_M),
-             ("净利润", "ni", FM_M), ("稀释 EPS", "eps", FM_EPS)], start=4):
+             ("净利润", "ni", FM_M), ("稀释 EPS（每普通股）", "eps", FM_EPS)], start=4):
         put(ws, f"A{r_i}", label, BOLD)
         for j in range(n):
-            v = ha[key][j]
-            put(ws, f"{get_column_letter(2+j)}{r_i}", v if v is not None else "-", BLUE, fmt=fmt)
+            put(ws, f"{get_column_letter(2+j)}{r_i}", dash(ha[key][j]), BLUE, fmt=fmt)
     put(ws, "A8", "净利率", BOLD)
     put(ws, "A9", "总净收入 YoY", BOLD)
     for j in range(n):
         col = get_column_letter(2 + j)
-        put(ws, f"{col}8", f"={col}6/{col}4", BLACK, fmt=FM_PCT)
+        put(ws, f"{col}8", calc(f"{col}6/{col}4", f"{col}6", f"{col}4"), BLACK, fmt=FM_PCT)
         if j > 0:
-            put(ws, f"{col}9", f"={col}4/{get_column_letter(1+j)}4-1", BLACK, fmt=FM_PCT)
+            p = get_column_letter(1 + j)
+            put(ws, f"{col}9", calc(f"{col}4/{p}4-1", f"{col}4", f"{p}4"), BLACK, fmt=FM_PCT)
     hq = d["history"]["quarterly"]
     nq = len(hq["labels"])
     put(ws, "A12", "近八个季度 ($M)", BOLD, fill=HDRFILL)
@@ -232,11 +286,11 @@ if MODE == "financials":
             [("总净收入", "rev"), ("税前利润", "op"), ("净利润", "ni")], start=13):
         put(ws, f"A{r_i}", label, BOLD)
         for j in range(nq):
-            put(ws, f"{get_column_letter(2+j)}{r_i}", hq[key][j], BLUE, fmt=FM_M)
+            put(ws, f"{get_column_letter(2+j)}{r_i}", dash(hq[key][j]), BLUE, fmt=FM_M)
     put(ws, "A16", "净利率", BOLD)
     for j in range(nq):
         col = get_column_letter(2 + j)
-        put(ws, f"{col}16", f"={col}15/{col}13", BLACK, fmt=FM_PCT)
+        put(ws, f"{col}16", calc(f"{col}15/{col}13", f"{col}15", f"{col}13"), BLACK, fmt=FM_PCT)
     put(ws, "A18", "注：Q4 为年度减前三季推算；净利率波动大的季度多为拨备/一次性项目，见「摘要」注记。",
         GREEN, border=False)
 
@@ -252,8 +306,9 @@ if MODE == "financials":
     # 语义描述随版本走：fin v3 起有跨情景排序 + 亏损协议，再写死"沿用 v1"会对
     # 新报告说谎；渲染旧 valuation.json（≤v2）时保留旧提示
     caliber = ("方法：PE 法 + P/TBV 法（金融股不适用 FCFF DCF）"
-               + ("；口径：fin v3 情景语义（g/nm/pe/ptbv 跨情景排序 + 亏损协议——"
-                  "亏损/微利情景 PE 腿 n.m. 退出综合）"
+               + (f"；口径：fin v{d['semantics_version']} 情景语义（g/nm/pe/ptbv 跨情景排序 + 亏损协议——"
+                  "亏损/微利情景 PE 腿 n.m. 退出综合"
+                  + ("；有形账面值和 EPS 按归普通股算）" if d["semantics_version"] >= 4 else "）")
                   if (d.get("semantics_version") or 1) >= 3 else
                   "；口径注意：本份为 fin v3 之前的旧语义（情景盈利×情景倍数，"
                   "无一致性联动）"))
@@ -263,7 +318,7 @@ if MODE == "financials":
         caliber += f"；申报货币 {M['currency']}，已按现汇折算美元"
     put(ws, "A3", caliber, GREEN, border=False)
 
-    put(ws, "A4", "现价（黄色可改，全表联动）", BOLD)
+    put(ws, "A4", "现价（可改，涨跌幅联动）", BOLD)
     put(ws, "B4", M["price"], BLUE, fmt=FM_PX, fill=YELLOW)
     put(ws, "A5", "市值 ($M)", BOLD)
     put(ws, "B5", "=B4*'情景假设'!$B$19", BLACK, fmt=FM_M)
@@ -295,10 +350,11 @@ if MODE == "financials":
         put(ws, cell, v, BOLD, fill=HDRFILL)
     metrics = [
         ("TTM 调整后 EPS", "='情景假设'!$B$20", FM_EPS, d["adj_note"]),
-        ("调整后 Trailing PE", "=B4/B11", FM_X, "现价 / TTM 调整后 EPS"),
+        ("调整后 Trailing PE", '=IF(B11>0,B4/B11,"n.m.")', FM_X, "现价 / TTM 调整后 EPS；亏损时不适用"),
         (f"{FWD} EPS（合理）", "='情景假设'!$C$27", FM_EPS, "合理情景假设下的前瞻期(NTM) EPS"),
-        ("Forward PE（合理）", "=B4/B13", FM_X, ""),
-        ("当前 P/TBV", "=B4/'情景假设'!$B$21", FM_X2, "现价 / 每股有形账面价值"),
+        ("Forward PE（合理）", '=IF(B13>0,B4/B13,"n.m.")', FM_X, ""),
+        ("当前 P/TBV", "=IF('情景假设'!$B$21>0,B4/'情景假设'!$B$21,\"n.m.\")", FM_X2,
+         "现价 / 每股有形账面价值"),
         ("justified P/TBV（合理）", "='情景假设'!$C$30", FM_X2,
          "(前瞻ROTE−永续g)/(WACC−永续g)，Gordon 公式交叉参考"),
     ]
@@ -327,8 +383,7 @@ if MODE == "financials":
         _bm = d["scenarios"][key].get("blend_methods") or ["pe", "ptbv"]
         _pairs = [(m, c_) for m, c_ in (("pe", "B"), ("ptbv", "C")) if m in _bm]
         _cells = [f"{c_}{r}" for _, c_ in _pairs]
-        if "pe" not in _bm:
-            _nm_rows.append(label)
+        _nm_rows += [f"{label} 的 {n_}" for m, n_ in (("pe", "PE 法"), ("ptbv", "P/TBV 法")) if m not in _bm]
         _bw = d.get("blend_weights") or {}
         if any(abs(_bw.get(m, 1) - 1) > 1e-9 for m, _ in _pairs):
             _den = sum(_bw.get(m, 1) for m, _ in _pairs)
@@ -352,7 +407,7 @@ if MODE == "financials":
     _note24 = "注：一年后目标价 = 综合目标价 × (1+该情景 WACC)；justified P/TBV 为交叉参考不入综合"
     if _nm_rows:
         _note24 += ("；" + "、".join(_nm_rows)
-                    + " 的 PE 法 n.m. 不入综合（亏损/微利守卫，该情景综合 = P/TBV 单腿）")
+                    + " n.m. 不入综合（亏损、微利，或有形账面值为负），该情景只剩另一条腿")
     put(ws, "A24", _note24, GREEN, border=False)
     _spread = " / ".join(f"{sc} {d['scenarios'][sc].get('method_spread') or '—'}x"
                          for sc in ("bear", "base", "bull"))
@@ -390,7 +445,8 @@ if MODE == "financials":
         ("现价", f"yfinance {T} fast_info，{d['date']}：${M['price']}，市值 ${M['mcap']:,}M"),
         ("TTM 口径", "损益类=最近四个离散季度加总（Q4=年度-前三季）；无季度 XBRL 时退回最新财年"),
         ("调整后净利", d["adj_note"]),
-        ("TBV 口径", f"股东权益−商誉−无形资产，XBRL {M['tbv_asof']} 时点"),
+        ("TBV 口径", f"股东权益−商誉−无形资产{_pref_note}，XBRL {M['tbv_asof']} 时点"),
+        *_judge_row(),
         ("估值方法", "PE 法 + P/TBV 法（银行/券商 CFO 含贷款投放，FCFF DCF 不适用）；"
                     "justified P/TBV=(ROTE−g)/(WACC−g) 仅作交叉参考"),
         ("免责声明", "本报告为 sec-filing-downloader 项目的数据分析输出，"
@@ -416,14 +472,17 @@ for col in "BCD":
 ws.column_dimensions["E"].width = 66
 
 put(ws, "A1", f"{T} 情景假设与关键事实", TITLE, border=False)
-put(ws, "A2", "黄色格 = 可调整的假设（改动后全表自动重算）；黑字 = 公式；出处见「出处」表", GREEN, border=False)
+put(ws, "A2", "黄色格 = 可调整的假设，改动后目标价公式自动重算；黑字 = 公式；出处见「出处」表。"
+              "哪几种方法计入综合（主分部占比 85%、营业利润率 "
+              f"{d['meta'].get('pe_opm_floor', 0.02):.1%} 这两条线）、反向 DCF、敏感性表、历史分位和红旗"
+              "是引擎算好的，越过这些线请重跑", GREEN, border=False)
 for cell, v in [("A3", "参数"), ("B3", "悲观 Bear"), ("C3", "合理 Base"), ("D3", "乐观 Bull"), ("E3", "依据（判断层，可人工复核）")]:
     put(ws, cell, v, BOLD, fill=HDRFILL)
 
 params = [
     (f"{FWD} 营收增速 (vs TTM)", "g", FM_PCT, R["g"]),
     (f"{FWD} 营业利润率", "opm", FM_PCT, R["opm"]),
-    ("正常化税率", "tax", FM_PCT, d["adj_note"][:40] + "…"),
+    ("正常化税率", "tax", FM_PCT, R.get("tax") or "推导见下方「TTM 调整后净利」的说明"),
     (f"目标 PE (对 {FWD} EPS)", "pe", '0"x"', R["pe"]),
     ("主分部 EV/EBIT 倍数", "m1", '0"x"', R["m1"]),
     ("次分部 EV/EBIT 倍数", "m2", '0"x"', R["rl"]),
@@ -441,7 +500,7 @@ for label, key, fmt, note in params:
     r += 1
 put(ws, "A14", "前瞻期(NTM)稀释股本 (M)", BOLD)
 put(ws, "B14", d["meta"]["fwd_shares"], BLUE, fmt="#,##0", fill=YELLOW)
-put(ws, "E14", "回购小幅缩减；三情景共用", GREEN)
+put(ws, "E14", _fwd_note(d["meta"]), GREEN)
 put(ws, "A15", "年化其他收益 ($M)", BOLD)
 put(ws, "B15", d["other_income"], BLUE, fmt=FM_M, fill=YELLOW)
 # other_income_note（0015）：校验层硬要求的推导口径（取自哪一行/剔了哪些一次性/
@@ -452,6 +511,13 @@ put(ws, "E15", d.get("other_income_note") or "净利息及其他（正常化）�
 put(ws, "A16", "主分部利润占比", BOLD)
 put(ws, "B16", d["meta"]["seg1_share"], BLUE, fmt=FM_PCT, fill=YELLOW)
 put(ws, "E16", f"主分部={d['meta']['seg1']}；次分部={d['meta']['seg2']}", GREEN)
+
+# 每股盈利是归普通股的；没有优先股的公司不出这一行
+_pref = "-$B$17" if d["meta"].get("preferred_dividends") else ""
+if _pref:
+    put(ws, "A17", "优先股股息 (TTM, $M)", BOLD)
+    put(ws, "B17", d["meta"]["preferred_dividends"], BLUE, fmt=FM_M)
+    put(ws, "E17", "净利里归优先股等、不归普通股的部分；算 EPS 前先扣掉", GREEN)
 
 put(ws, "A18", "关键事实（SEC XBRL / 财报原文，勿改）", H2, border=False)
 facts_rows = [
@@ -482,8 +548,8 @@ for label, v, note in facts_rows:
     put(ws, f"E{r}", note, GREEN, wrap=True)
     r += 1
 put(ws, "A28", "TTM 调整后 EPS", BOLD)
-put(ws, "B28", "=B22/B27", BLACK, fmt=FM_EPS)
-put(ws, "E28", "调整后净利 / 稀释股本", GREEN)
+put(ws, "B28", f"=(B22{_pref})/B27" if _pref else "=B22/B27", BLACK, fmt=FM_EPS)
+put(ws, "E28", "（调整后净利 − 优先股股息）/ 稀释股本" if _pref else "调整后净利 / 稀释股本", GREEN)
 if HOLD:
     put(ws, "A29", "战略持股（折价+税后，$M）", BOLD)
     put(ws, "B29", HOLD, BLUE, fmt=FM_M)
@@ -499,7 +565,7 @@ calc_rows = [
     (f"{FWD} 营收 ($M)", "=$B$19*(1+{c}4)", FM_M),
     (f"{FWD} 营业利润 ($M)", "={c}31*{c}5", FM_M),
     (f"{FWD} 净利 ($M)", "=({c}32+$B$15)*(1-{c}6)", FM_M),
-    (f"{FWD} EPS", "={c}33/$B$14", FM_EPS),
+    (f"{FWD} EPS", f"=({{c}}33{_pref})/$B$14" if _pref else "={c}33/$B$14", FM_EPS),
     ("PE 法目标价", "={c}34*{c}7", FM_PX),
 ]
 for j, (label, f, fmt) in enumerate(calc_rows):
@@ -556,6 +622,9 @@ for name, acol, key, r0 in SCEN:
             c.fill = GREENFILL
             c.font = Font(name="Arial", bold=True, size=10)
 
+# 十年利润率是 DCF 里影响最大的假设，红旗也叫读者来看它的依据
+if R.get("dcf_margin"):
+    put(ws, "A51", "FCF 利润率依据：" + str(R["dcf_margin"]), GREEN, border=False)
 put(ws, "A52", "敏感性分析（合理情景）：每股价值 = f(WACC, 永续增长率)", H2, border=False)
 put(ws, "A53", "注：由 Python 估值引擎离线计算（同一公式）；改假设后以上方公式区为准", GREEN, border=False)
 sens = d["sensitivity"]
@@ -608,6 +677,9 @@ for j, (label, desc, f, fmt) in enumerate(rows):
             c.fill = GREENFILL
             c.font = Font(name="Arial", bold=True, size=10)
 
+if R.get("sotp"):
+    put(ws, "A20", "分部倍数依据：" + str(R["sotp"]), GREEN, border=False)
+
 # ============================================================ 历史数据
 ws = wb.create_sheet("历史数据")
 ws.column_dimensions["A"].width = 22
@@ -621,21 +693,21 @@ put(ws, "A3", "财年(期末) ($M)", BOLD, fill=HDRFILL)
 for j, lab in enumerate(ha["labels"]):
     put(ws, f"{get_column_letter(2+j)}3", lab, BOLD, fill=HDRFILL)
 for r_i, (label, key, fmt) in enumerate([("营收", "rev", FM_M), ("营业利润", "op", FM_M),
-                                         ("净利润", "ni", FM_M), ("稀释 EPS", "eps", FM_EPS),
+                                         ("净利润", "ni", FM_M), ("稀释 EPS（每普通股）", "eps", FM_EPS),
                                          ("经营现金流", "cfo", FM_M), ("资本开支", "capex", FM_M)], start=4):
     put(ws, f"A{r_i}", label, BOLD)
     for j in range(n):
-        v = ha[key][j]
-        put(ws, f"{get_column_letter(2+j)}{r_i}", v if v is not None else "-", BLUE, fmt=fmt)
+        put(ws, f"{get_column_letter(2+j)}{r_i}", dash(ha[key][j]), BLUE, fmt=fmt)
 put(ws, "A10", "自由现金流", BOLD)
 put(ws, "A11", "营收 YoY", BOLD)
 put(ws, "A12", "营业利润率", BOLD)
 for j in range(n):
     col = get_column_letter(2 + j)
-    put(ws, f"{col}10", f"={col}8-{col}9", BLACK, fmt=FM_M)
+    put(ws, f"{col}10", calc(f"{col}8-{col}9", f"{col}8", f"{col}9"), BLACK, fmt=FM_M)
     if j > 0:
-        put(ws, f"{col}11", f"={col}4/{get_column_letter(1+j)}4-1", BLACK, fmt=FM_PCT)
-    put(ws, f"{col}12", f"={col}5/{col}4", BLACK, fmt=FM_PCT)
+        p = get_column_letter(1 + j)
+        put(ws, f"{col}11", calc(f"{col}4/{p}4-1", f"{col}4", f"{p}4"), BLACK, fmt=FM_PCT)
+    put(ws, f"{col}12", calc(f"{col}5/{col}4", f"{col}5", f"{col}4"), BLACK, fmt=FM_PCT)
 
 hq = d["history"]["quarterly"]
 nq = len(hq["labels"])
@@ -645,11 +717,11 @@ for j, lab in enumerate(hq["labels"]):
 for r_i, (label, key) in enumerate([("营收", "rev"), ("营业利润", "op"), ("净利润", "ni")], start=16):
     put(ws, f"A{r_i}", label, BOLD)
     for j in range(nq):
-        put(ws, f"{get_column_letter(2+j)}{r_i}", hq[key][j], BLUE, fmt=FM_M)
+        put(ws, f"{get_column_letter(2+j)}{r_i}", dash(hq[key][j]), BLUE, fmt=FM_M)
 put(ws, "A19", "营业利润率", BOLD)
 for j in range(nq):
     col = get_column_letter(2 + j)
-    put(ws, f"{col}19", f"={col}17/{col}16", BLACK, fmt=FM_PCT)
+    put(ws, f"{col}19", calc(f"{col}17/{col}16", f"{col}17", f"{col}16"), BLACK, fmt=FM_PCT)
 put(ws, "A21", "注：期末日为各自财年/财季末；Q4 为年度减前三季推算。异常项见「摘要」注记。", GREEN, border=False)
 
 # ============================================================ 摘要
@@ -667,7 +739,7 @@ if d["meta"].get("currency", "USD") != "USD":
     _caliber += f"；申报货币 {d['meta']['currency']}，已按现汇折算美元"
 put(ws, "A3", _caliber, GREEN, border=False)
 
-put(ws, "A4", "现价（黄色可改，全表联动）", BOLD)
+put(ws, "A4", "现价（可改，涨跌幅联动）", BOLD)
 put(ws, "B4", d["meta"]["price"], BLUE, fmt=FM_PX, fill=YELLOW)
 put(ws, "A5", "市值 ($M)", BOLD)
 put(ws, "B5", "=B4*'情景假设'!$B$27", BLACK, fmt=FM_M)
@@ -699,20 +771,23 @@ for cell, v in [("A10", "指标"), ("B10", "数值"), ("H10", "说明")]:
     put(ws, cell, v, BOLD, fill=HDRFILL)
 metrics = [
     ("TTM 调整后 EPS", "='情景假设'!$B$28", FM_EPS, d["adj_note"]),
-    ("调整后 Trailing PE", "=B4/B11", FM_X, "现价 / TTM 调整后 EPS"),
+    ("调整后 Trailing PE", '=IF(B11>0,B4/B11,"n.m.")', FM_X, "现价 / TTM 调整后 EPS；亏损时不适用"),
     (f"{FWD} EPS（合理）", "='情景假设'!$C$34", FM_EPS, "合理情景假设下的前瞻期(NTM) EPS"),
     # base EPS<=0（近零利润守卫域）时 =B4/B13 会渲染负 PE 或 #DIV/0!——IF 判空，
     # 与 engine 的 fwd_pe=None 同一处置
     ("Forward PE（合理）", "=IF('情景假设'!$C$34<=0,\"n.m.\",B4/B13)", FM_X, ""),
-    ("PEG（合理）", "=IF(ISNUMBER(B14),B14/('情景假设'!$C$4*100),\"n.m.\")",
+    ("PEG（合理）", "=IF(AND(ISNUMBER(B14),'情景假设'!$C$4>0),B14/('情景假设'!$C$4*100),\"n.m.\")",
      "0.00", "Forward PE / 营收增速"),
     # TTM 营业利润为负时 EV/EBIT 是负倍数，会被当成"极便宜"读——与上面两格同一处置
     ("EV/EBIT (TTM)", "=IF('情景假设'!$B$20>0,(B5-B6)/'情景假设'!$B$20,\"n.m.\")", FM_X,
-     "TTM 营业利润为负时不适用"),
-    ("FCF 收益率 (TTM)", "='情景假设'!$B$25/B5", FM_PCT, ""),
-    ("反向 DCF 隐含增速（base 口径条件）", d["reverse_dcf"], FM_PCT,
+     "TTM 营业利润为负时不适用" + STALE),
+    ("FCF 收益率 (TTM)", "='情景假设'!$B$25/B5", FM_PCT, STALE.lstrip("；")),
+    ("反向 DCF 隐含增速（base 口径条件）",
+     at_price({"above": f"高于 {d['reverse_dcf']:.0%}", "below": f"低于 {d['reverse_dcf']:.0%}"}
+              .get(d.get("reverse_dcf_bound"), d["reverse_dcf"])), FM_PCT,
      "现价隐含的 DCF 起始增速（10年线性衰减）——条件于 base 的利润率路径与 WACC，"
-     "base 假设错则此值同错；Python 引擎计算"),
+     "base 假设错则此值同错；Python 引擎计算"
+     + ("。答案在引擎的搜索范围（−20%~80%）以外" if d.get("reverse_dcf_bound") else "")),
 ]
 # Rule of 40（fetch_facts 计算，engine 透传）：高倍数值不值得给的标尺——
 # 静态值不联动（增速/利润率不在工作簿内），放 metrics 末行（第 19 行），
@@ -730,7 +805,7 @@ if _r40.get("score_op") is not None or _r40.get("score_fcf") is not None:
         + (f"（剔 SBC 后 {_r40['score_fcf_ex_sbc']:.1f}，SBC 占营收 "
            f"{_r40['sbc_margin_ttm']:.1%}）" if _r40.get("score_fcf_ex_sbc") is not None else "")
         + (f"。⚠ {_r40['caliber_note']}" if _r40.get("caliber_note") else "")
-        + "。软件/平台类 >40 算优秀——分数低而倍数高 = 增速在烧钱换"))
+        + STALE + "。软件/平台类 >40 算优秀——分数低而倍数高 = 增速在烧钱换"))
 r = 11
 for label, v, fmt, note in metrics:
     put(ws, f"A{r}", label, BOLD)
@@ -798,7 +873,7 @@ if not _sotp_in:
     _note25 += f"；SOTP 不入综合（主分部利润占比 {d['meta']['seg1_share']:.0%} >= 85%，与 PE 法为同一笔盈利）"
 if _nm_rows:
     _note25 += ("；" + "、".join(_nm_rows)
-                + " n.m. 不入综合（近零/负利润守卫、或 DCF 无现金流锚，"
+                + " n.m. 不入综合（近零/负利润、净负债超过企业价值、或 DCF 无现金流锚，"
                   "综合口径逐档不同，见红旗区）")
 if HOLD:
     _pp = (S["base"].get("diagnostics") or {}).get("pe_plus_holdings")
@@ -884,7 +959,7 @@ if _tr:
         put(ws, f"B{_row}", "=$B$4/'情景假设'!$C$34", BLACK, fmt=FM_X)
         # 带外只给关系不给分位：_pctile_rank 把低于 P10 的一律截断成 10，
         # 直接显示会与"跌出下沿"的黄旗自相矛盾（PR #5 review）
-        put(ws, f"C{_row}", _tr.get("fwd_pe_now_position") or "", GREEN)
+        put(ws, f"C{_row}", at_price(_tr.get("fwd_pe_now_position") or ""), GREEN)
         put(ws, f"E{_row}", f"目标 PE {_tr['target_pe']:g}x", GREEN)
         put(ws, f"H{_row}", "价 ÷ base 前瞻 EPS。与本带同一分母概念（都是价÷未来12个月），"
                             "可直接比分位——不同于下方 trailing 对照", GREEN, wrap=True)
@@ -1039,7 +1114,11 @@ sources = [
     # 与 adj_note/net_cash_note 同级的推导出处（0015）——老 valuation.json 缺字段时回退通用口径
     ("年化其他收益", d.get("other_income_note") or "净利息及其他（正常化）；三情景共用"),
     ("估值语义版本", (f"semantics_version={d.get('semantics_version', 1)}"
-                     + ("（v4, 2026-09-06：v3 之上服务器前置注入十年 FCF 锚表、"
+                     + ("（v5, 2026-12-26：v4 之上，天生薄利但年年为正的公司（药品分销、超市）按自己的历史"
+                        "定界线，PE/DCF 腿不再一律按 2% 剔除；SOTP 腿算出负数时退出综合；EPS 扣优先股股息；"
+                        f"config 声明版本 v{d.get('config_semantics_version', 1)}）"
+                        if d.get("semantics_version", 1) >= 5 else
+                        "（v4, 2026-09-06：v3 之上服务器前置注入十年 FCF 锚表、"
                         "OI&E 组件与税前−营业利润残差行、期后 filing 索引——"
                         "终值 margins 与 other_income 的锚来源改变；"
                         f"config 声明版本 v{d.get('config_semantics_version', 1)}；"
@@ -1055,6 +1134,7 @@ sources = [
                         "v1 与 v2 的倍数假设与综合口径不可直接对比）"
                         if d.get("semantics_version", 1) >= 2 else
                         "（v1：情景盈利×情景倍数，三法均值，无一致性联动）"))),
+    *_judge_row(),
     ("免责声明", "本报告为 sec-filing-downloader 项目的数据分析输出，所有估值结果由假设驱动，不构成任何投资建议。"),
 ]
 r = 3

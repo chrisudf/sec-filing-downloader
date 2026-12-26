@@ -119,7 +119,7 @@ def test_damaged_settings_fall_back(web):
 
 
 def test_new_model_does_not_inherit_old_assumptions():
-    prev = {"ticker": "T", "semantics_version": 4, "judge": "cli:opus"}
+    prev = {"ticker": "T", "semantics_version": 5, "judge": "cli:opus"}
     kw = dict(ticker="T", mode="standard", latest_report="", price=1.0, adr_multiple=1.0)
     assert vs._prev_stale_reason(prev, **kw, judge="cli:opus") is None
     assert "换了判断层模型" in vs._prev_stale_reason(prev, **kw, judge="openai:m")

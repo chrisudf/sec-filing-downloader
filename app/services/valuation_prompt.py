@@ -221,6 +221,9 @@ def _ttm_lines(facts: dict) -> list[str]:
         text = v.get("error") if v.get("value") is None else v.get("note") if v.get("caveat") else None
         if text:
             lines.append(f"  {k} TTM {'缺' if v.get('value') is None else '口径'}：{text}")
+    if facts.get("preferred_dividends_ttm"):
+        lines.append(f"  优先股股息等不归普通股的部分：TTM {facts['preferred_dividends_ttm'] / 1e6:,.0f}M。"
+                     "引擎算每股盈利（和 ROTE）时自己扣，你给的净利和净利率一律用**扣它之前**的归母净利，不要再扣")
     split = basis_split(facts.get("revenue_basis"), "quarterly",
                         list(facts["revenue_quarterly"])[-8:])
     if split:
@@ -361,8 +364,12 @@ def _compact_facts_financials(facts: dict) -> str:
         k, v = list(eq.items())[-1]
         gv = list(gw.values())[-1] if gw else 0
         iv = list(it.values())[-1] if it else 0
+        # 和 engine 同一取法：离权益期末 400 天以内的最近一期
+        pf = [x for e, x in sorted((facts.get("preferred_equity_instant") or {}).items())
+              if abs((date.fromisoformat(e) - date.fromisoformat(k)).days) <= 400]
+        pv = pf[-1] if pf else 0
         lines.append(f"资本（{k} 时点, $M）: 股东权益 {v/1e6:,.0f}, 商誉 {gv/1e6:,.0f}, "
-                     f"无形资产 {iv/1e6:,.0f} → 有形账面价值 TBV {(v-gv-iv)/1e6:,.0f}"
+                     f"无形资产 {iv/1e6:,.0f}, 优先股 {pv/1e6:,.0f} → 有形账面价值 TBV {(v-gv-iv-pv)/1e6:,.0f}"
                      "（引擎按此确定性计算，勿输出）")
     return "\n".join(lines)
 
@@ -502,7 +509,7 @@ def _band_meta(mode: str, facts: dict) -> str:
                     "换算需要除以 **EPS 增速因子**（该情景 NTM EPS ÷ 当前 TTM EPS），"
                     "**不是营收增速 g**——利润率、税率、其他收益、股数变化"
                     "都会让 EPS 增速与营收增速显著分叉（利润率扩张叠加回购的票尤其）。"
-                    "**TTM EPS 用剔除一次性后的口径**（你的 adj_ni ÷ 稀释股数）："
+                    "**TTM EPS 用剔除一次性后的口径**（你的 adj_ni 减去优先股股息，÷ 稀释股数）："
                     "trailing 带本身已剔除畸变窗口，拿含一次性的 GAAP TTM EPS 去比会系统性"
                     "失真——IBM 实测含 2025Q4 税收利得的 $11.25 让现价 trailing 看着像"
                     " 20.5x（≈带中枢、\"锚未过时\"），按调整后是 25.3x，结论相反。"
