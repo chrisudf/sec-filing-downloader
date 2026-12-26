@@ -33,3 +33,5 @@ ln -sfn "$NAME" "$DEST/latest.db"
 # 只删本脚本生成的、过了保留期的文件
 find "$DEST" -maxdepth 1 -type f -name 'mobile-*.db' -mtime +"$KEEP_DAYS" -print -delete
 ls -l "$DEST/$NAME"
+# 走到这里才算成功：报一次平安（地址在 .env 的 MOBILE_BACKUP_HEARTBEAT_URL，没配就什么都不做）
+docker compose exec -T sec-downloader python -m app.core.heartbeat MOBILE_BACKUP_HEARTBEAT_URL

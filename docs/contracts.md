@@ -129,6 +129,7 @@ basic auth 后面，和 IBKR 面板同一层。
 | `reports/pe_rank/etf_pe.json` | `valuation/etf_pe.py`（主表写完之后跑） | 网页和手机接口：盖住主表里 SPY/QQQ 的占位行 |
 | `reports/pe_rank/.pe_rank.lock` | `pe_rank.py` 跑整表时锁住，内容为空 | `pe_rank.py` 自己：同一时间只跑一份整表 |
 | `reports/f13/latest.json` | `python -m app.mobile.f13`（每日定时） | `/api/m/13f/{ticker}` |
+| `jobs/f13/`（`filings/`、`cusip_map.json`） | 同上，读过的申报和代码对照表 | 同上；删了会重新取 |
 | `jobs/mobile/`（账号库、`feed-history/`） | 服务本身 | 服务本身；`python -m app.mobile.store backup` 每日备份 |
 | `jobs/earnings/` | 财报速看的轮询 | 同上 |
 

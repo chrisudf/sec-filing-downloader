@@ -1,0 +1,21 @@
+# 依赖版本写死在 requirements.txt / requirements-dev.txt，靠这里每周一开一个升级 PR（全部合在一个里）。
+# CI 过了再合；合并不等于上线，重建镜像时才装新的。
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Australia/Brisbane
+    groups:
+      python:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

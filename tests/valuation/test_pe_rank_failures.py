@@ -238,6 +238,24 @@ def test_failed_ticker_keeps_the_previous_row(net, monkeypatch, tmp_path):
     assert tc.valuation_from(d, "GOOD")["asof"] == TODAY.isoformat()
 
 
+@pytest.mark.parametrize("down, etfs, reported", [
+    ((), ["QQQ", "SPY"], True),
+    (("MCD",), ["QQQ", "SPY"], True),                      # 三只里一只没取到，明天多半就有了
+    (("MCD", "GOOD"), ["QQQ", "SPY"], False),              # 过半
+    ((), ["SPY"], False),                                  # QQQ 一直算不出来，行还是旧的
+    ((), [], False),
+])
+def test_the_heartbeat_means_the_table_is_fresh(net, monkeypatch, tmp_path, down, etfs, reported):
+    pinged = []
+    monkeypatch.setattr(pr.heartbeat, "ping", pinged.append)
+    monkeypatch.delenv("PE_RANK_ETF", raising=False)
+    monkeypatch.setitem(sys.modules, "etf_pe",
+                        types.SimpleNamespace(SUPPORTED={"SPY", "QQQ"}, run=lambda out: etfs))
+    net.down = set(down)
+    out = run(monkeypatch, tmp_path, watchlist=("MCD", "GOOD", "BRK-B"))
+    assert ps.latest_file(out) and pinged == (["PE_RANK_HEARTBEAT_URL"] if reported else [])
+
+
 @pytest.mark.parametrize("outage", ["yahoo", "sec"])
 def test_total_outage_does_not_replace_the_good_table(net, monkeypatch, tmp_path, outage):
     out = run(monkeypatch, tmp_path)
