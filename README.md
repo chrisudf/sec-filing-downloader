@@ -263,8 +263,10 @@ Windows 上跑两个哨兵脚本前先设 `$env:PYTHONPATH = "."`、`$env:PYTHON
 
 ### `POST /api/valuation` → `{job_id}`
 
-`{"ticker": "NVDA"}` 提交估值任务（单并发）。
-判断层默认走本机 Claude Code（`claude -p --model opus`，需先 `claude /login`；模型可用
+`{"ticker": "NVDA"}` 提交估值任务（单并发，只能在运行服务的电脑上用）。同一只票正在跑时返回原来的
+`job_id`，带 `"resumed": true`；别的票在跑时返回 409。
+判断层默认走本机 Claude Code（`claude -p --model opus --safe-mode --tools ""`：不带个人配置和插件，
+不给任何工具；需先 `claude /login`；模型可用
 `VALUATION_MODEL` 覆盖——默认 opus 因 sonnet 判断层同输入采样全距实测达 25.7%，
 路径可用 `CLAUDE_CLI_PATH` 覆盖，整个判断层命令可用 `VALUATION_JUDGMENT_CMD` 替换成
 任何"stdin 进 prompt、stdout 出 JSON"的程序）。

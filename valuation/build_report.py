@@ -61,6 +61,7 @@ FM_PCT = '0.0%;(0.0%);"-"'
 FM_X = '0.0"x"'
 FM_PX = '$#,##0.0'
 FM_EPS = '$0.00'
+FM_SH = '[<100]0.00;#,##0'      # 股本（百万股）：NVR 只有 2.78M 股，取整会显示成 3
 
 wb = openpyxl.Workbook()
 
@@ -171,7 +172,7 @@ if MODE == "financials":
         put(ws, f"E{r}", note, GREEN)
         r += 1
     put(ws, "A11", "前瞻期(NTM)稀释股本 (M)", BOLD)
-    put(ws, "B11", M["fwd_shares"], BLUE, fmt="#,##0", fill=YELLOW)
+    put(ws, "B11", M["fwd_shares"], BLUE, fmt=FM_SH, fill=YELLOW)
     put(ws, "E11", _fwd_note(M), GREEN)
     # 每股盈利和 ROTE 都按归普通股算（老 valuation.json 没有这一项 = 0）
     put(ws, "A12", "优先股股息 (TTM, $M)", BOLD)
@@ -193,7 +194,7 @@ if MODE == "financials":
     r = 14   # 行号：rev=14 pretax=15 ni=16 adj=17 tbv=18 shares=19
     for label, v, note in facts_rows:
         put(ws, f"A{r}", label, BOLD)
-        put(ws, f"B{r}", v, BLUE, fmt=FM_M if "股本" not in label else "#,##0")
+        put(ws, f"B{r}", v, BLUE, fmt=FM_M if "股本" not in label else FM_SH)
         put(ws, f"E{r}", note, GREEN, wrap=True)
         r += 1
     put(ws, "A20", "TTM 调整后 EPS", BOLD)
@@ -207,7 +208,7 @@ if MODE == "financials":
     put(ws, "A22", "TTM ROTE（调整后）", BOLD)
     put(ws, "B22", "n.m." if TBV_NM else "=(B17-B12)/B18", BLACK, fmt=FM_PCT)
     put(ws, "A23", "时点流通股 (M)", BOLD)
-    put(ws, "B23", M.get("tbv_shares") or M["shares"], BLUE, fmt="#,##0")
+    put(ws, "B23", M.get("tbv_shares") or M["shares"], BLUE, fmt=FM_SH)
     put(ws, "E23", "每股 TBV 的分母（"
         + ("us-gaap 时点流通股" if M.get("tbv_shares_basis") == "instant"
            else "⚠ 没有同期的时点流通股，退回加权稀释——增发季每股 TBV 会被高估")
@@ -499,7 +500,7 @@ for label, key, fmt, note in params:
     put(ws, f"E{r}", note, GREEN)
     r += 1
 put(ws, "A14", "前瞻期(NTM)稀释股本 (M)", BOLD)
-put(ws, "B14", d["meta"]["fwd_shares"], BLUE, fmt="#,##0", fill=YELLOW)
+put(ws, "B14", d["meta"]["fwd_shares"], BLUE, fmt=FM_SH, fill=YELLOW)
 put(ws, "E14", _fwd_note(d["meta"]), GREEN)
 put(ws, "A15", "年化其他收益 ($M)", BOLD)
 put(ws, "B15", d["other_income"], BLUE, fmt=FM_M, fill=YELLOW)
@@ -544,7 +545,7 @@ for label, v, note in facts_rows:
         put(ws, f"B{r}", "=B23-B24", BLACK, fmt=FM_M)
     else:
         put(ws, f"A{r}", label, BOLD)
-        put(ws, f"B{r}", v, BLUE, fmt=FM_M if "股本" not in label else "#,##0")
+        put(ws, f"B{r}", v, BLUE, fmt=FM_M if "股本" not in label else FM_SH)
     put(ws, f"E{r}", note, GREEN, wrap=True)
     r += 1
 put(ws, "A28", "TTM 调整后 EPS", BOLD)

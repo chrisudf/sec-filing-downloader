@@ -83,6 +83,40 @@ def test_only_this_computer(base, client):
     assert not js.ENV_FILE.exists()
 
 
+def test_env_comment_is_not_part_of_the_key(web):
+    js.ENV_FILE.write_text(f"OPENAI_API_KEY={KEY}   # 工作用\nANTHROPIC_API_KEY= # 还没填\n", encoding="utf-8")
+    assert js.api_key("openai") == KEY and js.api_key("anthropic") == ""
+    js.ENV_FILE.write_text(f'OPENAI_API_KEY="{KEY}#x"\n', encoding="utf-8")        # 没有空格的 # 是 key 的一部分
+    assert js.api_key("openai") == KEY + "#x"
+
+
+def test_clearing_reports_a_key_left_in_the_environment(web, monkeypatch):
+    """页面据 has_key 说明：.env 里删了，启动时的环境变量里还有一把。"""
+    _put(web, api_key=KEY)
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient")
+    assert _put(web, clear_key=True).json()["has_key"]["openai"] is True
+
+
+@pytest.mark.parametrize("base, client, origin", [
+    ("http://127.0.0.1:8756", "192.168.1.9", None), ("http://other.example:8756", "127.0.0.1", None),
+    ("http://127.0.0.1:8756", "127.0.0.1", "https://other.example")])
+def test_starting_a_job_or_login_is_local_only(monkeypatch, base, client, origin):
+    monkeypatch.setattr(vs, "_login_argv", lambda: pytest.fail("不该走到这里"))
+    web = TestClient(real_app, base_url=base, client=(client, 5), headers={"origin": origin} if origin else None)
+    assert web.post("/api/valuation", json={"ticker": "MSFT"}).status_code == 403
+    assert web.post("/api/valuation/login").status_code == 403
+
+
+def test_same_ticker_again_picks_up_the_running_job(web, monkeypatch):
+    """刷新页面后再点一次：接着看原来那个，别的票才说「还在跑」。"""
+    monkeypatch.setattr(vs, "_running", True)
+    monkeypatch.setattr(vs, "_jobs", {"old": {"status": "done", "ticker": "MSFT"},
+                                      "now": {"status": "running", "ticker": "MSFT", "step": "facts"}})
+    assert web.post("/api/valuation", json={"ticker": " msft"}).json() == {"job_id": "now", "resumed": True}
+    r = web.post("/api/valuation", json={"ticker": "NVDA"})
+    assert r.status_code == 409 and "MSFT 的估值还在跑" in r.json()["detail"]
+
+
 def test_startup_command_wins(web, monkeypatch):
     _put(web, api_key=KEY)
     monkeypatch.setenv("VALUATION_JUDGMENT_CMD", "cat")

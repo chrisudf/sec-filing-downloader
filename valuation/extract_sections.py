@@ -59,8 +59,16 @@ KEYWORDS_RISK = [
 #   期后 OpenAI $21.3B、期后发债 $25.0B
 # 只能抓它能看见的最后一个数字 $13.7B（且诚实标注"excerpt 未完整量化"）。
 # **判断层没错，它的输入被截断了。**
-KEYWORDS_SUBSEQ = ["Subsequent to", "Subsequent Event"]
+# 先找附注标题「Subsequent Event」；「Subsequent to」后面得跟着日期或期末字样才算（AMZN 写
+# 「Subsequent to June 30, 2026, we issued …」）。MSFT 10-K 2026-06-30 里前两次出现是高管简历的
+# 「subsequent to her appointment」和收入确认的「subsequent to invoicing」，把这一格占满了
+KEYWORDS_SUBSEQ = ["Subsequent Event", "Subsequent to"]
+_SUBSEQ_DATED = re.compile(
+    r"subsequent\s+to\s+(?:(?:the|our)\s+)?(?:(?:end|close)\s+of\b|(?:fiscal|calendar)\b|"
+    r"(?:year|quarter|period|month)[-\s]*end|(?:balance\s+sheet|reporting)\s+(?:date|period)\b|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d)", re.I)
 CTX_BEFORE, CTX_AFTER, MAX_HITS, MAX_TOTAL = 150, 900, 3, 45_000
+FRESH_MIN = 200      # 去掉和前面重复的部分后不到这么长，就不单列一条
 # 期后段落常一口气列好几笔（AMZN 那两条相隔上千字符），900 不够；
 # 预算从 per_file 里**预留**而不是外加，总量不变、不撑大 prompt。
 CTX_AFTER_SUBSEQ, SUBSEQ_RESERVE = 1_400, 4_000
@@ -196,6 +204,60 @@ def future_leases(text):
     return [s for _, _, s in out]
 
 
+# income 通道（2026-12-26）：外国公司的 6-K 多数不带 XBRL，TTM 要由模型按原文前滚，可按关键词截的摘录
+# 里往往一个营收数都没有（台积电 2026-11 的合并财报 13.5 万字，11 段全没有）。认「营收」后面紧跟一串
+# 金额的那一行，连表头一起取；不靠 <table>，ASML、特斯拉的报表是定位排版的文字，一张表都没有。
+# 先取带累计数（前六/九个月）的，前滚要用。只给 6-K 和 8-K 新闻稿用，也不占 per_file。
+INCOME_HITS, INCOME_CTX = 2, 700
+_REV_ROW = re.compile(
+    r"(?<![A-Za-z])(?<!of )(?<!deferred )(?<!unearned )(?:total\s+)?(?:(?:net|operating|consolidated)\s+)*"
+    r"(?:revenues?|sales|turnover)\b(?:\s*\((?:notes?[^)]{0,40}|[a-z]{1,8})\))?([^A-Za-z]{8,200})", re.I)
+_AMOUNT = re.compile(r"(?<![\d,.])(?!20\d\d\b)(?:\d[\d,.]*[,.]\d+|\d{3,})(?![\d,.]*\s*%)")
+_CUMULATIVE = re.compile(
+    r"\b(?:six|nine|twelve)[\s-]+months?|half[\s-]*year|first\s+(?:half|nine|six)|\b[69]M\b|"
+    r"year[\s-]to[\s-]date|\bYTD\b|Q1\s*[–-]\s*Q[23]|January\s+1\b", re.I)
+
+
+def income_rows(text):
+    """利润表里营收那一行和它前后的文字，最多 INCOME_HITS 段。一行至少三个金额，免得收进正文里的句子。"""
+    found = []
+    for m in _REV_ROW.finditer(text):
+        if len(_AMOUNT.findall(m.group(1))) >= 3:
+            a, b = max(0, m.start() - INCOME_CTX), min(len(text), m.start() + INCOME_CTX)
+            found.append((not _CUMULATIVE.search(text[a:m.start()]), a, b))
+    out = []
+    for _, a, b in sorted(found):
+        if len(out) < INCOME_HITS and all(b <= x or a >= y for x, y in out):
+            out.append((a, b))
+    return [text[a:b] for a, b in out]
+
+
+def _find(text, kw, ctx_after):
+    """关键词前 MAX_HITS 次出现的位置。期后事项的两个词先挑带金额的：标题在目录和审计说明里也会出现。"""
+    found = [m.span() for m in re.finditer(re.escape(kw), text, re.IGNORECASE)
+             if kw != "Subsequent to" or _SUBSEQ_DATED.match(text, m.start())]
+    if kw in KEYWORDS_SUBSEQ:
+        found.sort(key=lambda s: not re.search(r"\$\s*\d", text[s[0]:s[1] + ctx_after]))
+    return found[:MAX_HITS]
+
+
+def _fresh(spans, start, end, ctx_after):
+    """这次命中里还没摘过的那一段 -> (a, b)；前面的摘录已经够用就返回 None。
+
+    几个关键词常落在同一段话里：MSFT 10-K 2026-06-30 的摘录有三成是重复的，把后面的关键词挤掉了。"""
+    a, b = max(0, start - CTX_BEFORE), end + ctx_after
+    for x, y in sorted(spans):
+        if x <= start < y:
+            if y - end >= ctx_after / 2:
+                return None
+            a = max(a, y)
+        elif x <= a < y:
+            a = y
+        elif start < x < b:
+            b = x
+    return (a, b) if b - a >= FRESH_MIN else None
+
+
 def collect_hits(text, per_file):
     """在一份财报正文里按通道抓摘录 -> (hits, 已用字符数)。
 
@@ -204,7 +266,7 @@ def collect_hits(text, per_file):
     被 fact/risk 挤掉就等于那个字段没数据），然后 fact（财务事实），最后 risk（多为模板披露）。
     抽成函数是为了能直接单测——此前整段逻辑写在模块级，改动只能靠跑真财报验证。
     """
-    hits, file_total, full = [], 0, False
+    hits, file_total, full, spans = [], 0, False, []
     # budget 是对累计 file_total 的封顶：subsequent 除了自己的预留，还必须给
     # fact（FACT_MIN）和 risk（RISK_RESERVE）留出位置，否则多文件小 per_file
     # 时后两个通道从数学上就进不来（见 FACT_MIN 处的不变量说明）
@@ -214,13 +276,11 @@ def collect_hits(text, per_file):
             ("fact", KEYWORDS, CTX_AFTER, max(0, per_file - RISK_RESERVE)),
             ("risk", KEYWORDS_RISK, CTX_AFTER, per_file)):
         for kw in kws:
-            for i, m in enumerate(re.finditer(re.escape(kw), text, re.IGNORECASE)):
-                if i >= MAX_HITS:
-                    break
-                snippet = text[max(0, m.start() - CTX_BEFORE):
-                               min(len(text), m.end() + ctx_after)]
-                if any(snippet[:200] == h["text"][:200] for h in hits):
+            for start, end in _find(text, kw, ctx_after):
+                fresh = _fresh(spans, start, end, ctx_after)
+                if not fresh:
                     continue
+                snippet = text[fresh[0]:fresh[1]]
                 # 配额在追加前检查：追加后再查会让每个文件超额最多一个 snippet，
                 # 多附件场景下累计突破 MAX_TOTAL。subsequent 额外受自己的预留封顶，
                 # 免得某份财报里 "Subsequent to" 满天飞时把 fact 通道饿死。
@@ -228,6 +288,7 @@ def collect_hits(text, per_file):
                     full = True
                     break
                 hits.append({"keyword": kw, "channel": channel, "text": snippet})
+                spans.append(fresh)
                 file_total += len(snippet)
             if full:
                 # 预算打满时**后面的关键词一个字都没扫过**，而此前这里直接 break、
@@ -241,8 +302,8 @@ def collect_hits(text, per_file):
                         "keyword": "_budget", "channel": channel,
                         "text": f"[预算截断] {channel} 通道用满 {budget:,} 字符，"
                                 f"以下关键词未扫描：{', '.join(_rest)}。"
-                                "命中为空不代表财报里没有这段披露——"
-                                "需要时请直接在原文检索。"})
+                                "命中为空不代表财报里没有这段披露，"
+                                "用得上的话在 notes 里写明没有核实到。"})
                 break
         # 用满某个通道自己的配额不代表整份预算用完——只有 risk（最后一个通道，
         # 配额就是 per_file）撑满才是真的到顶
@@ -305,9 +366,11 @@ for path in files:
                 for t in segments]
     leases = future_leases(text)
     hits += [{"keyword": "Leases not yet commenced", "channel": "lease", "text": t} for t in leases]
-    file_total += sum(map(len, segments)) + sum(map(len, leases))
-    total += file_total
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    income = income_rows(text) if re.search(r"_[68]-K_", name) else []
+    hits += [{"keyword": "Revenue rows", "channel": "income", "text": t} for t in income]
+    file_total += sum(map(len, segments + leases + income))
+    total += file_total
     out[name] = hits
     texts[name] = text
 

@@ -54,7 +54,7 @@ MODE = cfg.get("mode", facts.get("mode", "standard"))
 # 权重随 valuation.json（blend_weights）进 Excel 综合公式与 compare/trend——
 # 改权重 = 改口径，跨运行对比必须可见，不允许只活在环境变量里。
 def _isnum(x):
-    """数字判据：**排除 bool**。
+    """数字判据：**排除 bool**，也排除 NaN 和无穷大。
 
         isinstance(True, (int, float))  ->  True    # Python 里 bool 是 int 的子类
         _isnum(True)                    ->  False   # 本函数存在的全部理由
@@ -68,7 +68,7 @@ def _isnum(x):
     于是解释变成了字面相反的意思（Copilot 在 PR #15 上点出）。
     改这类东西时正则不要扫注释和文档串。
     """
-    return isinstance(x, (int, float)) and not isinstance(x, bool)
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and abs(x) < float("inf")
 
 
 def _env_w(name):
@@ -97,12 +97,14 @@ PE_REGIMES = ("band", "recent", "blend")
 OP_TAX = 0.21
 
 
-def _vintage(manifest_text, run_date):
+def _vintage(manifest_text, run_date, report_end=None):
     """从 manifest 提取"这份估值基于哪个报告期"——价值投资的第一个检查项就是数据新鲜度。
 
     report_end 只看定期报告(10-K/10-Q/20-F/6-K)——8-K 新闻稿附件的
     reportDate 是公布日,混进来会让时效块在 XBRL 还停留在上季度时显示
-    "1 天前",把警示反向变成误导。8-K 行单独输出 pending_8k_announced。"""
+    "1 天前",把警示反向变成误导。8-K 行单独输出 pending_8k_announced。
+    6-K 的 reportDate 也常填提交日（阿斯利康），看不出讲到哪一季；服务层认得出来，把算好的
+    期末放进 cfg.report_end 传过来。"""
     try:
         rows = [r for r in csv.DictReader(io.StringIO(manifest_text)) if r.get("reportDate")]
         if not rows:
@@ -110,7 +112,8 @@ def _vintage(manifest_text, run_date):
         periodic = [r for r in rows if not r["form"].startswith("8-K")]
         if not periodic:
             return {}
-        latest = max(periodic, key=lambda r: r["reportDate"])
+        latest = max([r for r in periodic if r["reportDate"] == report_end] or periodic,
+                     key=lambda r: (r["reportDate"], r["filingDate"]))
         age = (date.fromisoformat(run_date) - date.fromisoformat(latest["reportDate"])).days
         out = {"report_end": latest["reportDate"], "filed": latest["filingDate"],
                "age_days": age}
@@ -256,8 +259,10 @@ def vintage_warnings(cfg, vintage, dividends_quarterly=None):
         else:
             tail_msg = ("fin 配置无 post_period_capital_events 字段——请在 notes 里"
                         "说明该期后资本事件，并核对 TBV 是否已反映最终值")
-        return [["yellow", f"时点不一致：fwd_shares {cfg['fwd_shares']:,.0f}M 较报告期股数 "
-                           f"{cfg['shares']:,.0f}M 差 {abs(d):,.0f}M（{abs(d) / cfg['shares']:.1%}，"
+        def m(x):                       # 股数少的公司（NVR 278 万股）取整就看不出差别了
+            return f"{x:,.0f}M" if abs(cfg["shares"]) >= 100 else f"{x:,.2f}M"
+        return [["yellow", f"时点不一致：fwd_shares {m(cfg['fwd_shares'])} 较报告期股数 "
+                           f"{m(cfg['shares'])} 差 {m(abs(d))}（{abs(d) / cfg['shares']:.1%}，"
                            "超过 1.5% 的常规建模阈值——SBC 摊薄/回购趋势到不了这个量级，"
                            f"已建模{what}），但 {bs} 仍是 "
                            f"{end} 口径（龄 {age} 天）——{direction}。" + tail_msg]]
@@ -776,7 +781,7 @@ def inverted_blends(scenarios):
                        "高低不能直接当悲观、乐观读，请分别看各法"]]
 
 
-VINTAGE = _vintage(manifest, cfg["date"])
+VINTAGE = _vintage(manifest, cfg["date"], cfg.get("report_end"))
 # PENDING_10Q（业绩 8-K 已出、10-Q 未交）：本次运行的判断层已被强制按新闻稿滚动
 # TTM（ttm_revenue_override），估的是 8-K 覆盖的那个季度——vintage 归档键若仍用
 # 定期报告期末，会把"最新业绩下的估值"归进旧季度的格子，等 10-Q 落地后的运行
@@ -1068,6 +1073,25 @@ def finance_lease_check(facts, shares, mcap, in_net_cash, blend_methods, weights
              f"净现金没有扣融资租赁负债 {amt:,.0f}M（{end}，占市值 {amt / mcap:.1%}）：扣掉的话 DCF 每股少 "
              f"{ps:.1f}，base 综合目标价约少 {blend_ps:.1f}。目标价未改——要扣，未来 FCF 也得把新增"
              "租赁设备算进资本开支，口径才一致"]], diag
+
+
+def net_cash_scale_check(net_cash, facts):
+    """判断层给的净现金和 XBRL 的现金、债务差着数量级 -> [[level, msg]]。
+
+    最常见的是写成了十亿（21.751 而不是 21,751）：净现金小的公司目标价只差千分之几，看不出来，
+    净负债大的公司会差很多。各家口径本来就有出入，只打黄旗。"""
+    def last(key):
+        d = (facts or {}).get(key) or {}
+        v = d[max(d)] if d else None
+        return v / 1e6 if _isnum(v) else 0.0
+    assets = last("cash_instant") + last("st_securities_instant") + last("lt_securities_instant")
+    debt = last("lt_debt_instant") + last("current_debt_instant") + last("commercial_paper_instant")
+    size = max(assets, debt)
+    if size <= 0 or not (abs(net_cash) > 10 * size
+                         or abs(net_cash) < size / 200 and abs(assets - debt) > size / 5):
+        return []
+    return [["yellow", f"净现金 {net_cash:,.4g}M 和 XBRL 的现金与证券 {assets:,.0f}M、债务 {debt:,.0f}M "
+                       "差着数量级：请核对单位是不是百万美元"]]
 
 
 def dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0, fcf_floor=None):
@@ -2011,6 +2035,7 @@ _flw, _fld = finance_lease_check(
     out["scenarios"]["base"]["blend_methods"], BLEND_W)
 out["warnings_global"] += _flw
 out["finance_lease"] = _fld
+out["warnings_global"] += net_cash_scale_check(cfg["net_cash"], facts)
 # 会计估计变更的申报 vs 原文证据（0025）：走全局通道——与情景假设无关
 out["warnings_global"] += estimate_change_evidence(
     SECTIONS_RAW, bool(cfg.get("accounting_estimate_changes")))
