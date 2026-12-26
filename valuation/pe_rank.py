@@ -1291,9 +1291,9 @@ def one_at_a_time(out, wait=LOCK_WAIT):
         end, said = time.monotonic() + wait, False
         while not _try_lock(fh):
             if time.monotonic() >= end:
-                sys.exit("另一份整表正在算（定时任务，或者另一次刷新），这次没有跑。几分钟后刷新页面就能看到它的结果")
+                sys.exit("另一份整表或一份估值报告正在跑（定时任务、另一次刷新），这次没有跑。过几分钟再刷新页面看看")
             if not said:
-                print("另一份整表正在算，等它跑完", file=sys.stderr, flush=True)
+                print("另一份整表或估值报告正在跑，等它跑完", file=sys.stderr, flush=True)
                 said = True
             time.sleep(min(LOCK_POLL, max(0.0, end - time.monotonic())))
         yield

@@ -1,5 +1,5 @@
 # 线上（droplet）镜像：财务图表 / Watchlist PE / 内部人交易 / 财报下载。
-# 估值报告靠本机 claude CLI，线上用 SEC_DISABLE_VALUATION=1 关掉（见 deploy/docker-compose.yml）。
+# 估值报告线上默认关，打开后走模型 API，镜像里不装 claude CLI（见 deploy/docker-compose.yml）。
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

@@ -222,6 +222,21 @@ def test_lookup_failure_is_not_called_not_found():
     assert r == "查询失败（HTTP 500）"
 
 
+def test_online_valuation_shows_what_is_left():
+    """线上：看得到模型和剩余次数，没有「设置」；没配好时说明原因。本机照旧。"""
+    base = {"provider": "anthropic", "model": "m1", "locked": False, "problem": None}
+    online = {"limit": 5, "left": 3}
+    r = run("""
+      const got = [];
+      for (const s of views) {
+        const h = open("index.html", async (u) => u.endsWith("/settings") ? reply(s) : reply({}, 404));
+        await sleep(5); got.push([h.get("judgeNow").textContent, h.get("judgeOpen").hidden]);
+      }
+      out(got);""", views=[{**base, "online": online}, {**base, "online": online, "problem": "没配 key"}, base])
+    assert r == [["Claude API · m1 · 今天还能跑 3 次（每天 5 次）", True],
+                 ["Claude API · m1 · 暂时不能用：没配 key", True], ["Claude API · m1", False]]
+
+
 @pytest.mark.parametrize("cap,back", [(10, 1), (60, 3)])
 def test_default_range_fits_the_download_limit(cap, back):
     """线上一次最多 10 份：默认从三年前起，COST 有 16 份，点了必定失败。"""

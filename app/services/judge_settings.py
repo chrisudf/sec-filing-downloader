@@ -8,6 +8,8 @@ POST /api/valuation/settings/test   用保存好的设置问模型一句，确�
 选择存 .judge_settings.json，key 存 .env（都已 gitignore）。key 不进 os.environ：
 claude CLI 看到 ANTHROPIC_API_KEY 会不声不响地从订阅改成按 API 计费。
 启动时设了 VALUATION_JUDGMENT_CMD 的以它为准，页面上的选择不生效（locked）。
+
+线上（valuation_online）只有 GET 能用：来源和模型由 VALUATION_PROVIDER / VALUATION_API_MODEL 指定。
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
 from app.core import edgar
+from app.services import valuation_online
 
 ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = ROOT / ".env"
@@ -58,6 +61,10 @@ def load() -> dict:
     """-> {provider, model}。没存过、文件坏了都退回本机 Claude Code。"""
     if _pinned.get():
         return dict(_pinned.get())
+    if valuation_online.enabled():
+        provider = os.environ.get("VALUATION_PROVIDER", "").strip().lower() or "anthropic"
+        model = os.environ.get("VALUATION_API_MODEL", "").strip()
+        return {"provider": provider, "model": model or MODELS.get(provider, ["?"])[0]}
     try:
         d = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if d["provider"] in MODELS and _MODEL_RE.fullmatch(d["model"]):
@@ -123,7 +130,15 @@ def label() -> str:
 
 def problem() -> str | None:
     s = load()
-    if locked() or s["provider"] == "cli" or api_key(s["provider"]):
+    if locked():
+        return None
+    if valuation_online.enabled():
+        if s["provider"] not in KEY_ENV:
+            return f"服务器的 VALUATION_PROVIDER={s['provider']} 不能用，只能是 anthropic 或 openai"
+        if not _MODEL_RE.fullmatch(s["model"]):
+            return "服务器的 VALUATION_API_MODEL 格式不对"
+        return None if api_key(s["provider"]) else f"服务器上还没配 {KEY_ENV[s['provider']]}（deploy/.env）"
+    if s["provider"] == "cli" or api_key(s["provider"]):
         return None
     return f"选了 {s['provider']} 的 {s['model']}，但还没填 {KEY_ENV[s['provider']]}：点「设置」填好再跑"
 
@@ -140,23 +155,41 @@ def api_command() -> tuple[list[str], dict] | None:
     env = {k: v for k, v in os.environ.items() if k not in drop}
     env.update(JUDGE_PROVIDER=s["provider"], JUDGE_MODEL=s["model"], PYTHONIOENCODING="utf-8")
     env[KEY_ENV[s["provider"]]] = api_key(s["provider"])
+    if valuation_online.enabled():      # 每次调用用了多少 token，留在数据卷里好对账
+        env.setdefault("JUDGE_USAGE_LOG", str(valuation_online.JOBS / "judge_usage.jsonl"))
     return [sys.executable, str(SCRIPT)], env
 
 
 def _view() -> dict:
+    if valuation_online.enabled():
+        return {**load(), "locked": locked(), "label": label(), "problem": problem(),
+                "online": valuation_online.quota()}
     return {**load(), "locked": locked(), "label": label(), "problem": problem(),
             "models": MODELS, "has_key": {p: bool(api_key(p)) for p in KEY_ENV}}
+
+
+def _same_origin(request: Request) -> bool:
+    # 没有请求体的 POST 跨站也能直接发：带了 Origin 就必须是本页面自己
+    origin = request.headers.get("origin")
+    return not origin or urlsplit(origin).netloc == request.headers.get("host")
+
+
+def may_use(request: Request) -> None:
+    """看设置、开始估值：线上谁能进来由 Caddy 的登录管，这里只挡别的网站代发；本机照旧只许本机。"""
+    if not valuation_online.enabled():
+        return local_only(request)
+    if not _same_origin(request):
+        raise edgar.EdgarError(403, "只能从本站的页面上用")
 
 
 def local_only(request: Request) -> None:
     """写 key、开始估值、打开登录窗口这几个接口只许本机页面用。Host 也要查：别的网站可以把
     自己的域名解析到 127.0.0.1（DNS rebinding），那时来源地址看着也是本机。"""
+    if valuation_online.enabled():
+        raise edgar.EdgarError(403, "线上不能改模型和 key，要在服务器的 deploy/.env 里改")
     client = request.client.host if request.client else ""
     host = urlsplit("//" + request.headers.get("host", "")).hostname or ""
-    # 没有请求体的 POST 跨站也能直接发：带了 Origin 就必须是本页面自己
-    origin = request.headers.get("origin")
-    same = not origin or urlsplit(origin).netloc == request.headers.get("host")
-    if client not in _LOCAL or host not in _LOCAL or not same:
+    if client not in _LOCAL or host not in _LOCAL or not _same_origin(request):
         raise edgar.EdgarError(403, "这个功能只能在运行本服务的电脑上用（用 127.0.0.1 或 localhost 打开）")
 
 
@@ -169,7 +202,7 @@ class SettingsIn(BaseModel):
 
 @router.get("/api/valuation/settings")
 async def get_settings(request: Request):
-    local_only(request)
+    may_use(request)
     return _view()
 
 

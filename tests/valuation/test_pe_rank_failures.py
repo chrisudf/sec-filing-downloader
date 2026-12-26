@@ -361,7 +361,7 @@ def test_second_full_run_waits_or_gives_up(net, monkeypatch, tmp_path, capsys):
     with pr.one_at_a_time(out):
         with pytest.raises(SystemExit) as e:                # 网页的「刷新」：当场说明原因，不排队
             run(monkeypatch, tmp_path, argv=("--no-wait",))
-        assert "另一份整表正在算" in str(e.value) and not net.asked
+        assert "正在跑" in str(e.value) and not net.asked
         # 只看几只的手工跑法、手机加票现算：各写各的文件，不用等
         run(monkeypatch, tmp_path, argv=("--tickers", "MCD"))
         with pytest.raises(SystemExit) as e:

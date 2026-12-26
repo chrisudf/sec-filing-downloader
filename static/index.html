@@ -572,6 +572,7 @@ async function runValuation() {
     setValStatus("err", (e && e.message) || String(e));
   } finally {
     $("valBtn").disabled = false;
+    if (judge && judge.online) loadJudge();     // 剩余次数变了
   }
 }
 
@@ -657,9 +658,12 @@ function judgeStatus(cls, msg) {
 
 function showJudge(s) {
   judge = s;
-  $("judgeNow").textContent = s.locked ? "由启动参数指定"
-    : `${PROVIDER_NAME[s.provider]} · ${s.model}${s.problem ? "（还没填 key）" : ""}`;
-  $("judgeOpen").hidden = s.locked;
+  const name = s.locked ? "由启动参数指定" : `${PROVIDER_NAME[s.provider] || s.provider} · ${s.model}`;
+  // 线上：模型在服务器上定，这里只看得到今天还剩几次
+  $("judgeNow").textContent = s.online
+    ? `${name} · ${s.problem ? "暂时不能用：" + s.problem : `今天还能跑 ${s.online.left} 次（每天 ${s.online.limit} 次）`}`
+    : name + (s.problem ? "（还没填 key）" : "");
+  $("judgeOpen").hidden = s.locked || !!s.online;
   $("judgeRow").hidden = false;
 }
 
@@ -674,7 +678,8 @@ async function judgeCall(path, method, body) {
 }
 
 // 取不到就不显示这一行（线上关掉估值，或不是在本机打开）
-judgeCall("", "GET").then(showJudge).catch(() => {});
+function loadJudge() { return judgeCall("", "GET").then(showJudge).catch(() => {}); }
+loadJudge();
 
 function fillModels(model) {
   const p = $("judgeProvider").value, list = judge.models[p];

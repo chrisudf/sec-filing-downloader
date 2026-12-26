@@ -27,7 +27,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.core import edgar
-from app.services import judge_settings, postperiod_service
+from app.services import judge_settings, postperiod_service, valuation_online
 from app.services.adr_cover import cover_text, parse_ads_ratio
 from app.services.valuation_adr import (
     _ADR_RATIO_MAX,
@@ -581,6 +581,8 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                                    ensure_ascii=False), encoding="utf-8")
 
     job["step"] = "judgment"
+    if valuation_online.enabled():
+        valuation_online.charge()
     prompt_file = ("judgment_prompt_financials.md" if mode == "financials"
                    else "judgment_prompt.md")
     base_prompt = (VAL / prompt_file).read_text(encoding="utf-8")
@@ -933,7 +935,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                trading_range=_trp, trading_range_note=_trn)
 
 
-async def _run_job(job_id: str, ticker: str, email: str) -> None:
+async def _run_job(job_id: str, ticker: str, email: str, held=None) -> None:
     global _running
     job = _jobs[job_id]
     try:
@@ -947,12 +949,14 @@ async def _run_job(job_id: str, ticker: str, email: str) -> None:
             job["error_kind"] = "auth"
     finally:
         _running = False
+        if held:
+            held.close()        # 放开 PE 整表的锁
 
 
 @router.post("/api/valuation")
 async def create_valuation(req: ValuationRequest, request: Request):
     global _running
-    judge_settings.local_only(request)
+    judge_settings.may_use(request)
     ticker = req.ticker.strip().upper()
     if not re.match(r"^[A-Z.\-]{1,10}$", ticker):
         raise edgar.EdgarError(400, "股票代码格式不对")
@@ -962,15 +966,21 @@ async def create_valuation(req: ValuationRequest, request: Request):
         if jid and job.get("ticker") == ticker:
             return {"job_id": jid, "resumed": True}
         raise edgar.EdgarError(409, f"{job.get('ticker') or '另一只股票'} 的估值还在跑，请等它完成")
+    online = valuation_online.enabled()
+    if online:
+        if judge_settings.problem():
+            raise edgar.EdgarError(503, judge_settings.problem())
+        valuation_online.check_quota()
     email = edgar.contact_email()
     _cleanup_jobs()
     job_id = uuid.uuid4().hex[:12]
     wd = JOBS / f"{ticker}_{job_id}"
     wd.mkdir(parents=True, exist_ok=True)
+    held = valuation_online.hold_pe_rank() if online else None
     _jobs[job_id] = dict(status="running", step="facts", ticker=ticker, dir=str(wd),
                          created=time.time())
     _running = True
-    task = asyncio.get_running_loop().create_task(_run_job(job_id, ticker, email))
+    task = asyncio.get_running_loop().create_task(_run_job(job_id, ticker, email, held))
     _bg_tasks.add(task)
     task.add_done_callback(_bg_tasks.discard)
     return {"job_id": job_id}
