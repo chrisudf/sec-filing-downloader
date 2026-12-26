@@ -4,6 +4,7 @@
 子进程用假脚本代替 pe_rank.py——真跑要联网 5 分钟，而这里要验的是管道本身。
 """
 import asyncio
+import os
 import sys
 
 import pytest
@@ -109,6 +110,47 @@ def test_refresh_timeout_kills():
     st = {"status": "running"}
     asyncio.run(ps._refresh(st, _fake("import time; time.sleep(30)"), timeout=0.5))
     assert st["status"] == "failed" and "超时" in st["error"]
+
+
+def test_timeout_after_the_main_table_is_not_a_failure(tmp_path, monkeypatch):
+    """主表已经写好、拖到超时的是最后的 SPY/QQQ 合成：页面要去读新表，不能说整次失败。"""
+    monkeypatch.setattr(ps, "OUT_DIR", tmp_path)
+    f = tmp_path / "pe_rank_2026-12-26.json"
+    f.write_text("{}", encoding="utf-8")
+    os.utime(f, (1, 1))                                     # 上一次的表：不算这次写出来的
+    st = {"status": "running"}
+    asyncio.run(ps._refresh(st, _fake("import time; time.sleep(30)"), timeout=0.5))
+    assert st["status"] == "failed" and "超时" in st["error"]
+    code = ("import sys, time\n"
+            "print('[24/24] NVDA', file=sys.stderr, flush=True)\n"
+            f"open({str(f)!r}, 'w').write('{{}}')\n"
+            "time.sleep(30)\n")
+    st = {"status": "running"}
+    asyncio.run(ps._refresh(st, _fake(code), timeout=3))
+    assert st["status"] == "done" and st["done"] == st["total"] == 24 and "SPY/QQQ" in st["note"]
+
+
+def test_a_very_long_stderr_line_does_not_fail_the_refresh():
+    """yfinance 出错时会把整段响应打在一行里，超过 64 KB：以前读取抛错，算到一半的整表跟着被杀。"""
+    code = ("import sys\n"
+            "print('[1/2] NVDA', file=sys.stderr, flush=True)\n"
+            "print('x' * 300_000, file=sys.stderr, flush=True)\n"
+            "print('[2/2] MSFT', file=sys.stderr, flush=True)\n")
+    st = {"status": "running"}
+    asyncio.run(ps._refresh(st, _fake(code)))
+    assert st["status"] == "done" and st["total"] == 2
+
+
+def test_refresh_does_not_queue_behind_the_daily_job():
+    assert ps.CMD[1:] == [str(ps.SCRIPT), "--no-extras", "--no-wait"]
+
+
+def test_reading_the_table_does_not_grow_sys_path():
+    ps.etf_overlay(None, None)
+    n = len(sys.path)
+    for _ in range(3):
+        ps.etf_overlay(None, None)
+    assert len(sys.path) == n
 
 
 def test_refresh_rejects_concurrent(monkeypatch):

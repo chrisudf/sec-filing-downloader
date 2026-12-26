@@ -60,3 +60,5 @@
 | 2026-12-26 · 同一家公司的数，不等于能加在一起 | [data](docs/lessons/data.md) |
 | 2026-12-26 · 合计对得上，明细照样可以全错 | [data](docs/lessons/data.md) |
 | 2026-12-26 · 部分失败时，提示、缓存、停手三件事要一起改 | [engineering](docs/lessons/engineering.md) |
+| 2026-12-26 · 霍尼韦尔的 P/S 低了四分之一：分拆被当成了拆股 | [valuation](docs/lessons/valuation.md) |
+| 2026-12-26 · 两版对比说「69 家完全一样」，其实两边都是空的 | [engineering](docs/lessons/engineering.md) |

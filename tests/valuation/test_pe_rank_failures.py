@@ -330,3 +330,91 @@ def test_fy_labels_handle_feb_29():
     assert ref_table.year_labels(date(2028, 2, 29)) == ("FY2028(至2028-02)", "FY2029(至2029-02)")
     fy1, fy2 = ref_table.fy_labels({"fiscal_years": [{"fy_end": "2024-02-29"}]})
     assert fy1.startswith("FY") and int(fy2[2:6]) == int(fy1[2:6]) + 1
+
+
+# --------------------------------------------------------------------------
+# 整表同一时间只跑一份
+# --------------------------------------------------------------------------
+
+def test_second_full_run_waits_or_gives_up(net, monkeypatch, tmp_path, capsys):
+    """网页刷新和定时任务撞上：各跑一份会把容器的内存顶满，先写完的还会被后写完的盖掉。"""
+    monkeypatch.setattr(pr, "LOCK_POLL", 0.01)
+    out = tmp_path / "out"
+    with pr.one_at_a_time(out):
+        with pytest.raises(SystemExit) as e:                # 网页的「刷新」：当场说明原因，不排队
+            run(monkeypatch, tmp_path, argv=("--no-wait",))
+        assert "另一份整表正在算" in str(e.value) and not net.asked
+        # 只看几只的手工跑法、手机加票现算：各写各的文件，不用等
+        run(monkeypatch, tmp_path, argv=("--tickers", "MCD"))
+        with pytest.raises(SystemExit) as e:
+            run(monkeypatch, tmp_path, argv=("--ondemand", "GOOD"))
+        assert e.value.code == 0 and net.asked == ["MCD", "GOOD"]
+        monkeypatch.setattr(pr, "LOCK_WAIT", 0.05)          # 定时任务：等一阵，等不到才放弃
+        with pytest.raises(SystemExit):
+            run(monkeypatch, tmp_path)
+        assert "等它跑完" in capsys.readouterr().err
+    assert ps.latest_file(out) is None
+    run(monkeypatch, tmp_path, argv=("--no-wait",))         # 前一份跑完了，锁自己放开
+    assert rows(ps.latest_file(out))["MCD"]["close"] == 300.0
+
+
+def test_waiting_run_starts_when_the_first_one_ends(net, monkeypatch, tmp_path):
+    import threading
+    monkeypatch.setattr(pr, "LOCK_POLL", 0.01)
+    out, held, go = tmp_path / "out", threading.Event(), threading.Event()
+
+    def first():
+        with pr.one_at_a_time(out):
+            held.set()
+            go.wait(5)
+    t = threading.Thread(target=first)
+    t.start()
+    held.wait(5)
+    threading.Timer(0.1, go.set).start()
+    run(monkeypatch, tmp_path)
+    t.join()
+    assert ps.latest_file(out) is not None
+
+
+def test_lock_is_released_when_a_run_crashes(tmp_path):
+    with pytest.raises(ValueError):
+        with pr.one_at_a_time(tmp_path):
+            raise ValueError("x")
+    with pr.one_at_a_time(tmp_path, wait=0):
+        pass
+
+
+# --------------------------------------------------------------------------
+# 现算：算好一只写一只
+# --------------------------------------------------------------------------
+
+def test_ondemand_saves_each_ticker_as_it_finishes(net, monkeypatch, tmp_path):
+    """五只一批、限时 180 秒：第二只卡住被杀，第一只已经在盘上，不用整批重来。"""
+    real, path = pr.collect, tmp_path / pr.ONDEMAND_FILE
+
+    def collect(t, kind, email):
+        if t == "GOOD":
+            assert rows(path)["MCD"]["close"] == 300.0      # 算第二只时第一只已经写好
+            raise KeyboardInterrupt                         # 子进程这时被杀
+        return real(t, kind, email)
+    monkeypatch.setattr(pr, "collect", collect)
+    with pytest.raises(KeyboardInterrupt):
+        pr.run_ondemand(["MCD", "GOOD"], tmp_path, "test@example.com", tmp_path / "none.toml")
+    assert list(rows(path)) == ["MCD"]
+
+
+def test_adjusted_and_odd_rows_say_so(net, monkeypatch, tmp_path):
+    """端到端：换股比、和 Yahoo 差很多，都要写进这一行的脚注。"""
+    real = net.ticker
+
+    def ticker(sym):
+        tk = real(sym)
+        type(tk).info = {**tk.info, "trailingPE": 1.0, "financialCurrency": "USD"}
+        return tk
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=ticker))
+    base = pr.collect("MCD", "stock", "test@example.com")
+    assert base["notes"][0].startswith("⚠ 和 Yahoo 差 3 倍以上：TTM PE 自算")
+    monkeypatch.setitem(pr.pb.ADS_RATIO, "MCD", 13)         # pe_rank 按脚本的方式导入，和上面的 pb 是两份模块
+    r = pr.collect("MCD", "stock", "test@example.com")
+    assert r["gaap"]["pe"] == pytest.approx(base["gaap"]["pe"] / 13)
+    assert any("1 ADS = 13 股" in n for n in r["notes"])

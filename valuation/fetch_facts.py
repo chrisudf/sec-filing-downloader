@@ -177,9 +177,10 @@ SPEC = {
     "commercial_paper": _item(["CommercialPaper"], i=True),
     # ---- P/TBV 法（financials 模式）用的净资产口径。standard 模式一并取：
     # 多几个 key 不影响既有消费方，缺了则银行票整条 P/TBV 腿算不出 ----
-    "equity": _item(["StockholdersEquity",
-                     "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
-                    i=True),
+    # 含少数股东的权益只补没有归母权益的期：两个标签同一期都报，平级合并会逐期跳口径
+    # （VIRT 2026-06-30 归母 1,868M、合并 2,325M），和 pe_band.EQ_TAGS / EQ_FILL 同一规则
+    "equity": _item(["StockholdersEquity"], i=True,
+                    fill=["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]),
     "goodwill": _item(["Goodwill"], i=True),
     "intangibles": _item(["IntangibleAssetsNetExcludingGoodwill",
                           "FiniteLivedIntangibleAssetsNet"], i=True),
@@ -271,7 +272,7 @@ SPEC_IFRS = {
     "cash": _item(["CashAndCashEquivalents"], i=True),
     "lt_debt": _item(["NoncurrentBorrowings", "LongtermBorrowings"], i=True),
     "current_debt": _item(["CurrentBorrowings", "ShorttermBorrowings"], i=True),
-    "equity": _item(["EquityAttributableToOwnersOfParent", "Equity"], i=True),
+    "equity": _item(["EquityAttributableToOwnersOfParent"], i=True, fill=["Equity"]),
     # 战略持股上限核对（0033）：IFRS 只有权益法这一项有稳定的标准概念
     "inv_equity_method": _item(["InvestmentsAccountedForUsingEquityMethod"], i=True),
     "shares_diluted": _item(["AdjustedWeightedAverageShares", "WeightedAverageShares"],
@@ -1539,8 +1540,10 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
     items: dict = {}
     for name, item in spec.items():
         if item["instant"]:
-            out[name + "_instant"] = pick(facts, item["tags"], "instant",
-                                          units=units, fx=fx)
+            rows = pick(facts, item["tags"], "instant", units=units, fx=fx)
+            for tag in item["fill"]:            # 只补主标签没有的期
+                rows = {**pick(facts, [tag], "instant", units=units, fx=fx), **rows}
+            out[name + "_instant"] = dict(sorted(rows.items()))
             if name == "finance_lease_liability":
                 out[name + "_instant"] |= _lease_halves(facts, units, fx)
             continue

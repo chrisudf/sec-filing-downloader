@@ -50,7 +50,8 @@ def test_parse_ssga_units_dates_and_junk():
         ["US DOLLAR", "-", "x", "x", 0.1, "-", 12345.0, "USD"],
         ["CONTRA", "2602335D", "x", "x", 0.0, "-", 3.0, "USD"],
         [None]]))
-    assert h == {"asof": "2026-12-02", "units": {"AAA": 1000.0, "BRK-B": 50.0}}
+    assert h == {"asof": "2026-12-02", "units": {"AAA": 1000.0, "BRK-B": 50.0},
+                 "w": {"AAA": pytest.approx(5 / 6), "BRK-B": pytest.approx(1 / 6)}}     # 只在收下的股票里归一
 
 
 def test_parse_invesco_keeps_stock_and_adr_only():
@@ -60,6 +61,10 @@ def test_parse_invesco_keeps_stock_and_adr_only():
         {"ticker": "NQZ6", "units": 1, "securityTypeCode": "FUT", "securityTypeName": "Index Future"},
         {"ticker": None, "units": 1, "securityTypeName": "Currency Collateral"}]}).encode())
     assert h == {"asof": "2026-12-02", "units": {"AAA": 10.0, "ADRX": 5.0}}
+    com = lambda t, w: {"ticker": t, "units": 1, "securityTypeCode": "COM", "percentageOfTotalNetAssets": w}  # noqa: E731
+    parse = lambda *hs: ep.parse_invesco(json.dumps({"effectiveDate": "x", "holdings": hs}).encode())         # noqa: E731
+    assert parse(com("AAA", 3), com("BBB", 1))["w"] == {"AAA": 0.75, "BBB": 0.25}
+    assert "w" not in parse(com("AAA", 3), com("BBB", None))      # 有一只没给就整个不用，不拿半份权重
 
 
 def test_parse_summary_one_request_shape():
@@ -114,6 +119,7 @@ def test_parse_globalx_reads_date_and_shares():
     assert h["units"]["T0"] == 1 and h["units"]["T59"] == 60
     assert h["units"]["BRK-B"] == 1234                   # 代码统一成 Yahoo 写法
     assert len(h["units"]) == 61                         # 期权、现金没有代码，丢掉
+    assert h["w"]["T0"] == pytest.approx(1 / 60.5) and sum(h["w"].values()) == pytest.approx(1)
 
 
 def test_qqq_falls_back_to_globalx_walking_back_dates(tmp_path):
@@ -227,7 +233,98 @@ def test_synth_refuses_thin_coverage_and_counts_losses():
 def test_ttm_excludes_losers():
     data = {"A": stock(100, 1, 1, 0, ttm=5), "B": stock(100, 1, 1, 0, ttm=-40)}
     t = ep.ttm({"A": 1, "B": 1}, data)
-    assert t["pe"] == pytest.approx(20) and t["loss_w"] == pytest.approx(0.5)
+    assert t["pe"] == pytest.approx(20) and t["loss_w"] == pytest.approx(0.5) and t["na_w"] == 0
+
+
+def test_ttm_without_data_is_not_a_loss():
+    """Yahoo 没给 trailingEps 的，不能说它亏损；没数的占市值超过 5% 就不出 TTM PE。"""
+    data = {f"S{i}": stock(100, 1, 1, 0, ttm=5) for i in range(97)}
+    data |= {f"N{i}": stock(100, 1, 1, 0) for i in range(3)}
+    units = dict.fromkeys(data, 1)
+    t = ep.ttm(units, data)
+    assert t["pe"] == pytest.approx(20) and t["loss_w"] == 0 and t["na_w"] == pytest.approx(0.03)
+    t = ep.ttm(units, data, gone=0.03)                    # 整只没取到的也算没数
+    assert t["pe"] is None and t["na_w"] == pytest.approx(1 - 0.97 * 0.97)
+    data |= {t: stock(100, 4, 5, ts(2025, 12, 31)) for t in list(data)[:60]}
+    r = ep.build_row("QQQ", {"asof": "2026-12-02", "units": units}, data | {
+        t: {**d, "fye": ts(2025, 12, 31)} for t, d in data.items()}, FX, {"price": 500.0, "px_date": "2026-12-03"})
+    assert "err" in r["gaap"] and any("不等于亏损" in n and "不出" in n for n in r["notes"])
+    assert not any("亏损的成分股" in n for n in r["notes"])
+
+
+# ---- 成分股没取到数 ----
+
+def _failed(units, data, *lost, w=None):
+    h = {"asof": "2026-12-02", "units": units, **({"w": w} if w else {})}
+    return ep.build_row("QQQ", h, {**data, **{t: {"err": "Too Many Requests"} for t in lost}}, FX,
+                        {"price": 500.0, "px_date": "2026-12-03"})
+
+
+def test_failed_constituents_stay_in_the_denominator():
+    data = {f"S{i}": stock(100, 4, 5, ts(2025, 12, 31), ttm=4) for i in range(99)}
+    data["BIG"] = stock(100, 4, 5, ts(2025, 12, 31), ttm=4)
+    units = {t: 1 for t in data} | {"BIG": 11}
+    w = {t: n / 110 for t, n in units.items()}
+    r = _failed(units, data, "BIG", w=w)                  # 一只大权重股占 10%：不出数，沿用上一份
+    assert "BIG" not in r and r["skip"] == "成分股合成失败：成分股预期覆盖不足（1 只没取到数，约占市值 10%）"
+    r = _failed(units, data, "S1", "S2", w=w)             # 两只小的：照出，但说实话
+    assert "覆盖市值 98.2%（没取到数的：S1、S2）" in r["notes"][0]
+    assert "覆盖市值 100.0%；" in _failed(units, data, w=w)["notes"][0]
+    # 老的缓存、种子里没有权重：按只数估
+    assert "skip" not in _failed(units, data, "S1", "S2", "S3")
+    assert "skip" in _failed(units, data, *[f"S{i}" for i in range(6)])
+
+
+def test_gone_share_uses_weights_then_counts():
+    h = {"units": {"A": 1, "B": 1, "C": 1, "D": 1}, "w": {"A": 0.7, "B": 0.1, "C": 0.1, "D": 0.1}}
+    data = {"B": {"price": 1}, "C": {"price": 1}, "D": {"err": "x"}}
+    assert ep.gone_share(h, data) == pytest.approx(0.8)
+    assert ep.gone_share({"units": h["units"]}, data) == 0.5
+    assert ep.gone_share({"units": {}}, {}) == 0
+
+
+def test_brake_stops_a_throttled_batch():
+    asked = []
+
+    def fetch(t, brake):
+        if brake.on():
+            return t, {"err": brake.why}
+        asked.append(t)
+        brake.report("Too Many Requests")
+        return t, {"err": "Too Many Requests"}
+    names = [f"T{i}" for i in range(500)]
+    got = ep.fetch_all(names, fetch, ep.Brake(fails=12))
+    assert len(got) == 500 and 12 <= len(asked) <= 12 + ep.WORKERS        # 其余的没再去打 Yahoo
+    assert "连着 12 次失败" in got["T99"]["err"]
+    assert ep.Brake(budget=0).on() and not ep.Brake().on()
+    b = ep.Brake(fails=2)
+    for err in ("x", None, "x", None, "x"):               # 中间成了一次就重新数
+        b.report(err)
+    assert not b.on()
+
+
+def test_backup_route_failure_costs_one_stock_not_the_index(monkeypatch):
+    """yfinance 改了内部接口时改走公开接口：其中一只出错，只丢这一只。"""
+    import sys
+    import types
+
+    class Ticker:
+        def __init__(self, t):
+            self.t = t
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=Ticker))     # 没有 _quote
+    tries = []
+
+    def two_calls(t):
+        tries.append(t)
+        if t == "BAD":
+            raise RuntimeError("Too Many Requests")
+        return {"price": 1.0, "est": {}}
+    monkeypatch.setattr(ep, "_fetch_two_calls", two_calls)
+    monkeypatch.setattr(ep, "PAUSE", 0)
+    monkeypatch.setattr(ep.Brake, "wait", lambda self, s: None)
+    got = ep.fetch_all(["GOOD", "BAD", "FINE"])
+    assert got["GOOD"]["price"] == got["FINE"]["price"] == 1.0 and got["BAD"] == {"err": "Too Many Requests"}
+    assert tries.count("BAD") == 4                        # 和主路径一样重试
 
 
 def _universe():
@@ -288,6 +385,21 @@ def test_overlay_replaces_skip_row_and_recomputes_skipped_line():
     assert [r["ticker"] for r in ep.overlay({"rows": []}, DOC)["rows"]] == []
     assert [r["ticker"] for r in ep.overlay({"rows": []}, DOC, add_missing=True)["rows"]] == ["SPY"]
     assert ep.overlay(None, DOC, add_missing=True)["rows"][0]["ticker"] == "SPY"
+
+
+def test_overlay_marks_a_row_older_than_the_table():
+    """合成没成功、沿用着前几天的那行：和个股沿用旧行时一样标出日期，不当成今天的数。"""
+    doc = {"rows": [{**DOC["rows"][0], "px_date": "2026-12-01"}]}
+    table = {"px_date": "2026-12-03", "rows": [{"ticker": "SPY", "skip": "x"}], "notes": []}
+    out = ep.overlay(table, doc)
+    assert out["rows"][0]["asof"] == "2026-12-01" and out["rows"][0]["carried"]
+    assert out["notes"][0].startswith("SPY: 这一行停在 2026-12-01") and out["notes"][1] == "SPY: 合成说明"
+    assert out["rows"][0]["notes"] == ["合成说明"]          # 手机的估值块自己会加一句，不在行里再写一遍
+    from app.services import ticker_card_service as tc
+    v = tc.valuation_from(out, "SPY")
+    assert sum("2026-12-01" in n for n in v["notes"]) == 1
+    same = ep.overlay({**table, "px_date": "2026-12-01"}, doc)
+    assert "carried" not in same["rows"][0]
 
 
 def test_api_pe_rank_and_mobile_see_synthetic_row(tmp_path, monkeypatch):

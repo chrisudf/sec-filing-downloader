@@ -63,9 +63,32 @@ def test_annual_eps_prefers_local_currency_over_convenience_usd():
     assert fb.annual_eps({}) == (None, {})
 
 
+def test_annual_eps_follows_a_change_of_reporting_currency():
+    """UBS 2018 年起由瑞郎改报美元：只认本币会停在 2017 年，后面几十季没有年报可核对。"""
+    def rows(*years):
+        return [{"start": f"{y}-01-01", "end": f"{y}-12-31", "val": 1.0, "fp": "FY",
+                 "form": "20-F", "filed": f"{y + 1}-03-10"} for y in years]
+    facts = {"DilutedEarningsLossPerShare": {"units": {"CHF/shares": rows(2015, 2016, 2017),
+                                                       "USD/shares": rows(2016, 2017, 2018, 2019)}}}
+    ccy, a = fb.annual_eps(facts)
+    assert ccy == "USD" and max(a) == "2019-12-31" and len(a) == 4
+
+
 def test_quarters_of_year_assigns_q4_announced_after_year_end():
     qs = fb.quarters_of_year(QS, "2022-12-31")
     assert [q["date"] for q in qs] == ["2022-04-14", "2022-07-14", "2022-10-13", "2023-01-12"]
+
+
+def test_quarters_of_year_with_a_late_fourth_quarter():
+    """PDD 的第四季在年末后 80 天左右才公布（6-K 的真实日期），仍然归上一个财年。"""
+    days = ["2023-03-20", "2023-05-26", "2023-08-29", "2023-11-28", "2024-03-20", "2024-05-22",
+            "2024-08-26", "2024-11-21", "2025-03-20", "2025-05-27"]
+    qs = [{"date": d, "eps": 1.0} for d in days]
+    assert [q["date"] for q in fb.quarters_of_year(qs, "2023-12-31")] == days[1:5]
+    assert [q["date"] for q in fb.quarters_of_year(qs, "2024-12-31")] == days[5:9]
+    annual = {f"{y}-12-31": {"val": 4.0, "filed": f"{y + 1}-04-25"} for y in (2023, 2024)}
+    ok, tail = fb.accepted_quarters(qs, fb.crosscheck(qs, annual, {e: 1.0 for e in annual}, 1, "USD"))
+    assert tail == 1 and ok["2025-05-27"] == "USD"        # 只有年报之后那一季没核对
 
 
 def test_infer_ratio():
@@ -114,6 +137,15 @@ def test_build_series_no_lookahead_and_gap():
     # 未放行的季度在窗口里 -> 不算
     del ok["2021-07-15"]
     assert fb.build_series(QS, ok, [(date(2022, 1, 14), 40.0)]) == []
+
+
+def test_build_series_stops_when_yahoo_stops_reporting():
+    """最近几季没给：最后那扇窗口只能用到下一季该公布的时候，不能一直当成现在的。"""
+    ok = dict.fromkeys((q["date"] for q in QS), "USD")
+    last = date.fromisoformat(QS[-1]["date"])
+    days = [(last + timedelta(days=n), 40.0) for n in (1, 90, fb.Q_GAP[1], fb.Q_GAP[1] + 1, 400)]
+    got = [x["date"] for x in fb.build_series(QS, ok, days)]
+    assert got == [d.isoformat() for d, _ in days[:3]]
 
 
 def test_summarize_series_windows():
@@ -398,3 +430,47 @@ def test_reconcile_requires_strict_majority():
     stmt = {"2025-12-31": 7.34, "2026-03-31": 7.15, "2026-06-30": 9.99, "2026-09-30": 12.93}
     q2, info = fb.reconcile_statement(q, ok, stmt, "EUR")
     assert q2 is q and not info["fixed"] and "2/4" in info["skipped"]
+
+
+# ---- foreign_reading 端到端：Yahoo、汇率、20-F 换成假的，其余是真的 ----
+
+def _reading(asml, monkeypatch, stmt=None, last="2026-11-18", annual=None):
+    fx = {int(k[:4]): v for k, v in asml["fx"].items()}
+
+    def history(ccy, start, end):
+        a, b = date.fromisoformat(start), date.fromisoformat(end)
+        return [(a + timedelta(days=i), fx.get((a + timedelta(days=i)).year, 0.911)) for i in range((b - a).days)]
+    monkeypatch.setattr(fb, "fx_history", history)
+    years = {e: dict(v, filed=f"{int(e[:4]) + 1}-02-15", first_filed=f"{int(e[:4]) + 1}-02-15")
+             for e, v in (annual or asml["annual"]).items()}
+    monkeypatch.setattr(fb, "load_annual", lambda inputs: ("EUR", years, []))
+
+    class Tk:
+        quarterly_income_stmt = _stmt_df(stmt or ASML_STMT)
+
+        def get_earnings_dates(self, limit):
+            idx = pd.DatetimeIndex([x["date"] + " 02:00" for x in asml["quarters"]], tz="America/New_York")
+            return pd.DataFrame({"Reported EPS": [x["eps"] for x in asml["quarters"]]}, index=idx)
+    days = pd.bdate_range("2016-01-04", last)
+    inputs = {"hist": pd.DataFrame({"Close": [1400.0] * len(days)}, index=days), "supplement": None}
+    return fb.foreign_reading("ASML", inputs, Tk(), date.fromisoformat(last))
+
+
+def test_currency_is_known_even_when_the_latest_quarter_is_dropped(asml, monkeypatch):
+    """最新一季的公告值和财报差 25% 以上，这一季不用；但一致预期还是欧元，不能因此当成美元。"""
+    m = _reading(asml, monkeypatch, {**ASML_STMT, "2026-09-30": 16.50})
+    assert [d["date"] for d in m["xcheck"]["stmt"]["dropped"]] == ["2026-10-14"] and not m["fresh"]
+    assert m["xcheck"]["eps_ccy"] == "EUR"
+    assert _reading(asml, monkeypatch)["xcheck"]["eps_ccy"] == "EUR"
+
+
+def test_annual_reports_that_stopped_years_ago_refuse_the_band(asml, monkeypatch):
+    old = {e: v for e, v in asml["annual"].items() if e < "2024"}
+    m = _reading(asml, monkeypatch, annual=old)
+    assert "2023-12-31" in m["err"] and "太旧" in m["err"]
+    one_late = {e: v for e, v in asml["annual"].items() if e < "2025"}      # 只差最新一份：照出，尾部注明没核对
+    assert "err" not in _reading(asml, monkeypatch, annual=one_late)
+
+
+def test_azn_trades_ordinary_shares():
+    assert fb.ADR_RATIO["AZN"] == 1

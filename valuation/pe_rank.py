@@ -5,12 +5,15 @@
   python valuation/pe_rank.py [--tickers A,B] [--watchlist PATH] [--out-dir DIR]
   python valuation/pe_rank.py --ondemand A,B   # 手机加票时现算，并进 pe_rank_ondemand.json
 
-票单默认读同级目录 ../watchlist-scanner/watchlist.toml；kind=etf/index 跳过（SEC 无 EPS）。
+票单默认读同级目录 ../watchlist-scanner/watchlist.toml（设了环境变量 SCANNER_DIR 就读那里的）；
+kind=etf/index 跳过（SEC 无 EPS）。
 结果写 reports/pe_rank/pe_rank_YYYY-MM-DD.{md,csv,json}（reports/ 已 gitignore），同时打印到终端；
 json 供网页 /watchlist.html 读（app/services/pe_rank_service.py），原子写入。--tickers 的部分表写
 pe_rank_YYYY-MM-DD-manual.*，网页不读，也不会覆盖当天的整表。
 这次没取到数的票，json 里沿用上一份的那一行（带自己的 asof，carry_over）；一只个股都没取到就不写新表、
 退出码非 0。
+整表同一时间只跑一份（one_at_a_time）：定时任务遇到别人在跑就等它跑完，网页的「刷新」（--no-wait）
+当场退出并说明原因。--tickers 和 --ondemand 不排队。
 节奏：美股每个交易日收盘后跑一次（scripts/pe_rank_daily.ps1）。分母一季度才跳一次，但分子是
 日收盘，当前 PE 和分位天天在动；按周跑的话急跌时分位最多落后 5 个交易日。
 美股盘中跑的话 yfinance 末根是未收盘 K 线，「收盘」其实是盘中价——报告头会标出来。
@@ -54,6 +57,9 @@ pe_rank_YYYY-MM-DD-manual.*，网页不读，也不会覆盖当天的整表。
   ʸ —— 外国发行人（20-F，无季度 XBRL，TSM/ASML）：TTM PE 这组的分子换成 Yahoo 季度 EPS（币种逐年
     判定：美元或本币，本币按当日汇率换美元），经 20-F 年度 EPS 逐年核对（foreign_band.py）。整条带同一来源，不与 SEC 季度数拼接；只在外国发行人
     形态启用，取数失败不换源。营业线那组仍为 n/a（Yahoo 无季度营业利润长历史）。
+  ADS 和分拆 —— 按 10-Q 申报、在美国以 ADS 交易的公司（ONC 1 ADS = 13 股），每股数折成每 ADS；分拆日
+    之前的各季按 Yahoo 调低旧股价的同一比例折算（pe_band.ads_ratio / split_parts），脚注里说明。
+    自算的 TTM PE、P/S 和 Yahoo 的差 MISMATCH 倍以上时加一句提醒：多半是每股数的口径不对。
   EPS 下修压力测试（三列，2026-12）—— 周期股看峰值 PE 会上当：利润在顶部时 PE 最便宜。
     隐含下修 = 1 − 收盘 ÷ (TTM EPS × 近 3 年 P25)：现价相当于 EPS 已经下修了多少、再给历史
     偏低的倍数（「无」= 现价高于 EPS 不变 × P25）。EPS−30/−50% 价 = TTM EPS × (1−c) × 近 3 年
@@ -70,8 +76,10 @@ import json
 import math
 import os
 import sys
+import time
 import tomllib
 import traceback
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from statistics import median
@@ -86,13 +94,16 @@ from ref_table import (fetch_consensus, fy_labels, next_year, one_time_warning, 
                        year_labels)
 from app.core.edgar import contact_email  # noqa: E402
 
-DEFAULT_WATCHLIST = ROOT.parent / "watchlist-scanner" / "watchlist.toml"
+DEFAULT_WATCHLIST = (Path(os.environ.get("SCANNER_DIR") or ROOT.parent / "watchlist-scanner")
+                     / "watchlist.toml")
 OUT_DIR = ROOT / "reports" / "pe_rank"
 STALE_DAYS = 7    # 带子末点落后最新收盘超过这么多天 = 当前窗口被剔
 MIN_DAYS = 250    # 与 pe_band 的 thin_coverage 同一门槛（约一个财年的交易日）
+MISMATCH = 3      # 自算的倍数是 Yahoo 的这么多倍（或这么多分之一）就提醒：一次性项拉不出这么大的差
 SKIP_KINDS = ("etf", "index")
 METRICS = (("gaap", "eps", "pe_trailing"), ("op", "opeps", "peop_trailing"),
            ("ps", "rps", "ps_trailing"))
+METRIC_NAMES = {"gaap": "TTM PE", "op": "营业线 PE", "ps": "P/S"}
 # 高成长时 TTM 分位偏低的提示：下财年 EPS 预期增速 ≥ HG_GROWTH 且 TTM 分位 < HG_RANK。
 # 盈利涨得比股价快，TTM PE 一路往下走，分位低主要来自分母变大（NVDA 12/04：增速 72%、P0），
 # 不等于「历史级别的便宜」。只做提示，不改任何数
@@ -675,8 +686,10 @@ def consensus_in_usd(row, cons, trend, foreign=False):
             return None, trend, "外国发行人的一致预期币种无从判定（Yahoo 季度兜底未出数），前瞻 PE 不出"
         return cons, trend, None
     ccy, fx = x.get("eps_ccy"), x.get("fx_now")
-    if ccy in (None, "USD"):
+    if ccy == "USD":
         return cons, trend, None
+    if ccy is None:
+        return None, trend, "一致预期的币种判定不了（近几季的公告值和 20-F 都对不上），前瞻 PE 不出"
     if not fx:
         return None, trend, f"一致预期是 {ccy}、取不到当日汇率，前瞻 PE 不出"
 
@@ -698,9 +711,41 @@ def yahoo_info(t):
         return {}
     fye = i.get("lastFiscalYearEnd")
     # tPE 只做对账（Yahoo 的 GAAP TTM，一次性项全在里面）。PEG 已删，见 docs/lessons/valuation.md 2026-10-12
-    # _num：盈利刚好是 0 时 Yahoo 回的是字符串 "Infinity"，不能直接拿去比大小，按没有数处理
+    # _num：盈利刚好是 0 时 Yahoo 回的是字符串 "Infinity"，不能直接拿去比大小，按没有数处理。
+    # P/S 只在财报也是美元时用：市值是美元，营收是本币，Yahoo 直接相除，不折汇率
     return {"tpe": _num(i.get("trailingPE")),
+            "ps": _num(i.get("priceToSalesTrailing12Months")) if i.get("financialCurrency") == "USD" else None,
             "last_fy_end": date.fromtimestamp(fye).isoformat() if fye else None}
+
+
+def mismatch_note(row):
+    """自算的 TTM PE、P/S 和 Yahoo 的差 MISMATCH 倍以上 -> 提醒一句，否则 None。纯函数。
+    差几倍不会是一次性项，多半是每股数的口径不对：这家在美国挂的是 ADS，而换股比我们不知道；或者上市公司
+    只占集团一部分股权，营收是全集团的、股数只是上市的那部分（IBKR 自算 5.2、Yahoo 20.0，VIRT 1.0 对 3.2）。
+    2026-12-26 拿 62 家真实数据核对过：除了这两家，PE 的比值在 0.92–1.05、P/S 在 0.69–1.09。
+    只比说的是现在的读数（stale_since），外国发行人那组本来就是 Yahoo 的数，不比。"""
+    yh, out = row.get("yh") or {}, []
+    for lbl, m, ref in (("TTM PE", row.get("gaap") or {}, yh.get("tpe")), ("P/S", row.get("ps") or {}, yh.get("ps"))):
+        x = None if "err" in m or m.get("src") == "yahoo" or m.get("fresh") is False else m.get("pe")
+        if x and x > 0 and ref and ref > 0 and not 1 / MISMATCH < x / ref < MISMATCH:
+            out.append(f"{lbl} 自算 {x:.1f}、Yahoo {ref:.1f}")
+    return (f"⚠ 和 Yahoo 差 {MISMATCH} 倍以上：{'；'.join(out)}。多半是每股数的口径不对（在美国挂的是 ADS、"
+            "1 份不等于 1 股，或者上市公司只占集团一部分股权），先别用这个数") if out else None
+
+
+def basis_notes(row, ads, spins):
+    """每股数折算过的，说一句：ADS 换股比、近四季里的分拆。纯函数。
+    spins = {"gaap" / "op" / "ps": 那组的 spin_in_ttm}。外国发行人那组是 Yahoo 每 ADR 的数，没有折算。"""
+    out = []
+    ours = [n for n, _, _ in METRICS if "err" not in row[n] and row[n].get("src") != "yahoo"]
+    if ads != 1 and ours:
+        out.append(f"1 ADS = {ads:g} 股普通股，每股盈利和营收已折成每 ADS")
+    hit = [n for n in ours if spins.get(n) and row[n].get("fresh")]
+    if hit:
+        s = spins[hit[0]]
+        out.append(f"{s['date']} 分拆过业务：{'、'.join(METRIC_NAMES[n] for n in hit)} 里分拆前的几季还含分出去的部分，"
+                   f"按股价的调整比例（÷{s['ratio']:.3g}）折掉，是估计值；四季都在分拆之后就准了")
+    return out
 
 
 def last_close(hist):
@@ -750,11 +795,12 @@ def collect(t, kind, email):
 def readings(t, email, inputs, close, px_date):
     """取到 SEC 数据和价格之后的部分：历史带、前瞻 PE、修正、压力测试、脚注。"""
     row = {"ticker": t, "notes": [], "close": close, "px_date": px_date}
-    b10_eps = None
+    b10_eps, spins = None, {}
     for name, metric, key in METRICS:
         # GAAP 带要逐日序列：一次性项还原口径的分位要逐窗还原整段历史（clean_band）
         row[name], b10 = band_reading(t, email, inputs, metric, key, row["px_date"],
                                       series=metric == "eps")
+        spins[name] = (b10 or {}).get("spin_in_ttm")
         if metric == "eps":
             b10_eps = b10
             ot = None if "err" in row[name] else onetime_reading(
@@ -762,6 +808,7 @@ def readings(t, email, inputs, close, px_date):
             if ot:
                 row[name]["onetime"] = ot
                 row["notes"].append(onetime_note(ot, row[name]))
+    row["notes"] += basis_notes(row, pb.ads_ratio(t, inputs.get("dei")), spins)
     sym = pb.hyphenated(t)
     row["yh"] = yahoo_info(sym)
     import yfinance as yf
@@ -776,6 +823,9 @@ def readings(t, email, inputs, close, px_date):
             m["src_note"] = fb.source_note(m)
             row["gaap"] = m
             row["notes"].append(m["src_note"])
+    odd = mismatch_note(row)
+    if odd:
+        row["notes"].insert(0, odd)
     try:
         cons, trend, _ = fetch_consensus(t, tk)
         cons, trend, note = consensus_in_usd(row, cons, trend, foreign=fb.foreign_shape(inputs))
@@ -1128,11 +1178,25 @@ def collect_added(t, kind, email):
     return row
 
 
+def save_ondemand(out, row):
+    """现算好的一只并进 ONDEMAND_FILE。"""
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / ONDEMAND_FILE
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        old = None
+    gen = datetime.now().astimezone().isoformat(timespec="seconds")
+    write_atomic(path, json.dumps(_jsonable(merge_ondemand(old, [row], date.today().isoformat(), gen)),
+                                  ensure_ascii=False))
+
+
 def run_ondemand(tickers, out, email, watchlist=DEFAULT_WATCHLIST):
     """手机用户刚加进名单、表里还没有的票：只算这几只，并进 ONDEMAND_FILE。
     由 app/services/pe_ondemand.py 起子进程调用（--ondemand A,B），不写 md/csv、不碰主表和 extra。
-    有票取数失败时返回非 0（算出来的照样写），让调用方冷却后重试。"""
-    rows, missed = [], []
+    算完一只写一只：后面的票超时被杀，前面算好的已经在盘上，手机也早几十秒看到。
+    有票取数失败时返回非 0，让调用方冷却后重试。"""
+    missed = []
     # kind 从票单查（标了 etf/index 的直接 skip，不去 SEC 白跑），查不到当 stock
     for i, (t, kind) in enumerate(load_watchlist(watchlist, ",".join(tickers)), 1):
         print(f"[{i}/{len(tickers)}] {t}", file=sys.stderr, flush=True)
@@ -1141,18 +1205,8 @@ def run_ondemand(tickers, out, email, watchlist=DEFAULT_WATCHLIST):
             missed.append(t)
             print(f"{t} 取数失败，不落盘：{row['skip']}", file=sys.stderr)
         else:
-            rows.append(row)
-    if rows:
-        out.mkdir(parents=True, exist_ok=True)
-        path = out / ONDEMAND_FILE
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            old = None
-        gen = datetime.now().astimezone().isoformat(timespec="seconds")
-        merged = merge_ondemand(old, rows, date.today().isoformat(), gen)
-        write_atomic(path, json.dumps(_jsonable(merged), ensure_ascii=False))
-        print(f"现算 {len(rows)} 只，已并进 {path}", file=sys.stderr)
+            save_ondemand(out, row)
+    print(f"现算 {len(tickers)} 只，写出 {len(tickers) - len(missed)} 只", file=sys.stderr)
     return 3 if missed else 0
 
 
@@ -1200,10 +1254,48 @@ def out_stem(asof, manual):
 
 
 def write_atomic(path, text):
-    """先写临时文件再 os.replace：网页刷新和定时任务可能撞车，读者不能读到半截文件。"""
-    tmp = path.with_name(f".{path.name}.tmp")
+    """先写临时文件再 os.replace：读者不能读到半截文件。临时文件名带进程号：两个进程同时写同一份
+    （--tickers 和整表、两次现算），不会互相踩掉对方的临时文件。"""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+LOCK_FILE = ".pe_rank.lock"
+LOCK_WAIT = 30 * 60     # 定时任务最多等别人这么久；整表连成分股合成最多约 20 分钟
+LOCK_POLL = 5
+
+
+def _try_lock(fh):
+    """锁住 fh -> True；别的进程占着 -> False。进程退出（包括被杀）系统自动放开。"""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+@contextmanager
+def one_at_a_time(out, wait=LOCK_WAIT):
+    """整表同一时间只跑一份：网页刷新和定时任务（droplet 上在同一个容器里，内存上限 512 MB）撞上时，
+    后来的等前面的跑完，最多 wait 秒，等不到就退出。锁文件一直留着，里面没有内容。"""
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / LOCK_FILE, "a+b") as fh:
+        end, said = time.monotonic() + wait, False
+        while not _try_lock(fh):
+            if time.monotonic() >= end:
+                sys.exit("另一份整表正在算（定时任务，或者另一次刷新），这次没有跑。几分钟后刷新页面就能看到它的结果")
+            if not said:
+                print("另一份整表正在算，等它跑完", file=sys.stderr, flush=True)
+                said = True
+            time.sleep(min(LOCK_POLL, max(0.0, end - time.monotonic())))
+        yield
 
 
 def write_table(rows, out, stem, asof, gen, intraday, watchlist, prev=None):
@@ -1231,6 +1323,8 @@ def main():
                     help="不算手机 app 用户自己加的、票单以外的票")
     ap.add_argument("--no-etf", action="store_true",
                     help="不跑 SPY/QQQ 的成分股合成（etf_pe.py，约 600 只成分股、1–3 分钟）")
+    ap.add_argument("--no-wait", action="store_true",
+                    help="另一份整表正在跑时当场退出，不等它（网页的「刷新」用）")
     ap.add_argument("--ondemand", help="逗号分隔：只算这几只，并进 pe_rank_ondemand.json（手机加票时现算）")
     a = ap.parse_args()
     # Windows 控制台默认 cp1252，打印中文表会 UnicodeEncodeError（文件已写完也会丢终端输出）
@@ -1241,6 +1335,14 @@ def main():
     if a.ondemand:
         sys.exit(run_ondemand([t.strip().upper() for t in a.ondemand.split(",") if t.strip()],
                               Path(a.out_dir), email, a.watchlist))
+    if a.tickers:
+        return run_table(a, email)
+    with one_at_a_time(Path(a.out_dir), 0 if a.no_wait else LOCK_WAIT):
+        run_table(a, email)
+
+
+def run_table(a, email):
+    """整表（或 --tickers 的部分表）：逐只取数、落盘，再算额外的票和 SPY/QQQ 合成。"""
     intraday = us_market_open()
     tickers = load_watchlist(a.watchlist, a.tickers)
     # --tickers 是只看几只的手工跑法，不带额外的票
