@@ -384,10 +384,12 @@ function render() {
 }
 
 // ---- 数据 ----
-let recheck = null;
+let recheck = null, loads = 0;
 async function load() {
   clearTimeout(recheck);
+  const mine = ++loads;                    // 又发了一次更新的：这次的回应作废，不能把刚改的名单盖回去
   const r = await fetch("/api/pe_rank");
+  if (mine !== loads) return;
   if (r.status === 404) {
     $("main").style.display = "none";
     $("empty").style.display = "";
@@ -398,7 +400,9 @@ async function load() {
     const d = await r.json().catch(() => ({}));
     throw new Error(d.detail || `HTTP ${r.status}`);
   }
-  data = await r.json();
+  const d = await r.json();
+  if (mine !== loads) return;
+  data = d;
   $("empty").style.display = "none";
   $("main").style.display = "";
   render();

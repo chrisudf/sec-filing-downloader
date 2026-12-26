@@ -235,6 +235,19 @@ def test_new_tickers_show_up_by_themselves():
     assert r["then"] == "" and r["k"] == 2                        # 算好就不再重读
 
 
+def test_an_older_table_never_replaces_the_one_after_saving():
+    r = run("""
+      const table = (t) => ({ rows: [], notes: [], computing: [], missing: [t], generated_at: "2026-12-26T08:00:00+10:00" });
+      let k = 0;
+      const h = open("watchlist.js", async (u) => {
+        if (u !== "/api/pe_rank") return reply({ status: "idle" });
+        if (k++ === 0) { await sleep(40); return reply(table("OLD")); }
+        return reply(table("NEW"));
+      });
+      await h.run("load()"); await sleep(80); out(h.get("pending").textContent);""")
+    assert "NEW" in r and "OLD" not in r
+
+
 def test_lookup_ignores_answers_to_an_older_ticker():
     r = run("""
       const info = (t) => ({ ticker: t, name: t + " Inc", cik: 1, exchanges: [], latest: {} });

@@ -41,7 +41,8 @@ def parse(text: str) -> list[tuple[str, str]]:
 
 def read(p: Path | None = None) -> list[tuple[str, str]]:
     # utf-8-sig：Windows 记事本存的文件开头可能带 BOM，不去掉会粘在第一行上
-    return parse((p or path()).read_text(encoding="utf-8-sig"))
+    # 手改时存成了别的编码：坏掉的只会是注释，代码都是英文字母，不能让整个页面打不开
+    return parse((p or path()).read_text(encoding="utf-8-sig", errors="replace"))
 
 
 def tickers() -> list[str]:

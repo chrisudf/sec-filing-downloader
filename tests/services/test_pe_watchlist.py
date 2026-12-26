@@ -38,6 +38,8 @@ def test_saved_list_takes_over_and_keeps_etf_marks(files):
     assert [p.name for p in files.iterdir()] == ["watchlist.txt"]        # 没留下临时文件
     wl.LIVE.write_bytes("\ufeffKO\r\nMO\r\n".encode("utf-8"))            # Windows 记事本存的
     assert wl.tickers() == ["KO", "MO"]
+    wl.LIVE.write_bytes("# 注释\nKO\nPEP".encode("gbk"))
+    assert wl.tickers() == ["KO", "PEP"]
 
 
 @pytest.mark.parametrize("bad", [[], ["NVDA", "a b"], ["NVDA\nKO"], [""], ["<X>"]])
@@ -81,6 +83,13 @@ def test_editing_online_changes_the_table_at_once(files, monkeypatch):
     monkeypatch.setattr(ps, "_state", {"status": "running"})                    # 整表在刷新：不另起进程
     c.get("/api/pe_rank")
     assert len(asked) == 1
+
+
+def test_a_row_that_failed_in_the_table_uses_the_one_computed_the_same_day():
+    table = {"asof": "2026-12-26", "rows": [{"ticker": "PLTR", "skip": "限流"}, {"ticker": "GLD", "skip": "ETF"}]}
+    other = {"asof": "2026-12-26", "rows": [{"ticker": "PLTR", "close": 1}, {"ticker": "GLD", "skip": "别的"}]}
+    d, missing = ps.by_watchlist(table, ["PLTR", "GLD"], [None, other])
+    assert d["rows"] == [{"ticker": "PLTR", "close": 1}, {"ticker": "GLD", "skip": "ETF"}] and missing == []
 
 
 def test_bad_requests_say_why(files):

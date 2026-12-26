@@ -153,7 +153,8 @@ def by_watchlist(table: dict, names: list[str], others: list[dict | None]) -> tu
                 found.setdefault(r["ticker"], r)
     rows, notes, missing = [], [], []
     for t in names:
-        if t in old:
+        spare = t in found and "skip" not in found[t]
+        if t in old and not ("skip" in old[t] and spare):       # 整表这次没取到、另一份有数：用有数的
             rows.append(old[t])
         elif t in found:
             rows.append(found[t])
@@ -205,6 +206,8 @@ async def pe_rank_status():
 async def pe_rank_refresh():
     if _state.get("status") == "running":
         raise edgar.EdgarError(409, "已有一次刷新在运行，请等它完成")
+    if pe_ondemand.busy():      # 不用 409：页面把 409 当成「已经在刷新」去接进度
+        raise edgar.EdgarError(503, "刚加的票正在算 PE，服务器内存不够两边一起跑，过一分钟再刷新")
     edgar.contact_email()   # 没配 SEC 邮箱就当场报错，别等子进程跑起来才失败
     _state.clear()
     _state.update(status="running", done=0, total=None, current=None, started=time.time())

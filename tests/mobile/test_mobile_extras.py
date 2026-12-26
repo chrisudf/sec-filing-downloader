@@ -86,7 +86,7 @@ def test_phone_defaults_missing_from_the_web_list_are_still_computed(monkeypatch
     main = json.loads(ps.latest_file(tmp_path / "o").read_text(encoding="utf-8"))
     assert [r["ticker"] for r in main["rows"]] == ["AAA"]
     monkeypatch.setattr(pr, "SCANNER_WATCHLIST", tmp_path / "none.toml")      # scanner 不在：只少这一块
-    assert pr.scanner_tickers() == [] and "读不到 scanner 的名单" in capsys.readouterr().err
+    assert pr.scanner_kinds() == {} and "读不到 scanner 的名单" in capsys.readouterr().err
 
 
 def test_reading_the_user_list_can_never_break_the_main_table(monkeypatch, tmp_path, capsys):

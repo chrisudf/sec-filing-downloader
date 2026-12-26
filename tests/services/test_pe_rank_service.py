@@ -170,6 +170,18 @@ def test_refresh_rejects_concurrent(monkeypatch):
     assert not started and ps._state == {"status": "running", "done": 3}   # 进行中的状态没被清掉
 
 
+def test_refresh_waits_for_newly_added_tickers(monkeypatch):
+    async def never(state):
+        raise AssertionError("不该起刷新")
+    monkeypatch.setattr(ps, "_state", {"status": "idle"})
+    monkeypatch.setattr(ps, "_refresh", never)
+    monkeypatch.setattr(ps.edgar, "contact_email", lambda: "a@b.c")
+    monkeypatch.setattr(ps.pe_ondemand, "busy", lambda: True)
+    with pytest.raises(EdgarError) as e:
+        asyncio.run(ps.pe_rank_refresh())
+    assert e.value.status == 503 and "正在算" in e.value.msg and ps._state == {"status": "idle"}
+
+
 def test_refresh_starts_background_job(monkeypatch):
     seen = {}
 

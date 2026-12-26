@@ -1128,13 +1128,13 @@ def payload(rows, notes, asof, generated_at, intraday, watchlist):
 EXTRA_MAX = 80      # 额外的票最多算这么多只：每只约 10 秒，整表刷新限时 30 分钟（pe_rank_service.TIMEOUT）
 
 
-def scanner_tickers():
-    """手机的默认名单（scanner 的 watchlist.toml）。读不到就是空，不能拖垮主表。"""
+def scanner_kinds():
+    """手机的默认名单（scanner 的 watchlist.toml）-> {代码: kind}。读不到就是空，不能拖垮主表。"""
     try:
-        return [t for t, _ in load_watchlist(SCANNER_WATCHLIST)]
+        return dict(load_watchlist(SCANNER_WATCHLIST))
     except (SystemExit, Exception) as e:                    # noqa: BLE001
         print(f"读不到 scanner 的名单，手机默认名单里的票这次不单独算：{e}", file=sys.stderr)
-        return []
+        return {}
 
 
 def extra_tickers(known, limit=EXTRA_MAX, first=()):
@@ -1217,10 +1217,11 @@ def run_ondemand(tickers, out, email, watchlist):
     算完一只写一只：后面的票超时被杀，前面算好的已经在盘上，手机也早几十秒看到。
     有票取数失败时返回非 0，让调用方冷却后重试。"""
     missed = []
-    # kind 从票单查（标了 etf/index 的直接 skip，不去 SEC 白跑），查不到当 stock
+    # kind 从票单查（标了 etf/index 的直接 skip，不去 SEC 白跑），票单里没标的再看 scanner 的名单，都没有当 stock
+    phone = scanner_kinds()
     for i, (t, kind) in enumerate(load_watchlist(watchlist, ",".join(tickers)), 1):
         print(f"[{i}/{len(tickers)}] {t}", file=sys.stderr, flush=True)
-        row = collect_added(t, kind, email)
+        row = collect_added(t, phone.get(t, kind) if kind == "stock" else kind, email)
         if failed(row):         # 落盘就挡住重试：不写，让 pe_ondemand 冷却后再排
             missed.append(t)
             print(f"{t} 取数失败，不落盘：{row['skip']}", file=sys.stderr)
@@ -1372,7 +1373,7 @@ def run_table(a, email) -> bool:
     tickers = load_watchlist(watchlist, a.tickers)
     # --tickers 是只看几只的手工跑法，不带额外的票
     extras = [] if (a.tickers or a.no_extras) else extra_tickers(
-        [t for t, _ in tickers], first=[] if a.watchlist else scanner_tickers())
+        [t for t, _ in tickers], first=[] if a.watchlist else scanner_kinds())
     total = len(tickers) + len(extras)
     rows = []
     for i, (t, kind) in enumerate(tickers, 1):
@@ -1400,10 +1401,10 @@ def run_table(a, email) -> bool:
     # 额外的票排在主表写完之后：它们再慢、再出错，主表也已经在盘上了
     if extras:
         xrows = []
-        kinds = dict(load_watchlist(SCANNER_WATCHLIST, ",".join(extras)))
+        kinds = scanner_kinds()
         for j, t in enumerate(extras, len(tickers) + 1):
             print(f"[{j}/{total}] {t}", file=sys.stderr, flush=True)
-            xrows.append(collect_added(t, kinds[t], email))
+            xrows.append(collect_added(t, kinds.get(t, "stock"), email))
         try:
             _text, xnotes = render(xrows, asof, intraday)
         except Exception:                                # noqa: BLE001 — 脚注做不出来不影响数
