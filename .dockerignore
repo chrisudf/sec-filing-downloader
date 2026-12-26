@@ -4,9 +4,10 @@
 .pytest_cache
 **/__pycache__
 *.pyc
-.sec_email
-.env
-.env.tmp
+**/.sec_email
+# 不带 **/ 只管仓库根目录：线上的密钥在 deploy/.env
+**/.env
+**/.env.*
 .judge_settings.json
 .judge_settings.json.tmp
 jobs/

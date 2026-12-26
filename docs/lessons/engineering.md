@@ -190,3 +190,24 @@ _ADR_FRAC_TOL_TIGHT = 0.08, 0.01` 这一行留在了原文件，搬走的函数�
 - **给配置加字段时，查一遍所有读它的路。**
 
 已固化为：tests/valuation/test_fetch_facts.py::test_balance_sheet_items_use_fill_tags_too。
+
+---
+
+## 2026-12-26 · 每天都写着「已存」，存的是同一份旧库
+
+**现象**：本机拉备份的脚本，用假的 scp 让它拉一份 5 天前的文件：存成 `mobile-今天.db`，退出码 0，日志「已存」。换成一个根本不是
+数据库的文件，也一样。反过来 scp 真的报错时，日志里只有一行时间，没有原因。
+
+**机制**：文件名用的是「今天」，不是备份做成的那天；成功只看 scp 的退出码。PowerShell 在 `Stop` 模式下，外部程序往错误输出写一行
+就当场中断，后面写日志的那几句走不到。更大的问题是：任务失败只留一行日志，没人会去看。
+
+**改了什么**：scp 带 `-p` 保留修改时间，按它命名；超过 2 天、或者不是 SQLite 就算失败，不存也不删旧的。失败弹 Windows 通知。
+所有定时任务跑成功了访问一次心跳地址（`app/core/heartbeat.py`），没收到由心跳服务发邮件。
+
+**教训**：
+- **「新不新」要看东西自己的时间，不能看搬它的时间。**
+- **只报成功，把「没收到」当警报**：机器断电、任务没起来时，没有任何代码能替你报失败。
+- **`.dockerignore` 和 `.gitignore` 规则不同**：不带 `**/` 的只管构建目录的根，`deploy/.env` 会漏进镜像。
+- **线上跑的是镜像、估值跑在 Windows，CI 就要各跑一遍**；只在 Linux 上测源码，这两边写坏了都是绿的。
+
+已固化为：tests/deploy/test_backup_pull.py、tests/core/test_heartbeat.py、tests/test_docs_match_code.py，CI 的 windows 和 image 两个任务。

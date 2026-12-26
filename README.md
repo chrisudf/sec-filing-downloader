@@ -139,7 +139,7 @@ sec-filing-downloader/
 
 ## 🚀 快速开始
 
-> **依赖全部声明在 `requirements.txt`**（FastAPI/uvicorn/httpx/openpyxl/formulas/yfinance/beautifulsoup4/lxml），
+> **依赖全部声明在 `requirements.txt`**（FastAPI/uvicorn/httpx/openpyxl/formulas/yfinance/beautifulsoup4/lxml，版本写死），
 > 干净 venv 里 `pip install -r requirements.txt` 一次装齐即可。
 > 每个估值步骤都是独立子进程运行，务必**用 venv 的 Python 启动服务器**（子进程继承它的解释器）——
 > 别用系统/pyenv 的 python 起服务，否则子进程找不到这些包。
@@ -440,9 +440,23 @@ droplet 上留 14 天，本机再拉一份做异地备份：
 powershell -ExecutionPolicy Bypass -File scripts\mobile_backup_pull.ps1 -Server root@<droplet> -RunNow
 ```
 
-恢复：停容器，把某一份备份 `docker compose cp` 回 `/app/jobs/mobile/mobile.db`，再起来。
+恢复：停容器，先删掉 `/app/jobs/mobile/` 里的 `mobile.db-journal`、`mobile.db-wal`、`mobile.db-shm`（有的话。
+留着的话，SQLite 会把旧库没写完的那几页写进恢复回来的库里），再把某一份备份 `docker compose cp` 回
+`/app/jobs/mobile/mobile.db`，再起来。
 
-更新：`git pull && docker compose up -d --build`。
+**定时任务失败要有人知道**：每个任务跑成功了访问一次心跳服务（[healthchecks.io](https://healthchecks.io) 这类，免费）
+的地址，到点没收到由那边发邮件。在那边给每个任务建一个检查，把地址配上就行，不配就什么都不做：
+
+| 变量 | 配在哪 | 任务 | 建议的周期 / 宽限 |
+|---|---|---|---|
+| `PE_RANK_HEARTBEAT_URL` | `deploy/.env` | 每日 PE 表（SPY/QQQ 合成没成也算失败） | cron `0 10 * * 2-6` / 2 小时 |
+| `F13_HEARTBEAT_URL` | `deploy/.env` | 每日 13F | cron `0 12 * * *` / 2 小时 |
+| `MOBILE_BACKUP_HEARTBEAT_URL` | `deploy/.env` | 每日账号库备份 | cron `30 3 * * *` / 2 小时 |
+| `SEC_BACKUP_PULL_HEARTBEAT_URL` | 本机的用户环境变量 | 本机拉备份 | 1 天 / 2 天（电脑可能没开） |
+
+时区都选 Australia/Brisbane。改了 `.env` 要 `docker compose up -d` 才生效。本机拉备份失败时另外会弹一条 Windows 通知。
+
+更新：`git pull && docker compose up -d --build`。依赖版本写死在 `requirements.txt`，重建装到的就是 CI 测过的那一套。
 
 
 概况卡的持仓块要读 ibkr-portfolio 的持仓快照：compose 把 `${IBKR_DATA_DIR:-/var/lib/docker/volumes/deploy_app_data/_data}` 只读挂到 `/ibkr`（`IBKR_DIR=/ibkr`）。路径不对时概况卡照出，只是没有持仓块。

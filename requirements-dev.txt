@@ -1,6 +1,11 @@
 # 开发和 CI 用：运行时依赖 + 测试和检查工具。部署（Dockerfile）只装 requirements.txt
 -r requirements.txt
 
-pytest>=8.0
-# 只开「未定义名字」这一类检查（F821/F822/F823），见 .github/workflows/tests.yml
-ruff>=0.6
+pytest==9.2.0
+# 只开「未定义名字」（F821/F822/F823）和「重复定义」（F811）两类检查，见 .github/workflows/tests.yml
+ruff==0.17.8
+
+# ---- pytest 带进来的 ----
+iniconfig==2.3.1
+pluggy==1.7.0
+pygments==2.21.1

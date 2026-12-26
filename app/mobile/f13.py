@@ -42,7 +42,7 @@ from pathlib import Path
 import httpx
 from lxml import etree
 
-from app.core import edgar
+from app.core import edgar, heartbeat
 from app.core.common import bounded_lock
 from app.mobile import quotes as mobile_quotes
 from valuation.us_holidays import federal_holidays
@@ -667,6 +667,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)     # 不然每个请求一行
     asyncio.run(refresh(args.today))
+    heartbeat.ping("F13_HEARTBEAT_URL")
     return 0
 
 

@@ -70,3 +70,4 @@
 | 2026-12-26 · 引擎算得再准，也救不了喂错的材料和写错的单位 | [valuation](docs/lessons/valuation.md) |
 | 2026-12-26 · 下载页写着「完成」，包里却少了东西 | [data](docs/lessons/data.md) |
 | 2026-12-26 · 先扣额度再检查，填错邀请码几次就一小时不能注册 | [mobile](docs/lessons/mobile.md) |
+| 2026-12-26 · 每天都写着「已存」，存的是同一份旧库 | [engineering](docs/lessons/engineering.md) |

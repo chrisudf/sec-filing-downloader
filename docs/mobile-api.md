@@ -4,7 +4,8 @@
 `app/mobile/routes/`（路由，按账号 / 管理员 / 自选 / 个股数据分文件，`app/mobile/api.py` 合成一个）、`app/mobile/view.py`（按用户的价值区重贴状态，纯函数）、
 `app/mobile/store.py`（用户、token、各自的名单和价值区，SQLite）。
 
-除最后两个财务接口外，只读 scanner 和 PE 批量表已经落盘的文件，不联网。
+自选、动态、个股卡片只读 scanner 和 PE 批量表已经落盘的文件，不联网。要联网的：财务、分部、内部人、增发去 SEC；
+报价、走势图、图标去各自的上游（见下面各节），都有缓存。
 
 财务接口会去 SEC 取数，和网页端 `/api/financials`、`/api/segments` 共用同一份缓存和同一套口径
 （`financials_service._reshape`、`segments_service.segments`），这里只裁掉手机用不到的字段、
@@ -38,9 +39,11 @@
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
 | GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒）。每根轴除了 `series`、`total`，还带和 `periods` 等长的 `reconciled`（各项加起来等不等于总营收；没有总额可比时 `null`）、`derived`（这一季是年度减前三季推出来的），以及 `note`（对不上时的一句说明，没有就是 `null`） |
+| GET | `/api/m/insider/{ticker}` | 内部人交易，近一年 → `{"ticker", "name", "since", "summary", "rows", "warning"}`。`rows` 每行 `date`、`filed`、`owner`、`role`、`kind`、`kind_label`、`shares`、`price`、`value`、`indirect`、`url`。和网页那张卡片同一份数据，不带股价序列；第一次要逐份读 Form 4 |
+| GET | `/api/m/offering/{ticker}` | 增发和 ATM → `{"ticker", "headline", "lines", "caveats", "warning"}`：一句话、几行明细（`{"text", "url"}`）、注意事项。文案和网页端一致 |
+| GET | `/api/m/chart/{ticker}?range=` | 价格走势，`range` = `3M` / `6M` / `1Y` / `5Y` → `{"ticker", "range", "dates", "close", "sma20", "sma200"}`，几个数组等长，均线不够长的地方是 `null`；取不到回 502 |
 | GET | `/api/m/earnings/{ticker}` | 财报速看：最近一份业绩新闻稿的实际数、和预期差多少、要点；下次财报前的预期（见下面「财报速看」） |
 | GET | `/api/m/13f/{ticker}` | 13F 大佬动向：跟踪的管理人上一季建 / 加 / 减 / 清（见下面「13F 大佬动向」）；数据还没生成回 503 |
-
 | GET | `/api/m/logo/{ticker}` | 标的图标，128×128 PNG。**不用登录**；没有回 404 |
 
 请求头带 `Authorization: Bearer <token>`，没有或不对一律 401（注册、密码登录和图标三个接口除外）。

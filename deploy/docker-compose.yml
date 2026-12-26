@@ -15,7 +15,8 @@ services:
     env_file:
       - .env                       # SEC_EMAIL=...（gitignore，不进镜像）
                                    # 财报速看的模型 key 也放这里：ANTHROPIC_API_KEY / OPENAI_API_KEY /
-                                   # LLM_API_KEY（docs/mobile-api.md「财报速看 · 用哪家模型」）
+                                   # LLM_API_KEY（docs/mobile-api.md「财报速看 · 用哪家模型」）；
+                                   # 定时任务的心跳地址 *_HEARTBEAT_URL（README「定时任务失败要有人知道」）
     environment:
       SEC_DISABLE_VALUATION: "1"   # 估值判断层要本机 claude CLI，线上跑不了
       SEC_MAX_FILES: "10"          # zip 在内存里打，1GB 机器扛不住 60 份
@@ -44,6 +45,19 @@ services:
       - "8756"
     # 超了只杀这个容器，不让内核 OOM 去挑 IBKR 面板
     mem_limit: 512m
+    # 默认不限大小，日志会一直长到占满磁盘
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # 进程在、但不回话的时候 docker ps 里看得出来（unhealthy）。只是标出来，docker 不会因此重启它
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8756/api/features', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     networks:
       - proxy
 

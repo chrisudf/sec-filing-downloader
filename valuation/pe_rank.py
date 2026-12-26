@@ -92,6 +92,7 @@ import pe_band as pb  # noqa: E402
 import foreign_band as fb  # noqa: E402
 from ref_table import (fetch_consensus, fy_labels, next_year, one_time_warning,  # noqa: E402
                        year_labels)
+from app.core import heartbeat  # noqa: E402
 from app.core.edgar import contact_email  # noqa: E402
 
 DEFAULT_WATCHLIST = (Path(os.environ.get("SCANNER_DIR") or ROOT.parent / "watchlist-scanner")
@@ -1338,11 +1339,14 @@ def main():
     if a.tickers:
         return run_table(a, email)
     with one_at_a_time(Path(a.out_dir), 0 if a.no_wait else LOCK_WAIT):
-        run_table(a, email)
+        if run_table(a, email):
+            heartbeat.ping("PE_RANK_HEARTBEAT_URL")
 
 
-def run_table(a, email):
-    """整表（或 --tickers 的部分表）：逐只取数、落盘，再算额外的票和 SPY/QQQ 合成。"""
+def run_table(a, email) -> bool:
+    """整表（或 --tickers 的部分表）：逐只取数、落盘，再算额外的票和 SPY/QQQ 合成。
+    返回是不是每一步都成了（ETF 合成出错、一只都没算出来算没成）；主表没写成直接退出。"""
+    ok = True
     intraday = us_market_open()
     tickers = load_watchlist(a.watchlist, a.tickers)
     # --tickers 是只看几只的手工跑法，不带额外的票
@@ -1395,11 +1399,14 @@ def run_table(a, email):
             import etf_pe
             p = etf_pe.run(out)
             print(f"ETF 成分股合成：{p or '一只都没算出来，沿用上一份'}", file=sys.stderr)
+            ok = p is not None
         except Exception as e:                           # noqa: BLE001
             print(f"ETF 成分股合成失败：{e}", file=sys.stderr)
+            ok = False
 
     if lost:        # 退出码非 0：网页的「刷新」报失败，定时任务那边也看得出来
         sys.exit(lost)
+    return ok
 
 
 if __name__ == "__main__":
