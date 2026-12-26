@@ -54,6 +54,23 @@ def test_wrong_amounts_are_not_found(value, text):
     assert find_in_text(value, text) is None
 
 
+@pytest.mark.parametrize("value,text", [
+    (500, "purchased 500 shares of preferred stock in an investment"),
+    (365, "available-for-sale debt securities maturing within 365 days"),
+    (815, "warrants are accounted for under ASC 815 and strategic investments"),
+    (321, "equity investments measured under Topic 321 at fair value"),
+    (500, "marketable equity securities that track the S&P 500 index"),
+    (100, "a 100 basis point change in rates on our private investments"),
+])
+def test_counts_and_references_are_not_amounts(value, text):
+    assert find_in_text(value, MM + text) is None
+
+
+def test_dollar_amount_followed_by_the_next_row_label():
+    """表格压成一行：3,799 后面的 Shares 是下一行的行名，不是「3,799 股」。"""
+    assert find_in_text(3799, MM + "Non-marketable equity investments $ 3,799 Shares issued 120 $ 45")
+
+
 def test_amount_without_investment_words_nearby_does_not_count():
     """同一个 $12.4B，说的是营业利润增加额，不能拿来证明一笔持股。"""
     assert find_in_text(12400, MSFT_OP) is None

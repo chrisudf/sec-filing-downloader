@@ -1,0 +1,232 @@
+# -*- coding: utf-8 -*-
+"""网页脚本的行为：用 node 把 static/ 里的页面脚本真跑一遍，网络换成写死的回应。
+
+语法检查（test_static_js.py）只能发现整份脚本跑不起来；切换、竞态、提示被顶掉这类问题得跑起来才看得见。
+假浏览器在 tests/web/dom.js。本机没有 node 时跳过。
+"""
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+NODE = shutil.which("node")
+DOM = Path(__file__).resolve().parent / "web" / "dom.js"
+pytestmark = pytest.mark.skipif(NODE is None, reason="没有 node")
+
+
+def run(body: str, **data) -> dict:
+    """跑一段脚本，返回它 out({...}) 出来的东西。data 里的名字在脚本里可以直接用。"""
+    script = (f"const {{ open, tip, reply, sleep, never }} = require({json.dumps(str(DOM))});\n"
+              + "".join(f"const {k} = {json.dumps(v)};\n" for k, v in data.items())
+              + "const out = (o) => { console.log(JSON.stringify(o)); process.exit(0); };\n"
+              + f"(async () => {{\n{body}\n}})().catch((e) => {{ console.error(e); process.exit(1); }});")
+    r = subprocess.run([NODE, "-"], input=script, capture_output=True, text=True, encoding="utf-8",
+                       timeout=30)
+    assert r.returncode == 0 and r.stdout, r.stderr
+    return json.loads(r.stdout.splitlines()[-1])
+
+
+QUARTERS = ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30"]
+
+
+def fin(ticker="ABC", ends=QUARTERS, freq="quarterly", warning=None, fcf=None):
+    """一份最小的 /api/financials 回应：营收从 100M 起每期加 10M。"""
+    n = len(ends)
+    rev = [100e6 + 10e6 * i for i in range(n)]
+    none = [None] * n
+    return {
+        "ticker": ticker, "name": ticker, "cik": 1, "freq": freq, "warning": warning, "taxonomy": "us-gaap",
+        "periods": [{"end": e, "label": e[:7]} for e in ends],
+        "income": {"revenue": rev, "cogs": none, "opex": none, "rnd": none, "sga": none, "op_income": none,
+                   "pretax_income": none, "income_tax": none, "net_income": [v / 10 for v in rev],
+                   "eps_diluted": [1.0 + i for i in range(n)], "shares_diluted": [1e9] * n,
+                   "op_income_derived": none, "margins": {"gross": none, "operating": none, "net": [0.1] * n}},
+        "cashflow": {"ocf": none, "fcf": fcf or none, "capex": none, "buyback": [5e6] * n, "dividends": none,
+                     "sbc": [2e6] * n},
+        "balance": {"cash": [1e9] * n, "securities": none, "total_debt": none}, "oneoff": {}, "ttm": {}}
+
+
+# ---------------------------------------------------------------- 图表页
+
+def test_yoy_looks_up_the_period_a_year_earlier():
+    """缺一季时往前数四格会数到五个季度前：2026-06-30 该和 2025-06-30 比，不是 2025-03-31。"""
+    ends = [e for e in QUARTERS if e != "2025-12-31"]
+    r = run("""
+      const h = open("dashboard.js", async (u) => u.includes("/financials/") ? reply(d) : never());
+      h.get("ticker").value = "ABC"; await h.run("load()");
+      const yoy = h.charts.cIncome.opt.series.find((s) => s.name === "营收 YoY%").data;
+      out({ yoy, tip: tip(h.charts.cEps, 4) });""", d=fin(ends=ends))
+    # 营收依次是 100 110 120 130 140（缺的那季不占位）
+    assert [v and round(v, 4) for v in r["yoy"]] == [None, None, None, 0.3, round(140 / 110 - 1, 4)]
+    assert "YoY +150.0%" in r["tip"]            # EPS 5.0 对 2.0
+
+
+def test_compare_failure_does_not_hide_the_warning():
+    r = run("""
+      const h = open("dashboard.js", async (u) => u.includes("/financials/ABC") ? reply(d)
+        : u.includes("/financials/") ? reply({ detail: "x" }, 404) : never());
+      h.get("ticker").value = "ABC"; h.get("compare").value = "ZZZZ";
+      await h.run("load()"); await sleep(5);
+      out({ text: h.get("status").textContent, cls: h.get("status").className });""",
+            d=fin(warning="季度申报存在断档"))
+    assert "季度申报存在断档" in r["text"] and "对比票 ZZZZ 加载失败" in r["text"]
+
+
+def test_switching_to_annual_keeps_the_ticker_that_was_asked_for():
+    """外国发行人只有年报，页面自动改取年度；等待时输入框已经打了别的代码的一半。"""
+    r = run("""
+      const urls = []; let release; const gate = new Promise((r) => { release = r; });
+      const h = open("dashboard.js", async (u) => {
+        urls.push(u);
+        if (!u.includes("/financials/")) return never();
+        if (u.includes("quarterly")) { await gate; return reply({ detail: "只有年报", code: "annual_only" }, 404); }
+        return reply(d);
+      });
+      h.get("ticker").value = "ASML"; const p = h.run("load()");
+      h.get("ticker").value = "NV"; release(); await p;
+      out({ urls: urls.filter((u) => u.includes("/financials/")), coname: h.get("coname").textContent });""",
+            d=fin("ASML", ends=["2024-12-31", "2025-12-31"], freq="annual"))
+    assert [u.split("?")[0] for u in r["urls"]] == ["/api/financials/ASML"] * 2
+    assert "ASML" in r["coname"]
+
+
+def test_changing_years_does_not_refetch_the_other_cards():
+    r = run("""
+      const urls = [];
+      const h = open("dashboard.js", async (u) => { urls.push(u.split("?")[0]);
+        return u.includes("/financials/") ? reply({ ...d, ticker: u.split("/")[3].split("?")[0] }) : never(); });
+      const others = () => urls.splice(0).filter((u) => /insider|offering|ticker_card/.test(u)).length;
+      const seen = [];
+      h.get("ticker").value = "ABC"; await h.run("load()"); seen.push(others());
+      await h.get("years").fire("change"); await sleep(5); seen.push(others());
+      await h.get("go").fire("click"); await sleep(5); seen.push(others());         // 手动点加载：重取
+      h.get("ticker").value = "XYZ"; await h.get("years").fire("change"); await sleep(5); seen.push(others());
+      out(seen);""", d=fin())
+    assert r == [3, 0, 3, 3]
+
+
+def test_negative_free_cash_flow_has_no_percentage():
+    r = run("""
+      const h = open("dashboard.js", async (u) => u.includes("/financials/") ? reply(d) : never());
+      h.get("ticker").value = "ABC"; await h.run("load()");
+      out([tip(h.charts.cCashflow, 0), tip(h.charts.cCashflow, 1)]);""",
+            d=fin(fcf=[20e6, -20e6, 1e6, 1e6, 1e6, 1e6]))
+    assert "= FCF 的 25%" in r[0] and "SBC = FCF 的 10%" in r[0]
+    assert "FCF 为负" in r[1] and "%" not in r[1].split("股东回报")[1]
+
+
+ATM = {"date": "2026-06-01", "form": "424B5", "usd": 1e9, "shares": None, "amendment": False, "rollover": False,
+       "close": 10, "close_date": "2026-06-01", "close_src": "行情", "url": "https://www.sec.gov/a"}
+SALE = {"shares": 5e6, "avg_price": 10, "kind": "sale", "proceeds_kind": "gross", "window_start": "2026-06-01",
+        "window_end": "2026-08-01", "program_date": "2026-06-01", "program_usd": 1e9, "program_rollover": True,
+        "source_form": "10-Q", "source_date": "2026-08-05", "source_url": "https://www.sec.gov/q"}
+PRICED = {"date": "2025-02-03", "date_kind": "定价日", "price": 5.0, "who_label": "一级发行", "shares": 1e6,
+          "form": "424B5", "url": "https://www.sec.gov/p", "trading_days_since": 300}
+
+
+def offer_line(**kw):
+    d = {"lookback_years": 3, "offering": None, "atm_programs": [], "atm_sales": None, "unread": 0,
+         "warning": None, **kw}
+    return run("""const h = open("dashboard.js", never); h.ctx.D = d; h.run("renderOffering(D)");
+                  out(h.get("offerLine").textContent);""", d=d)
+
+
+def test_rollover_only_is_not_called_no_atm():
+    text = offer_line(atm_programs=[{**ATM, "rollover": True}, {**ATM, "date": "2026-05-01", "amendment": True}],
+                      atm_sales={"report": None, "entries": [SALE]})
+    assert "没有开 ATM" not in text
+    assert "没有新开 ATM 额度，有 1 次旧额度续展、1 次修订，最近一次 2026-06-01" in text and "卖出 500 万股" in text
+    assert "也没有开 ATM" in offer_line()
+    assert "；开过 1 次 ATM 额度" in offer_line(atm_programs=[ATM])
+
+
+def test_net_proceeds_are_labelled():
+    net = offer_line(atm_programs=[ATM], atm_sales={"report": None, "entries": [{**SALE, "proceeds_kind": "net"}]})
+    assert "均价 $10.00（净收入口径，已扣佣金）" in net
+    assert "净收入口径" not in offer_line(atm_programs=[ATM], atm_sales={"report": None, "entries": [SALE]})
+
+
+def test_unread_prospectuses_change_the_headline():
+    assert offer_line(offering=PRICED).startswith("最近定价增发 2025-02-03")
+    assert offer_line(offering=PRICED, unread=1).startswith("更新的 1 份招股书没读到，读到的最近一次定价增发 2025-02-03")
+    assert "读到的招股书里没有定价增发" in offer_line(unread=2)
+
+
+def test_insider_csv_names_the_security():
+    row = {"date": "2026-01-02", "filed": "2026-01-03", "owner": "A", "role": "dir", "kind": "buy", "code": "P",
+           "shares": 1000, "price": 60.57, "value": 60570, "after": None, "indirect": False, "nature": None,
+           "security": "Common Shares (2330.TW)", "form": "4", "late_days": 0, "url": "u"}
+    r = run("""const h = open("dashboard.js", never);
+               h.ctx.R = { rows: [row] }; h.run("state.insData = R; state.data = { ticker: 'TSM', adr_ratio: 5 }");
+               const b = h.get("btn"); b.dataset.csv = "insider"; h.click(b); await sleep(5);
+               out(h.clip[0].split("\\n"));""", row=row)
+    assert r[0].endswith("证券,原文") and r[1].endswith("Common Shares (2330.TW)（股数与价格不是 ADR 口径）,u")
+
+
+def test_segment_note_follows_the_axis():
+    axis = {"key": "segment", "label": "经营分部", "periods": [{"end": "2026-06-30", "label": "Jun"}],
+            "members": [{"key": "a", "label": "Cloud"}], "series": [[100.0]], "other": None, "total": [100.0],
+            "reconciled": [True], "derived": [False], "note": None}
+    part = {**axis, "key": "product", "label": "业务线", "series": [[75.0]], "reconciled": [False],
+            "note": "对不上的说明"}
+    r = run("""
+      const h = open("dashboard.js", async (u) => u.includes("/financials/") ? reply(d)
+        : u.includes("/segments/") ? reply({ axes, concentration: null, warning: null }) : never());
+      h.get("ticker").value = "ABC"; await h.run("load()"); await sleep(5);
+      const first = [h.get("segWarn").textContent, tip(h.charts.cSegments, 0)];
+      h.get("segAxis").children[1].onclick();
+      out([...first, h.get("segWarn").textContent, h.get("segWarn").style.display]);""",
+            d=fin(), axes=[part, axis])
+    assert r[0] == "⚠ 对不上的说明" and "各项合计是总营收的 75%" in r[1]
+    assert r[2] == "" and r[3] == "none"
+
+
+# ---------------------------------------------------------------- PE 表、首页
+
+def test_refresh_interrupted_by_a_restart_says_so():
+    r = run("""
+      const seq = [{ status: "running", done: 4, total: 20, current: "GOOG" }, { status: "idle" }]; let k = 0;
+      const h = open("watchlist.js", async (u) => u === "/api/pe_rank" ? reply({}, 404) : reply(seq[Math.min(k++, 1)]),
+                     { setTimeout: (f) => setTimeout(f, 2) });
+      await h.run("poll()"); await sleep(30);
+      out({ text: h.get("status").textContent, off: h.get("refresh").disabled });""")
+    assert "刷新被中断" in r["text"] and r["off"] is False
+
+
+def test_lookup_ignores_answers_to_an_older_ticker():
+    r = run("""
+      const info = (t) => ({ ticker: t, name: t + " Inc", cik: 1, exchanges: [], latest: {} });
+      const h = open("index.html", async (u) => {
+        if (u.endsWith("/META")) { await sleep(40); return reply(info("META")); }
+        if (u.endsWith("/BAD")) { await sleep(40); return reply({ detail: "未找到" }, 404); }
+        return u.endsWith("/MSFT") ? reply(info("MSFT")) : reply({}, 404);
+      });
+      const names = [];
+      for (const slow of ["META", "BAD"]) {
+        h.get("ticker").value = slow; const p = h.run("lookup()");
+        h.get("ticker").value = "MSFT"; await h.run("lookup()"); await p;
+        names.push(h.get("coName").textContent, h.get("dashLink").href);
+      }
+      h.get("ticker").value = "META"; const p = h.run("lookup()");
+      h.get("ticker").value = ""; await h.run("lookup()"); await p;
+      out([...names, h.get("companyInfo").style.display]);""")
+    assert r == ["MSFT Inc（CIK 1）", "/dashboard.html?ticker=MSFT"] * 2 + ["none"]
+
+
+def test_lookup_failure_is_not_called_not_found():
+    r = run("""
+      const h = open("index.html", async (u) => u.includes("/company/") ? reply("Internal Server Error", 500) : reply({}, 404));
+      h.get("ticker").value = "AAPL"; await h.run("lookup()"); out(h.get("coName").textContent);""")
+    assert r == "查询失败（HTTP 500）"
+
+
+@pytest.mark.parametrize("cap,back", [(10, 1), (60, 3)])
+def test_default_range_fits_the_download_limit(cap, back):
+    """线上一次最多 10 份：默认从三年前起，COST 有 16 份，点了必定失败。"""
+    r = run("""
+      const h = open("index.html", async (u) => reply({ valuation: true, max_files: cap }));
+      await sleep(5); await h.get("modeRange").fire("click");
+      out([new Date().getFullYear() - h.get("startY").value, h.get("summary").textContent]);""", cap=cap)
+    assert r[0] == back and f"一次最多 {cap} 份" in r[1]

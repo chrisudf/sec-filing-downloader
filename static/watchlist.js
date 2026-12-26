@@ -421,6 +421,8 @@ async function poll() {
     await load().catch((e) => setStatus(e.message, "err"));
   } else if (st.status === "failed") {
     setStatus("刷新失败：" + (st.error || "未知错误"), "err");
+  } else {      // 进度在服务的内存里：刷到一半服务重启，回来就是 idle
+    setStatus("刷新被中断（服务重启过），请再点一次「刷新」", "err");
   }
 }
 

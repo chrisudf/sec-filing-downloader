@@ -13,10 +13,12 @@ companyfacts/frames 这类免费 JSON API 会剥掉全部维度数据，分部�
 - 同成员可能同时有裸维度和 ConsolidationItems=OperatingSegments 限定两个
   事实且数值不同（MO 的 AllOtherSegments），裸维度是外部口径，优先取
 - 同一轴上父子层级混标（AAPL 的 ProductMember 与 iPhone/Mac 并存）会导致
-  重复计数，用「成员和 - 合并总额 = 溢出」搜 1-3 个成员的组合剔除 rollup
+  重复计数。合计行、「其中」项、第二套切法都要在多期里反复成立才剔除；只看一期
+  「删掉谁刚好凑得上总额」会误删真业务（HOOD 的期权收入）
 - 同一期被多份申报覆盖（10-K 含比较期），整期按 filed 最新的申报取
-- Q4 = 年度 - 前三季 按成员推导，但重述（NVDA 地区口径改归属）会让
-  新旧口径相减出坏数——推导后必须按成员和 vs 总额重新对账，超容差就丢弃
+- Q4 = 年度 - 前三季 按成员推导，四个数必须出自同一套分组：公司调整分部后
+  （MSFT 2024-08）下一年会按新分组重报前三季，年度却还是旧的，合计照样对得上
+- 季度不一定是 13 周（COST 第四季 16–17 周），长短判断统一用 xbrl_basis.is_quarter
 - filings.recent 只保证最近 1000 份或 1 年（GS/JPM 恰好 1 年），
   窗口不够时要继续翻 filings.files 分页
 - 每份申报解析结果不可变，按 accession 落盘缓存（原子写入，损坏自愈）
@@ -27,16 +29,22 @@ import os
 import re
 import sys
 import tempfile
-import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections import Counter
 from datetime import date, timedelta
-from itertools import combinations
 from pathlib import Path
 
 import httpx
+
+try:
+    from valuation import sec_rate
+    from valuation.xbrl_basis import is_quarter
+except ImportError:      # 直接跑脚本时没有包路径
+    import sec_rate
+    from xbrl_basis import is_quarter
 
 XBRLI = "http://www.xbrl.org/2003/instance"
 XBRLDI = "http://xbrl.org/2006/xbrldi"
@@ -63,10 +71,10 @@ TARGET_AXES = {
     "StatementGeographicalAxis": "geo",
 }
 
-REQUEST_GAP = 0.12          # SEC 限速 10 req/s，全局（跨线程）生效
+REQUEST_GAP = sec_rate.GAP
 MAX_FILINGS = 48            # 防误选超大范围
 MAX_INSTANCE_BYTES = 30_000_000
-PARSE_VER = 7               # 解析逻辑变更时递增，旧缓存自动失效
+PARSE_VER = 8               # 解析逻辑变更时递增，旧缓存自动失效
 # 集中度披露：带 1 的才是现行 us-gaap concept（无后缀版已弃用、返回零条）
 CONC_TAGS = {"ConcentrationRiskPercentage1", "ConcentrationRiskPercentage"}
 # 只为这批 concept 记 transform 丢弃数：计数要喂零期护栏与前端告警，
@@ -74,16 +82,15 @@ CONC_TAGS = {"ConcentrationRiskPercentage1", "ConcentrationRiskPercentage"}
 _COUNTED_CONCEPTS = set(REVENUE_LOCALNAMES) | CONC_TAGS
 CACHE_DIR = Path(__file__).resolve().parent.parent / "jobs" / "segments_cache"
 
-_rate_lock = threading.Lock()
-_last_request = [0.0]
-
 
 class SegmentsError(ValueError):
     """取数失败，信息可直接展示给用户。transient=True 表示上游瞬态错误
-    （限速/维护），调用方应映射为 5xx 而不是「没有数据」。"""
+    （限速/维护），调用方应映射为 5xx 而不是「没有数据」。retry=True 表示只是这一份
+    没下全，过会儿再取就可能好（结果只该短暂缓存）。"""
 
-    def __init__(self, msg: str, transient: bool = False):
+    def __init__(self, msg: str, transient: bool = False, retry: bool = False):
         self.transient = transient
+        self.retry = retry
         super().__init__(msg)
 
 
@@ -94,11 +101,7 @@ def _headers(email: str) -> dict:
 
 def _get(client: httpx.Client, url: str) -> httpx.Response:
     for attempt in (0, 1):
-        with _rate_lock:
-            wait = _last_request[0] + REQUEST_GAP - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            _last_request[0] = time.monotonic()
+        sec_rate.wait(REQUEST_GAP)
         r = client.get(url)
         if r.status_code == 200:
             return r
@@ -318,7 +321,7 @@ def _parse_instance(xml_bytes: bytes) -> dict:
             conc_facts[(ln, cref)] = val
 
     def span_ok(c: dict) -> bool:
-        return 80 <= c["days"] <= 100 or 340 <= c["days"] <= 380
+        return is_quarter(c["start"], c["end"]) or 340 <= c["days"] <= 380
 
     def axis_facts(ln: str, axis: str):
         """concept 在某轴上通过维度白名单的事实：{(start,end,member): (val, bare)}"""
@@ -420,26 +423,33 @@ def _parse_instance(xml_bytes: bytes) -> dict:
 
 def _parse_filing_cached(client: httpx.Client, cik: int, acc: str) -> dict:
     """按 accession 落盘缓存：申报内容不可变，解析一次终身复用。
-    原子写入（tmp+replace），读到损坏文件就删掉重解析。"""
+    原子写入（tmp+replace），读到损坏文件就删掉重解析。
+
+    太大读不了的（ETR 的 10-K 有 58 MB，容器只有 512 MB 内存）落一个带原因的标记，免得每次
+    重下；下载不完整、解析不了的不落盘。两种都要报出来：存成空结果会像公司没披露。"""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache = CACHE_DIR / f"{cik}_{acc.replace('-', '')}_v{PARSE_VER}.json"
+    out = None
     if cache.exists():
         try:
-            return json.loads(cache.read_text(encoding="utf-8"))
+            out = json.loads(cache.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             cache.unlink(missing_ok=True)
+    if out is not None:
+        if out.get("skip"):
+            raise SegmentsError(out["skip"])
+        return out
     content = _fetch_instance(client, cik, acc)
-    if content is None:  # 超大 instance：跳过解析，与旧行为一致
-        parsed = {"periods": {}, "concentration": []}
+    if content is None:
+        out = {"skip": f"XBRL 文件超过 {MAX_INSTANCE_BYTES // 1_000_000} MB，没有读"}
     else:
         try:
             parsed = _parse_instance(content)
-        except ET.ParseError:
-            # 畸形 instance：跳过该申报，不毒化请求
-            parsed = {"periods": {}, "concentration": []}
-    out = {"periods": {f"{s}|{e}": v for (s, e), v in parsed["periods"].items()},
-           "concentration": parsed.get("concentration", []),
-           "dropped_transforms": parsed.get("dropped_transforms") or {}}
+        except ET.ParseError as e:
+            raise SegmentsError("XBRL 文件不完整，读不了", retry=True) from e
+        out = {"periods": {f"{s}|{e}": v for (s, e), v in parsed["periods"].items()},
+               "concentration": parsed.get("concentration", []),
+               "dropped_transforms": parsed.get("dropped_transforms") or {}}
     fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(json.dumps(out, ensure_ascii=False))
@@ -447,6 +457,8 @@ def _parse_filing_cached(client: httpx.Client, cik: int, acc: str) -> dict:
         os.replace(tmp, cache)
     except FileNotFoundError:
         pass  # 并发清扫删了 tmp：数据已在手，丢一次落盘无害
+    if out.get("skip"):
+        raise SegmentsError(out["skip"])
     return out
 
 
@@ -454,25 +466,153 @@ def _tol(total: float) -> float:
     return max(abs(total) * 0.005, 2e6)
 
 
-def _drop_rollups(members: dict, total) -> tuple[dict, bool | None]:
-    """成员里混着父级汇总（rollup）时会重复计数。用 成员和-总额=溢出，
-    在成员里找 1-3 个的组合恰好等于溢出的，剔掉它们。"""
-    if not members or total is None:
-        return members, None
+GENERIC_RE = re.compile(r"^(Products?|Services?|ServiceOther|ProductsAndServices.*)(Member)?$")
+MAX_CHILDREN = 7          # 一个合计行最多由几个子项加成
+MAX_REPEATED = 3          # 「其中」项和另一套切法，最多一起去掉几个
+MAX_STEPS = 300_000       # 一根轴上找加总关系最多走几步（约 0.3 秒）；几十个产品的药企会超，超了就不再找
+
+
+def _rounding(values) -> float:
+    """申报的数取整到千还是百万（看共同的末位零），几个数相加的误差就是这个量级。"""
+    vals = [abs(v) for v in values if v]
+    return next((u for u in (1e6, 1e5, 1e3) if vals and all(v % u == 0 for v in vals)), 1.0)
+
+
+def _subsets(target: float, items: list, tol: float, lo: int, hi: int, budget: list):
+    """items [(名, 正数)] 里 lo–hi 个相加等于 target 的组合，逐个给出。budget[0] 是还能走几步。"""
+    items = sorted((x for x in items if 0 < x[1] <= target + tol), key=lambda x: -x[1])
+    upto = [0.0]                    # 前 i 项之和；从大到小排，紧接着的几项就是剩下里最大的
+    for _, v in items:
+        upto.append(upto[-1] + v)
+
+    def walk(i, left, picked):
+        budget[0] -= 1
+        if len(picked) >= lo and abs(left) <= tol:
+            yield tuple(picked)
+        most = upto[min(len(items), i + hi - len(picked))] - upto[i]
+        if budget[0] <= 0 or i >= len(items) or len(picked) >= hi or left < -tol or most < left - tol:
+            return
+        name, v = items[i]
+        if v <= left + tol:
+            yield from walk(i + 1, left - v, picked + [name])
+        yield from walk(i + 1, left, picked)
+    return walk(0, target, [])
+
+
+def _held(n: int, ok: int) -> bool:
+    """一条加总关系在 n 期里能验、ok 期成立，算不算真的：至少两期，而且八成以上的期都成立。"""
+    return ok >= 2 and ok >= 0.8 * n
+
+
+def _find_parents(periods: list[dict], budget: list) -> dict:
+    """{合计行: [子项组, …]}：一个成员在多期里都正好等于另外几个成员之和，它就是合计行
+    （HOOD 的交易收入 = 期权 + 加密 + 股票 + 事件合约 + 其他；GOOG 的广告 = 搜索 + YouTube + 联盟）。
+    子项会换（NVDA 数据中心先按计算/网络拆，后按超大客户/其他拆），所以一个合计行可以有几组。"""
+    parents: dict = {}
+    for p in dict.fromkeys(n for m in periods for n in m):
+        left = [m for m in periods if m.get(p, 0) > 0]      # 还没有哪组子项能解释的期
+        while True:
+            hit = _split_of(p, left, budget)
+            if hit is None:
+                break
+            combo, explained = hit
+            parents.setdefault(p, []).append(combo)
+            left = [m for m in left if not any(m is x for x in explained)]
+    return parents
+
+
+def _split_of(p: str, periods: list[dict], budget: list) -> tuple | None:
+    """(子项组, 它在哪几期正好加成 p)；拿每种成员组合的最近一期去找，再拿别的期验。"""
+    unit = [(m, _rounding(m.values())) for m in periods]
+    for ref in reversed({frozenset(m): m for m in periods}.values()):
+        others = [(n, v) for n, v in ref.items() if n != p]
+        for combo in _subsets(ref[p], others, _rounding(ref.values()) * 4, 2, MAX_CHILDREN, budget):
+            budget[0] -= len(unit)
+            seen = [(m, u) for m, u in unit if all(c in m for c in combo)]
+            ok = [m for m, u in seen if abs(sum(m[c] for c in combo) - m[p]) <= u * (1 + len(combo) / 2)]
+            if _held(len(seen), len(ok)):
+                return combo, ok
+    return None
+
+
+def _without_parents(members: dict, parents: dict) -> dict:
+    """去掉合计行，留下子项。子项没列全的那期反过来：留合计行，去掉零星的子项。"""
+    out = dict(members)
+    for p, groups in parents.items():
+        if p not in members:
+            continue
+        kids = [[c for c in g if c in members] for g in groups]
+        if any(len(k) == len(g) for k, g in zip(kids, groups)):
+            out.pop(p, None)
+        else:
+            for c in max(kids, key=len, default=[]):
+                if c not in parents:
+                    out.pop(c, None)
+    return out
+
+
+def _find_repeated(cells: list[tuple[dict, float]], budget: list) -> list[tuple]:
+    """多期里都正好等于「成员和 − 总额」的那几个成员：不是合计行，但和别的成员说的是同一笔钱。
+    两种：「其中」项（META 的美国含在美加里）；另一套切法（AMZN 的产品/服务两项，和七条业务线
+    各自加起来都是总额）。总额取整和合计行同一量级才算，靠 0.5% 凑出来的不算。"""
+    found: list = []
+    left = [(m, t) for m, t in cells
+            if sum(m.values()) - t > _rounding([*m.values(), t]) * (1 + len(m) / 2)]
+    while True:
+        hit = _repeat_of(left, budget)
+        if hit is None:
+            return found
+        combo, explained = hit
+        found.append(combo)
+        left = [c for c in left if not any(c is x for x in explained)]
+
+
+def _repeat_of(cells: list, budget: list) -> tuple | None:
+    slack = [(c, sum(c[0].values()) - c[1], _rounding([*c[0].values(), c[1]]) * (1 + len(c[0]) / 2))
+             for c in cells]            # (这一期, 多出来多少, 取整误差)
+    for ref, total in reversed({frozenset(c[0]): c for c in cells}.values()):
+        excess = sum(ref.values()) - total
+        combos = [c for c in _subsets(excess, list(ref.items()),
+                                      _rounding([*ref.values(), total]) * 4, 1, MAX_REPEATED, budget)
+                  if len(c) < len(ref)]
+        # 两套切法都行时去掉「产品 / 服务」这种笼统的
+        combos.sort(key=lambda c: (-sum(bool(GENERIC_RE.match(n)) for n in c), len(c)))
+        for combo in combos:
+            seen = [x for x in slack if all(n in x[0][0] for n in combo)]
+            ok = [c for c, over, tol in seen if abs(over - sum(c[0][n] for n in combo)) <= tol]
+            if _held(len(seen), len(ok)):
+                return combo, ok
+    return None
+
+
+def _overlap_rules(cells) -> tuple[dict, list, set]:
+    """一根轴上哪些是合计行、哪些是重复项：[(members, total)] 所有期一起认，每期同一个结论。
+    逐期各自凑数会把「期权」当成多出来的删掉、留下合计行（HOOD 2026 年的三季）。"""
+    cells = list(cells)
+    parents = _find_parents([m for m, _ in cells], [MAX_STEPS])
+    cells = [(_without_parents(m, parents), t) for m, t in cells]
+    seen = Counter(n for m, _ in cells for n in m)
+    return parents, _find_repeated([c for c in cells if c[1] is not None], [MAX_STEPS]), \
+        {n for n, k in seen.items() if 2 * k > len(cells)}
+
+
+def _slim(members: dict, total, rules) -> tuple[dict, bool | None]:
+    """按规则去重 -> (留下的成员, 加起来是不是总额)。认不出来的不动，标 False。"""
+    parents, repeated, usual = rules
+    m = _without_parents(members, parents)
+    if total is None or not m:
+        return m, None
     tol = _tol(total)
-    ssum = sum(members.values())
-    if abs(ssum - total) <= tol:
-        return members, True
-    excess = ssum - total
-    if excess > 0:
-        names = list(members)
-        for size in (1, 2, 3):
-            for combo in combinations(names, size):
-                if abs(sum(members[n] for n in combo) - excess) <= tol:
-                    kept = {n: v for n, v in members.items() if n not in combo}
-                    if kept:
-                        return kept, True
-    return members, False
+    fits = [c for c in repeated if len(m) > len(c) and all(n in m for n in c)
+            and abs(sum(m.values()) - sum(m[n] for n in c) - total) <= tol]
+    if fits:
+        m = {n: v for n, v in m.items() if n not in fits[0]}
+    # 只有这一期报了两套完整的切法（IBM 2018-03 又按业务、又按技术类型）：留各期通用的那套
+    kept = {n: v for n, v in m.items() if n in usual}
+    if len(kept) < len(m) and abs(sum(kept.values()) - total) <= tol \
+            and abs(sum(m.values()) - 2 * total) <= 2 * tol:
+        m = kept
+    return m, abs(sum(m.values()) - total) <= tol
 
 
 def _list_filings(client: httpx.Client, cik: int, cutoff: str) -> list[dict]:
@@ -513,7 +653,7 @@ def _conc_group(entry: dict):
 
 def _collect_versions(client: httpx.Client, cik: int, picked: list[dict]):
     """逐申报收集：每期全部成员版本（比较期会被多份申报覆盖）、
-    无维度总额、集中度分组。
+    无维度总额（同样留全部版本）、集中度分组。
 
     单份申报结构性缺 instance（zip 兜底后仍没有）只跳过该申报并记录，
     不再击杀整卡——否则其余十几份可解析申报陪葬，卡片只剩一行报错。
@@ -521,7 +661,7 @@ def _collect_versions(client: httpx.Client, cik: int, picked: list[dict]):
     versions: dict = {}
     totals: dict = {}
     conc_cells: dict = {}  # _conc_group -> (filed, [entries])
-    skipped: list = []     # [(acc, 原因)]，上浮到 API warning
+    skipped: list = []     # [(acc, 原因, 过会儿再取可能就好)]，上浮到 API warning
     dropped_fmt: dict = {}  # 未识别 iXBRL transform 聚合计数（fmt -> 次数）
     for row in picked:
         try:
@@ -529,7 +669,7 @@ def _collect_versions(client: httpx.Client, cik: int, picked: list[dict]):
         except SegmentsError as e:
             if e.transient:
                 raise
-            skipped.append((row["acc"], str(e)))
+            skipped.append((row["acc"], str(e), e.retry))
             continue
         for fmt, n in (parsed.get("dropped_transforms") or {}).items():
             dropped_fmt[fmt] = dropped_fmt.get(fmt, 0) + n
@@ -542,8 +682,7 @@ def _collect_versions(client: httpx.Client, cik: int, picked: list[dict]):
         for pkey, slot in parsed["periods"].items():
             s, e = pkey.split("|")
             if slot.get("total") is not None:
-                if (s, e) not in totals or row["filed"] > totals[(s, e)][0]:
-                    totals[(s, e)] = (row["filed"], slot["total"])
+                totals.setdefault((s, e), []).append((row["filed"], slot["total"]))
             for axis_key, members in slot.get("axes", {}).items():
                 versions.setdefault((axis_key, s, e), []).append(
                     (row["filed"], members))
@@ -573,80 +712,148 @@ def _detect_aliases(versions: dict) -> dict:
     return aliases
 
 
-def _pick_cells(versions: dict, aliases: dict) -> dict:
-    """整期按 filed 最新的申报取（分部重述时不混用新旧口径），
-    成员名过一遍改名映射（防环）。"""
-    def rename(axis_key: str, members: dict) -> dict:
-        amap = aliases.get(axis_key)
-        if not amap:
-            return members
-        out = {}
-        for m, v in members.items():
-            seen = {m}
-            while m in amap and amap[m] not in seen:
-                m = amap[m]
-                seen.add(m)
-            out.setdefault(m, v)
-        return out
+def _rename(members: dict, amap: dict | None) -> dict:
+    """成员名过一遍改名映射（防环）。"""
+    if not amap:
+        return members
+    out = {}
+    for m, v in members.items():
+        seen = {m}
+        while m in amap and amap[m] not in seen:
+            m = amap[m]
+            seen.add(m)
+        out.setdefault(m, v)
+    return out
 
+
+def _pick_cells(versions: dict, aliases: dict) -> dict:
+    """整期按 filed 最新的申报取（分部重述时不混用新旧口径）。"""
     cells: dict = {}
     for (axis_key, s, e), vers in versions.items():
         filed, members = max(vers, key=lambda t: t[0])
-        cells[(axis_key, s, e)] = (filed, rename(axis_key, members))
+        cells[(axis_key, s, e)] = (filed, _rename(members, aliases.get(axis_key)))
     return cells
 
 
-def _build_axes(cells: dict, totals: dict) -> dict:
+def _same_era(vers: list, filed: str, breaks: list[str]) -> list:
+    """vers 里和 filed 那天的申报同一口径的版本（中间没有隔着重分组），按好坏排：
+    那天之前最近的在前，之后的由早到晚排在后面。"""
+    ok = sorted((v for v in vers if not any(min(v[0], filed) < b <= max(v[0], filed) for b in breaks)),
+                key=lambda t: t[0])
+    return [v for v in ok if v[0] <= filed][::-1] + [v for v in ok if v[0] > filed]
+
+
+def _build_axes(cells: dict, totals: dict) -> tuple[dict, dict]:
+    """-> (axes, {轴: 去重规则})。"""
     axes: dict = {}
-    for (axis_key, s, e), (_, members) in cells.items():
-        total = totals.get((s, e), (None, None))[1]
-        members, reconciled = _drop_rollups(dict(members), total)
-        days = (date.fromisoformat(e) - date.fromisoformat(s)).days
-        kind = "quarterly" if days <= 100 else "annual"
-        axes.setdefault(axis_key, {"annual": {}, "quarterly": {}})[kind][e] = {
-            "members": members, "total": total,
-            "reconciled": reconciled, "derived": False,
-        }
-    return axes
+    rules: dict = {}
+    for axis_key in dict.fromkeys(k[0] for k in cells):
+        mine = {(s, e): (filed, members, max(totals.get((s, e)) or [("", None)])[1])
+                for (a, s, e), (filed, members) in cells.items() if a == axis_key}
+        rules[axis_key] = _overlap_rules((m, t) for _, m, t in mine.values())
+        for (s, e), (filed, members, total) in mine.items():
+            members, reconciled = _slim(members, total, rules[axis_key])
+            kind = "quarterly" if is_quarter(s, e) else "annual"
+            axes.setdefault(axis_key, {"annual": {}, "quarterly": {}})[kind][e] = {
+                "start": s, "filed": filed, "members": members, "total": total,
+                "reconciled": reconciled, "derived": False,
+            }
+    return axes, rules
 
 
-def _derive_q4(axes: dict) -> None:
+REGROUPED = 0.01     # 重报的往年数里，挪动的金额超过这一期的 1% 算重新分过组
+
+
+def _regroup_dates(versions: dict, axis_key: str, amap) -> list[str]:
+    """这根轴从哪几天的申报起重新分过组：同一期、同名成员的数和之前报的对不上。
+
+    换一次分组会在之后一年的季报、年报里逐期重报去年同期（MSFT 2024-11、2025-02、05、08 各改一期），
+    那是同一次，只记最早那天；换过之后才报的数又被改，才是下一次。"""
+    moves: dict = {}
+    for (a, s, e), vers in versions.items():
+        if a != axis_key:
+            continue
+        seq = [(f, _rename(m, amap)) for f, m in sorted(vers, key=lambda t: t[0])]
+        for (before, old), (filed, new) in zip(seq, seq[1:]):
+            moved = sum(abs(new[n] - old[n]) for n in new.keys() & old.keys())
+            if moved > max(REGROUPED * sum(map(abs, old.values())), 2e6):
+                moves[filed] = max(before, moves.get(filed, ""))     # 被改掉的数里最晚报的那天
+    dates: list[str] = []
+    for filed, before in sorted(moves.items()):
+        if not dates or before >= dates[-1] or \
+                (date.fromisoformat(filed) - date.fromisoformat(dates[-1])).days >= 370:
+            dates.append(filed)
+    return dates
+
+
+def _derive_q4(axes: dict, versions: dict, totals: dict, aliases: dict, rules: dict) -> None:
     """Q4 推导：年度 - 同财年前三季（成员必须三季齐全才推）。
-    推导后按成员和 vs 推导总额重新对账：重述会让新旧口径相减出坏数
-    （NVDA 地区轴曾差 14-26%），超容差整期丢弃，宁缺勿错。"""
-    for data in axes.values():
+
+    四个数要出自同一次分组。都取最新的不行：下一年的申报会按新分组重报去年，三季和年度重报到
+    哪一步不一定一样，合计还是对的，各成员却错了（MSFT 2023 年 6 月那季，生产力分部推成 432 亿，
+    实际 183 亿；IBM 剥离 Kyndryl 后只重报了年度，服务收入推成 −59 亿）。所以从最新的年报往回找，
+    找到能配齐同口径三季的那份为止。推完再按成员和 vs 总额对账，超容差不要，宁缺勿错。"""
+    for axis_key, data in axes.items():
+        amap = aliases.get(axis_key)
+        breaks = _regroup_dates(versions, axis_key, amap)
+
+        def pick(span, filed):
+            """和 filed 那天同口径的一版 -> (members, total, reconciled)；有对得上总额的优先。"""
+            best = None
+            # 改过财年的公司，前三季里可能有一季本身是推导的，没有申报可取
+            for f, members in _same_era(versions.get((axis_key, *span), []), filed, breaks):
+                total = next((t for d, t in totals.get(span, []) if d == f), None)
+                cell = (*_slim(_rename(members, amap), total, rules[axis_key]),)
+                cand = (cell[0], total, cell[1])
+                if cand[2]:
+                    return cand
+                best = best or cand
+            return best
+
         for a_end, a_cell in data["annual"].items():
             if a_end in data["quarterly"]:
                 continue
             ae = date.fromisoformat(a_end)
-            in_year = {k: v for k, v in data["quarterly"].items()
-                       if timedelta(0) < ae - date.fromisoformat(k)
-                       < timedelta(days=340)}
+            in_year = sorted((k, c["start"]) for k, c in data["quarterly"].items()
+                             if timedelta(0) < ae - date.fromisoformat(k) < timedelta(days=340))
             if len(in_year) != 3:
                 continue
-            q4 = {}
-            for m, v in a_cell["members"].items():
-                if all(m in q["members"] for q in in_year.values()):
-                    q4[m] = v - sum(q["members"][m] for q in in_year.values())
-            if not q4:
-                continue
-            total = None
-            a_total = a_cell["total"]
-            q_totals = [q["total"] for q in in_year.values()]
-            if a_total is not None and all(t is not None for t in q_totals):
-                total = a_total - sum(q_totals)
-            reconciled = None
-            if total is not None:
-                reconciled = abs(sum(q4.values()) - total) <= _tol(total)
-                if not reconciled:
-                    continue
-            data["quarterly"][a_end] = {
-                "members": q4, "total": total,
-                "reconciled": reconciled, "derived": True,
-            }
+            a_span = (a_cell["start"], a_end)
+            for filed in sorted({f for f, _ in versions[(axis_key, *a_span)]}, reverse=True):
+                quarters = [pick((s, k), filed) for k, s in in_year]
+                q4 = None if None in quarters else _minus_quarters(pick(a_span, filed), quarters)
+                if q4:
+                    data["quarterly"][a_end] = {
+                        "start": (date.fromisoformat(in_year[-1][0]) + timedelta(days=1)).isoformat(),
+                        "filed": filed, **q4, "derived": True}
+                    break
     for data in axes.values():
         data["annual"] = dict(sorted(data["annual"].items()))
         data["quarterly"] = dict(sorted(data["quarterly"].items()))
+
+
+def _minus_quarters(year: tuple, quarters: list[tuple]) -> dict | None:
+    """全年减三季，每个都是 (members, total, reconciled)；推不出靠得住的返回 None。"""
+    members, a_total, a_ok = year
+    # 年报和季报各剩一个对不上名字的，就是同一项换了叫法（AMZN 的 Advertising / AdvertisingServices）；
+    # 配错了后面和总额对不上，照样不出
+    lone = [set(members) - set().union(*(q[0] for q in quarters)),
+            set.intersection(*(set(q[0]) for q in quarters)) - set(members)]
+    if a_ok and len(lone[0]) == len(lone[1]) == 1:
+        old, new = lone[0].pop(), lone[1].pop()
+        members = {new if n == old else n: v for n, v in members.items()}
+    q4 = {m: v - sum(q[0][m] for q in quarters)
+          for m, v in members.items() if all(m in q[0] for q in quarters)}
+    if not q4 or any(v < 0 < min(members[m], *(q[0][m] for q in quarters)) for m, v in q4.items()):
+        return None                 # 三季和全年都是正的，减出负的：口径没对上
+    if a_total is None or any(q[1] is None for q in quarters):
+        return {"members": q4, "total": None, "reconciled": None}
+    total = a_total - sum(q[1] for q in quarters)
+    ok = abs(sum(q4.values()) - total) <= _tol(total)
+    # 本来就只列一部分营收的（GOOG 的业务线不含云），差额一直都在，成员一个不差就照推
+    if not ok and (a_ok is not False or any(set(q[0]) != set(members) for q in quarters)):
+        return None
+    return {"members": q4, "total": total, "reconciled": ok}
 
 
 def _dedupe_concentration(conc_cells: dict) -> list:
@@ -721,19 +928,19 @@ def build_segments(ticker: str, email: str, cik: int | None = None,
         # instance"既不准确、又把唯一可行动的信息（transform 名）吞掉
         causes = []
         if skipped:
-            causes.append(f"{len(skipped)} 份申报取不到 XBRL instance"
-                          f"（如 {skipped[0][1]}）")
+            causes.append(f"{len(skipped)} 份申报没读到（{skipped[0][1]}）")
         if dropped_fmt:
             causes.append(
                 f"{sum(dropped_fmt.values())} 个数值事实因未识别的 iXBRL "
                 f"transform（{'/'.join(sorted(dropped_fmt))}）被丢弃"
                 f"——解析器 transform 白名单可能落后于注册表")
-        raise SegmentsError(f"{ticker} 解析出零期：" + "；".join(causes))
+        raise SegmentsError(f"{ticker} 解析出零期：" + "；".join(causes),
+                            transient=any(again for *_, again in skipped))
 
     aliases = _detect_aliases(versions)
     cells = _pick_cells(versions, aliases)
-    axes = _build_axes(cells, totals)
-    _derive_q4(axes)
+    axes, rules = _build_axes(cells, totals)
+    _derive_q4(axes, versions, totals, aliases, rules)
     return {"ticker": ticker, "cik": cik, "axes": axes,
             "concentration": _dedupe_concentration(conc_cells),
             "skipped": skipped, "dropped_transforms": dropped_fmt}
@@ -749,7 +956,7 @@ def main() -> None:
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=1)
     # 与 API/前端 warning 同等的降级可见性：CLI 不能静默丢申报
-    for acc, reason in out.get("skipped") or []:
+    for acc, reason, _ in out.get("skipped") or []:
         print(f"⚠ 跳过 {acc}: {reason}", file=sys.stderr)
     dt = out.get("dropped_transforms") or {}
     if dt:

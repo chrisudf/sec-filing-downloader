@@ -138,6 +138,37 @@ def test_missing_filings_are_reported(api):
     assert "3 份申报本次没拉到" in d["warning"]
 
 
+def test_incomplete_result_can_be_completed_by_refreshing(api, monkeypatch):
+    """提示说「过一两分钟刷新可补齐」，就得真的补得齐：原来 1 小时内刷新都是同一份残缺结果。"""
+    from app.core import common
+    now = [1_000_000.0]
+    monkeypatch.setattr(common.time, "time", lambda: now[0])
+    api["ins"]["missing"] = 3
+    asyncio.run(svc.insider("SOFI", years=1))
+    api["ins"] = {**api["ins"], "missing": 0}
+    asyncio.run(svc.insider("SOFI", years=1))
+    assert api["calls"] == 1
+    now[0] += common.PARTIAL_TTL + 1
+    assert asyncio.run(svc.insider("SOFI", years=1))["warning"] is None and api["calls"] == 2
+
+
+def test_class_shares_are_asked_the_yahoo_way(monkeypatch):
+    import sys
+    import types
+    asked = []
+
+    class T:
+        def __init__(self, sym):
+            asked.append(sym)
+
+        def history(self, **_kw):
+            import pandas as pd
+            return pd.DataFrame()
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(Ticker=T))
+    svc._prices("BRK.B", "2026-01-01")
+    assert asked == ["BRK-B"]
+
+
 @pytest.mark.parametrize("err,status", [(InsiderError("SEC 接口返回 503", transient=True), 502),
                                         (InsiderError("没有数据"), 404)])
 def test_errors_map_to_status(api, err, status):

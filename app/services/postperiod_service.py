@@ -90,7 +90,6 @@ async def _prospectus_text(client: httpx.AsyncClient, cik: int, row: dict) -> st
     # EDGAR 的 primaryDocument 有时是缴费表附件（MSFT 2026-11-02 定稿 424B2 实测），
     # 正文要从索引页按 Type 列找
     if not text or _FEE_TABLE.search(text[:600]):
-        await asyncio.sleep(edgar.REQUEST_GAP)
         idx = await client.get(edgar.INDEX_HTML_URL.format(
             cik=cik, acc=acc, acc_dashed=row["accessionNumber"]))
         idx.raise_for_status()

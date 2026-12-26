@@ -90,7 +90,8 @@ def waterfall_items(d: dict, i: int) -> list[dict] | None:
     if tax is not None:
         push("所得税", -tax)
     if abs(ni - run) > floor:
-        push("其他(税后)", ni - run)
+        push("其他(税后)" if pretax is not None else "其他(营业外+税后)" if op is not None
+             else "其他费用及营业外", ni - run)
     items.append({"name": "净利润", "val": ni, "total": True})
     return items
 
@@ -155,7 +156,8 @@ CONC_KEYS = ("party", "type", "benchmark", "aggregate", "pct", "pct_lo", "end", 
 
 def trim_segments(d: dict) -> dict:
     """分部营收只留画堆叠柱要的；客户集中度只给最新披露的那几行（不要历史趋势）。纯函数。"""
-    keep = ("key", "label", "periods", "members", "series", "other", "total")
+    keep = ("key", "label", "periods", "members", "series", "other", "total",
+            "reconciled", "derived", "note")
     conc = d.get("concentration")
     return {"ticker": d["ticker"], "name": d.get("name") or "", "freq": d["freq"],
             "axes": [{k: a.get(k) for k in keep} for a in d.get("axes") or []],
@@ -232,6 +234,7 @@ def offering_summary(d: dict) -> dict:
     fresh = [a for a in atms if not a["amendment"] and not a["rollover"]]
     lines: list[dict] = []
     caveats: list[str] = []
+    none = (f"近 {d['lookback_years']} 年" + ("读到的招股书里" if d.get("unread") else "") + "没有定价增发")
 
     def size(a):
         return (f"上限 {_usd_cn(a['usd'])}" if a.get("usd")
@@ -246,7 +249,9 @@ def offering_summary(d: dict) -> dict:
             parts.append("大宗（承销商买入价）")
         if o.get("concurrent_buyback"):
             parts.append("含公司同步回购")
-        headline = f"最近定价增发 {o['date']} · ${o['price']:,.2f}"
+        newest = (f"更新的 {d['unread']} 份招股书没读到，读到的最近一次定价增发" if d.get("unread")
+                  else "最近定价增发")
+        headline = f"{newest} {o['date']} · ${o['price']:,.2f}"
         lines.append({"text": " · ".join(p for p in parts if p) + f" · {o['form']}",
                       "url": o.get("url")})
         n = o.get("trading_days_since")
@@ -257,11 +262,15 @@ def offering_summary(d: dict) -> dict:
             if o.get("drift_window") else
             "发行价不是压力/支撑位（2015–25 全样本 4,058 笔）")
     elif fresh:
-        headline = f"近 {d['lookback_years']} 年没有定价增发；开过 {len(fresh)} 次 ATM 额度"
+        headline = f"{none}；开过 {len(fresh)} 次 ATM 额度"
+    elif atms:
+        n_roll = sum(1 for a in atms if a["rollover"] and not a["amendment"])
+        kinds = [f"{n} 次{what}" for n, what in ((n_roll, "旧额度续展"), (len(atms) - n_roll, "修订")) if n]
+        headline = f"{none}；没有新开 ATM 额度，有 {'、'.join(kinds)}"
     else:
-        headline = f"近 {d['lookback_years']} 年没有定价增发，也没有开 ATM（发债、员工计划不计）"
+        headline = f"{none}，也没有开 ATM（发债、员工计划不计）"
 
-    if fresh:
+    if atms:
         sold = {a["prior_date"]: a["prior_sold_usd"] for a in atms
                 if a.get("prior_date") and a.get("prior_sold_usd")}
         for a in atms:

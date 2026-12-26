@@ -286,7 +286,13 @@ const state = { company: null };
 // 线上部署关掉估值时（SEC_DISABLE_VALUATION）整段隐藏，不留一个点了必报错的按钮；
 // 接口取不到时保持可见——本机老行为不变
 fetch("/api/features").then(r => r.ok ? r.json() : null).then(f => {
-  if (f && f.valuation === false) $("valSection").hidden = true;
+  if (!f) return;
+  if (f.valuation === false) $("valSection").hidden = true;
+  // 线上一次最多 10 份：默认从三年前起会超，按上限把默认起点挪近（一年约 4 份，留点余量）
+  state.maxFiles = f.max_files;
+  const back = Math.max(1, Math.min(3, Math.floor(f.max_files / 5) - 1));
+  if (!state.startTouched) $("startY").value = CUR_Y - back;
+  refreshSummary();
 }).catch(() => {});
 
 // ---- 初始化下拉框 ----
@@ -331,6 +337,7 @@ function refreshRange() {
 }
 $("toLatest").addEventListener("change", refreshRange);
 for (const id of ["startQ", "startY", "endQ", "endY"]) $(id).addEventListener("change", refreshSummary);
+for (const id of ["startQ", "startY"]) $(id).addEventListener("change", () => { state.startTouched = true; });
 
 function refreshSummary() {
   const types = selectedTypes().map(t => t === "quarterly" ? "季报" : "年报").join("+") || "（未选类型）";
@@ -340,7 +347,8 @@ function refreshSummary() {
   }
   const latest = $("toLatest").checked;
   const endTxt = latest ? "最新" : `${$("endY").value} Q${$("endQ").value}`;
-  $("summary").textContent = `将下载 ${$("startY").value} Q${$("startQ").value} → ${endTxt} 的${types}文件`;
+  $("summary").textContent = `将下载 ${$("startY").value} Q${$("startQ").value} → ${endTxt} 的${types}文件`
+    + (state.maxFiles ? `（一次最多 ${state.maxFiles} 份；外国公司的 6-K 很多，范围要选窄一些）` : "");
 }
 function selectedTypes() {
   return [...document.querySelectorAll(".type-card.selected")].map(c => c.dataset.type);
@@ -348,22 +356,25 @@ function selectedTypes() {
 
 // ---- 公司查询 ----
 let lookupTimer = null;
+let lookupSeq = 0;      // 快速换代码时，先查的慢结果回来不能盖掉后查的
 $("ticker").addEventListener("input", () => {
   clearTimeout(lookupTimer);
   lookupTimer = setTimeout(lookup, 600);
 });
 
 async function lookup() {
+  const seq = ++lookupSeq;
   const ticker = $("ticker").value.trim().toUpperCase();
   if (!ticker) { $("companyInfo").style.display = "none"; return; }
   try {
     const res = await fetch(`/api/company/${encodeURIComponent(ticker)}`);
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      showCompanyError(body.detail || `未找到 ${ticker}`);
+      if (seq === lookupSeq) showCompanyError(body.detail || `查询失败（HTTP ${res.status}）`);
       return;
     }
     const info = await res.json();
+    if (seq !== lookupSeq) return;
     state.company = info;
     $("coName").textContent = `${info.name}（CIK ${info.cik}${info.exchanges.length ? " · " + info.exchanges.join("/") : ""}）`;
     const parts = [];
@@ -378,7 +389,7 @@ async function lookup() {
     $("insLink").style.display = "block";
     $("companyInfo").style.display = "block";
   } catch (e) {
-    showCompanyError("查询失败：" + e.message);
+    if (seq === lookupSeq) showCompanyError("查询失败：" + e.message);
   }
 }
 function showCompanyError(msg) {

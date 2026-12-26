@@ -64,3 +64,16 @@ def test_press_release_proceeds_first():
     # RKLB 2026-09-15 8-K：08-13 续展的 $19.44 亿在季报出来前卖完，只在新闻稿里
     es = parse("rklb_2026_8k_ex99", "2026-09-15", (60.0, 85.0))
     assert [(e["shares"], e["avg_price"], e["proceeds_kind"]) for e in es] == [(29_300_000, 66.35, "gross")]
+
+
+def test_no_price_means_no_guess_about_the_unit():
+    """WELL 的 10-Q 通篇是千美元，这一句写的却是完整金额：取不到股价时按千美元猜，
+    均价会变成 $207,739.60（实际 $207.74）。"""
+    undecided = []
+    text = (FIX / "well_2026q2.txt").read_text(encoding="utf-8")
+    assert parse_atm_sales(text, "2026-06-30", None, undecided) == [] and undecided
+    # 原文带单位、或直接写了均价的，不需要股价
+    undecided = []
+    text = (FIX / "orcl_2027q1.txt").read_text(encoding="utf-8")
+    assert [e["avg_price"] for e in parse_atm_sales(text, "2026-08-31", None, undecided)] == [141.13]
+    assert undecided == []

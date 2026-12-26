@@ -7,7 +7,7 @@
 
 SEC 合规要求：
 - User-Agent 必须包含联系方式（邮箱），否则会被拒绝或限流
-- 请求频率上限 10 次/秒，这里每次下载之间留 0.12s 间隔
+- 请求频率上限 10 次/秒，所有请求共用一个间隔（valuation/sec_rate.py）
 """
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ import asyncio
 import csv
 import html
 import io
+import json
+import logging
 import os
 import re
 import time
@@ -23,6 +25,10 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import httpx
+
+from valuation import sec_rate
+
+log = logging.getLogger(__name__)
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/{name}"
@@ -58,6 +64,28 @@ class EdgarError(Exception):
         super().__init__(msg)
 
 
+class EdgarBlocked(EdgarError):
+    """SEC 回 403：多半是整个地址被限，接着请求只会更糟，调用方应当停手。"""
+
+    def __init__(self):
+        super().__init__(502, "SEC 拒绝了请求（403），请确认邮箱格式真实有效")
+
+
+def upstream_error(e: Exception, what: str = "SEC") -> EdgarError:
+    """取数时的网络错误 -> 能直接给用户看的一句话。"""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    why = f"返回 {status}" if status else "超时" if isinstance(e, httpx.TimeoutException) \
+        else "返回的内容不完整" if isinstance(e, ValueError) else "连不上"
+    return EdgarError(502, f"{what} 暂时取不到数据（{why}），请稍后重试")
+
+
+async def _pace(_request) -> None:
+    """每个请求发出前先领一个时间点，见 sec_rate。"""
+    delay = sec_rate.reserve(REQUEST_GAP)
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+
 def contact_email() -> str:
     """SEC 要求自动化请求的 User-Agent 携带真实联系方式。
     读取顺序：环境变量 SEC_EMAIL → 项目根目录 .sec_email 文件（gitignore）。"""
@@ -77,21 +105,36 @@ def contact_email() -> str:
 
 def _client(email: str) -> httpx.AsyncClient:
     headers = {"User-Agent": f"sec-filing-downloader/0.1 ({email})"}
-    return httpx.AsyncClient(headers=headers, timeout=30.0, follow_redirects=True)
+    return httpx.AsyncClient(headers=headers, timeout=30.0, follow_redirects=True,
+                             event_hooks={"request": [_pace]})
 
 
 async def _get_json(client: httpx.AsyncClient, url: str) -> dict:
-    resp = await client.get(url)
-    if resp.status_code == 403:
-        raise EdgarError(502, "SEC 拒绝了请求（403），请确认邮箱格式真实有效")
-    resp.raise_for_status()
-    return resp.json()
+    try:
+        resp = await client.get(url)
+        if resp.status_code == 403:
+            raise EdgarBlocked()
+        resp.raise_for_status()
+        return resp.json()
+    except (httpx.HTTPError, json.JSONDecodeError) as e:
+        log.warning("SEC 请求失败 %s: %r", url, e)
+        raise upstream_error(e) from e
+
+
+TICKER_RETRY = 300     # 代码表刷新失败时先用旧表，过这么久再试
 
 
 async def _ticker_map(client: httpx.AsyncClient) -> dict[str, dict]:
     now = time.time()
-    if _ticker_cache["map"] is None or now - _ticker_cache["ts"] > TICKER_TTL:
-        raw = await _get_json(client, TICKERS_URL)
+    old = _ticker_cache["map"]
+    if old is None or now - _ticker_cache["ts"] > TICKER_TTL:
+        try:
+            raw = await _get_json(client, TICKERS_URL)
+        except EdgarError:
+            if old is None:
+                raise
+            _ticker_cache["ts"] = now - TICKER_TTL + TICKER_RETRY
+            return old
         _ticker_cache["map"] = {v["ticker"].upper(): v for v in raw.values()}
         _ticker_cache["ts"] = now
     return _ticker_cache["map"]
@@ -278,7 +321,6 @@ async def _pending_release(client: httpx.AsyncClient, cik: int, rows: list[dict]
         # 看两个附件：阿波罗的 EX-99.1 只是一封短信，数字在另一个附件里
         for ex in (await _8k_exhibits(client, cik, acc, row["primaryDocument"]))[:2]:
             url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
-            await asyncio.sleep(REQUEST_GAP)
             resp = await client.get(url)
             if resp.status_code == 200 and _is_results_release(resp.content):
                 return {**row, "release": (url, ex.rsplit("/", 1)[-1], resp.content)}
@@ -468,9 +510,11 @@ async def _pack(
             doc = row["primaryDocument"] or f"{row['accessionNumber']}.txt"
             url = DOC_URL.format(cik=cik, acc=acc, doc=doc)
 
-            await asyncio.sleep(REQUEST_GAP)
-            resp = await client.get(url)
-            resp.raise_for_status()
+            try:
+                resp = await client.get(url)
+                resp.raise_for_status()
+            except httpx.HTTPError as e:
+                raise upstream_error(e, f"{row['form']}（{row['reportDate'] or row['filingDate']}）") from e
 
             period = row["reportDate"] or row["filingDate"]
             ext = "." + doc.rsplit(".", 1)[-1] if "." in doc else ".txt"
@@ -495,10 +539,8 @@ async def _pack(
             # 把 EX-13 一并带上（与 6-K 带 EX-99 同理）；判据不成立时零额外请求
             if (row["form"].startswith("10-K") and row["primaryDocument"]
                     and _incorporates_annual_report(resp.content)):
-                await asyncio.sleep(REQUEST_GAP)
                 for ex in await _10k_ex13(client, cik, acc, row["accessionNumber"]):
                     ex_url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
-                    await asyncio.sleep(REQUEST_GAP)
                     ex_resp = await client.get(ex_url)
                     if ex_resp.status_code != 200:
                         continue
@@ -521,7 +563,6 @@ async def _pack(
             if row["form"] == "6-K" and row["primaryDocument"]:
                 for ex in await _6k_exhibits(client, cik, acc, row["primaryDocument"]):
                     ex_url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
-                    await asyncio.sleep(REQUEST_GAP)
                     ex_resp = await client.get(ex_url)
                     if ex_resp.status_code != 200:
                         continue

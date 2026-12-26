@@ -29,6 +29,10 @@ _NUM_RE = re.compile(
     r"(?<![\d.,])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?![\d]|[.,]\d)"
     r"(?:\s*(billion|million|thousand)\b)?", re.I)
 _USD_RE = re.compile(r"(?:US|U\.S\.|USD)\s*\$?\s*$")
+# 股数、天数、准则编号不是金额：「purchased 500 shares of preferred stock」「ASC 815」。前面有 $ 的
+# 一定是金额：表格压成一行后，后面紧跟的 Shares 是下一行的行名
+_COUNT_AFTER = re.compile(r"\s*(?:%|(?:percent|shares?|days?|basis\s+points?|bps)\b)", re.I)
+_REF_BEFORE = re.compile(r"(?:\b(?:ASC|ASU|Topic|Subtopic|Note|Rule|Section|Item)|S&P)\s*$", re.I)
 _UNIT = {"billion": 1e9, "million": 1e6, "thousand": 1e3}
 REL_TOL = 0.01          # 「$3.9 billion」这类约数最多容许的相对误差
 FX_TOL = 0.001          # 非美元申报：原文是本币，按 FACTS 的同一个现汇折算后比，只差舍入
@@ -78,7 +82,9 @@ def find_in_text(value_musd, text, fx=1.0):
             ok = abs(got - want) <= tol + 1
         else:       # 本币数必须折算后才对得上：直接相等说明判断层忘了换算
             ok = abs(got * fx - want) <= FX_TOL * want
-        if not ok:
+        dollar = text[max(0, m.start() - 3):m.start()].rstrip().endswith("$")
+        if not ok or (not dollar and _COUNT_AFTER.match(text, m.end())) \
+                or _REF_BEFORE.search(text[max(0, m.start() - 12):m.start()]):
             continue
         wide = not word and len(raw.replace(",", "").partition(".")[0]) >= 5
         a = max(0, m.start() - (CTX_BEFORE_EXACT if wide else CTX_BEFORE))

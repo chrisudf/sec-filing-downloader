@@ -1,11 +1,13 @@
 """FastAPI 入口：两个 API + 静态前端。"""
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -60,6 +62,13 @@ async def edgar_error_handler(_: Request, exc: edgar.EdgarError) -> JSONResponse
     if exc.code:
         content["code"] = exc.code
     return JSONResponse(status_code=exc.status, content=content)
+
+
+@app.exception_handler(httpx.HTTPError)
+async def upstream_error_handler(request: Request, exc: httpx.HTTPError) -> JSONResponse:
+    """去 SEC 等上游的请求出错、又没有别处接住：回一句能看懂的，日志里留下原因。"""
+    logging.getLogger("app").warning("上游请求失败 %s: %r", request.url.path, exc, exc_info=exc)
+    return await edgar_error_handler(request, edgar.upstream_error(exc))
 
 
 @app.get("/api/company/{ticker}")

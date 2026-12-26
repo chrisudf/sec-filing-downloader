@@ -94,6 +94,9 @@ ibkr-portfolio 数据目录；线上把 ibkr 的数据卷只读挂到容器的 `
 |---|---|
 | `stocks[].symbol`、`quantity`、`cost_basis` | 正股股数和成本 |
 | `options[].underlying`、`expiry`、`strike`、`right`、`quantity` | 这只票上的期权 |
+| `statement.Period`、`nav_history[].date` | 报表覆盖到哪天：有 `nav_history` 取最后一天，没有再看 `Period` 的结束日。都没有就写「未知」，不拿文件时间代替 |
+
+代码比较不分写法：IBKR 写 `BRK B`，网页输入 `BRK.B`，都对得上。
 
 **谁读**：只有 `app/services/ticker_card_service.py`，只在网页的单票概况卡里出现。网页在反向代理的
 basic auth 后面，和 IBKR 面板同一层。

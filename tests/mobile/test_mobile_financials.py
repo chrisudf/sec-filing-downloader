@@ -35,7 +35,7 @@ SEG = {"ticker": "ABC", "name": "ABC Corp", "freq": "quarterly", "years": 3,
                  "periods": [{"end": "2026-09-30", "label": "Sep '26", "placeholder": False}],
                  "members": [{"key": "a", "label": "Cloud"}, {"key": "b", "label": "Devices"}],
                  "series": [[70.0], [40.0]], "other": [10.0], "total": [120.0],
-                 "reconciled": [True], "derived": [False]}],
+                 "reconciled": [True], "derived": [False], "note": None}],
        "concentration": {
            "risk": {"level": "medium", "top_pct": 23.0, "top_party": "客户一", "aggregate": False,
                     "last_end": "2026-09-30"},
@@ -139,7 +139,8 @@ def test_segments_is_trimmed(stub):
     assert "trend" not in d["concentration"]                              # 历史趋势手机上不画
     assert ms.trim_segments({**SEG, "concentration": None})["concentration"] is None
     (axis,) = d["axes"]
-    assert set(axis) == {"key", "label", "periods", "members", "series", "other", "total"}
+    assert set(axis) == {"key", "label", "periods", "members", "series", "other", "total",
+                         "reconciled", "derived", "note"}
     assert axis["series"] == [[70.0], [40.0]] and axis["other"] == [10.0]
 
 
@@ -254,6 +255,14 @@ def test_offering_priced_keeps_the_not_a_support_level_caveat():
     assert "现为第 80 个交易日" in drift["caveats"][0]
 
 
+def test_offering_rollover_only_and_unread():
+    d = ms.offering_summary(_offer(atm_programs=[_atm("2026-08-13", 1e9, rollover=True)]))
+    assert d["headline"] == "近 3 年没有定价增发；没有新开 ATM 额度，有 1 次旧额度续展"
+    assert "旧额度续展" in d["lines"][0]["text"] and d["caveats"]
+    d = ms.offering_summary(_offer(offering=PRICED, unread=2))
+    assert d["headline"].startswith("更新的 2 份招股书没读到，读到的最近一次定价增发 2024-03-19")
+
+
 def test_offering_atm_only():
     # RKLB：只靠 ATM 融资。续展不算新额度；实际成交单列；申报日价格不是成交价
     d = ms.offering_summary(_offer(
@@ -325,10 +334,13 @@ def test_waterfall_bank_labels_and_missing_inputs():
     assert "非利息支出" in names and "拨备及其他" in names and "营业外损益" not in names
     assert _wf(revenue=[100.0, None]) is None                       # 没有营收画不了
     assert _wf(net_income=[25.0, None]) is None
-    # 没报营业利润和税前：从营收直接对到净利润，差额落在「其他(税后)」
+    # 没报营业利润和税前：从营收直接对到净利润，差额里各种费用都有，不能叫「税后」
     bare = _wf(cogs=[None, None], rnd=[None, None], sga=[None, None], opex=[None, None],
                op_income=[None, None], pretax_income=[None, None], income_tax=[None, None])
-    assert [(x["name"], x["val"]) for x in bare] == [("营收", 120.0), ("其他(税后)", -87.0), ("净利润", 33.0)]
+    assert [(x["name"], x["val"]) for x in bare] == [("营收", 120.0), ("其他费用及营业外", -87.0),
+                                                       ("净利润", 33.0)]
+    # 有营业利润、没报税前：这一段里还有营业外损益
+    assert "其他(营业外+税后)" in [x["name"] for x in _wf(pretax_income=[None, None], income_tax=[None, None])]
     # 有税前、没有营业利润（CVX）：中间那块含没列出来的经营费用，不能叫营业外
     names = [x["name"] for x in _wf(op_income=[None, None])]
     assert "其他费用及营业外" in names and "营业外损益" not in names and "营业利润" not in names
@@ -355,6 +367,7 @@ def test_waterfall_matches_the_web_dashboard():
         {**WEB, "income": {**WEB["income"], "opex": [5.0, 9.0], "pretax_income": [None, None]}},
         {**WEB, "income": {**WEB["income"], "net_income": [-25.0, -33.0], "income_tax": [None, None]}},
         {**WEB, "income": {**WEB["income"], "op_income": [None, None]}},
+        {**WEB, "income": {**WEB["income"], "op_income": [None, None], "pretax_income": [None, None]}},
     ]
     script = fn + "\nconst cases = " + json.dumps(cases) + \
         ";\nconsole.log(JSON.stringify(cases.map(d => [0, 1].map(i => wfItems(d, i)))));"

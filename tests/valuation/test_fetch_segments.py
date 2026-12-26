@@ -1,46 +1,94 @@
 # -*- coding: utf-8 -*-
-"""fetch_segments 纯函数用例：rollup 剔除、改名缝合、整期取最新。"""
-from valuation.fetch_segments import (_build_axes, _conc_group,
-                                      _detect_aliases, _drop_rollups,
-                                      _pick_cells, _tol)
+"""fetch_segments 纯函数用例：合计行和重复项、改名缝合、整期取最新、Q4 推导。"""
+from valuation.fetch_segments import (_build_axes, _conc_group, _derive_q4,
+                                      _detect_aliases, _overlap_rules,
+                                      _pick_cells, _slim, _tol)
 
 
-def test_drop_rollups_single_parent():
-    # AAPL：ProductMember(307,003) 与 iPhone/Mac/iPad/穿戴 并存，双计
-    members = {"IPhone": 209_586e6, "Services": 109_158e6, "Wear": 35_686e6,
-               "Mac": 33_708e6, "IPad": 28_023e6, "ProductMember": 307_003e6}
-    total = 416_161e6
-    kept, ok = _drop_rollups(members, total)
-    assert ok and "ProductMember" not in kept and len(kept) == 5
+M = 1e6
 
 
-def test_drop_rollups_child_pair():
-    # NVDA：DataCenter = Compute + Networking，父与子并存
-    members = {"DataCenter": 193_737e6, "Compute": 162_361e6,
-               "Networking": 31_376e6, "Gaming": 16_042e6}
-    total = 209_779e6  # DataCenter + Gaming
-    kept, ok = _drop_rollups(members, total)
-    assert ok
-    assert ("DataCenter" not in kept) or \
-           ("Compute" not in kept and "Networking" not in kept)
+def slim_all(*cells):
+    """[(成员（百万）, 总额（百万）)] 一根轴的各期 -> 每期去重后的 (成员名, 对不对得上)。"""
+    cells = [({k: v * M for k, v in m.items()}, t * M) for m, t in cells]
+    rules = _overlap_rules(cells)
+    return [(set(m), ok) for m, ok in (_slim(m, t, rules) for m, t in cells)]
 
 
-def test_drop_rollups_exact_untouched():
-    members = {"A": 60.0e6, "B": 40.0e6}
-    kept, ok = _drop_rollups(members, 100.0e6)
-    assert ok and kept == members
+def test_parent_row_is_removed():
+    # AAPL：ProductMember 和 iPhone / Mac / iPad / 穿戴并存
+    a = {"IPhone": 209_586, "Services": 109_158, "Wear": 35_686, "Mac": 33_708, "IPad": 28_023,
+         "ProductMember": 307_003}
+    b = {"IPhone": 201_183, "Services": 96_169, "Wear": 37_005, "Mac": 29_984, "IPad": 26_694,
+         "ProductMember": 294_866}
+    kids = {"IPhone", "Services", "Wear", "Mac", "IPad"}
+    assert slim_all((a, 416_161), (b, 391_035)) == [(kids, True), (kids, True)]
 
 
-def test_drop_rollups_unresolvable_flagged():
-    # SOFI 分部含 Corporate/Other 调节项：对不上就诚实标 False，不乱删
-    members = {"Lending": 725e6, "FS": 466e6, "Tech": 85e6}
-    kept, ok = _drop_rollups(members, 1_219e6)
-    assert ok is False and len(kept) == 3
+def test_parent_row_wins_over_a_convenient_subset():
+    """HOOD 2026 年的三季：删掉「期权」也能把合计凑到容差以内，旧写法就这么删了，
+    图上留下的是合计行「交易收入」加上没了期权的明细。"""
+    q = [({"Transaction": 583, "Options": 265, "Crypto": 221, "Equities": 54, "OtherTxn": 43,
+           "NetInterest": 357, "Other": 49}, 989),
+         ({"Transaction": 539, "Options": 265, "Crypto": 160, "Equities": 66, "OtherTxn": 48,
+           "NetInterest": 357, "Other": 93}, 989),
+         ({"Transaction": 730, "Options": 304, "Crypto": 268, "Equities": 86, "OtherTxn": 72,
+           "NetInterest": 456, "Other": 88}, 1_274)]
+    for names, ok in slim_all(*q):
+        assert ok and "Transaction" not in names and {"Options", "Crypto"} <= names
 
 
-def test_drop_rollups_no_total():
-    kept, ok = _drop_rollups({"A": 1e6}, None)
-    assert ok is None and kept == {"A": 1e6}
+def test_parent_whose_children_changed():
+    """NVDA 数据中心先按 计算 / 网络 拆，后来换成 超大客户 / 其他：两组子项都认。"""
+    old = [({"DataCenter": 100 + i, "Compute": 80 + i, "Networking": 20, "Gaming": 30 + 2 * i}, 130 + 3 * i)
+           for i in range(3)]
+    new = [({"DataCenter": 200 + i, "Hyperscale": 120, "OtherDC": 80 + i, "Gaming": 41 + 3 * i}, 241 + 4 * i)
+           for i in range(3)]
+    out = slim_all(*old, *new)
+    assert all(ok and "DataCenter" not in names for names, ok in out)
+
+
+def test_parent_stays_when_its_children_are_incomplete():
+    """老一期只列了一个子项：留合计行、去掉零星的子项，两样都留就重复了。"""
+    full = [({"Ads": 70 + i, "Search": 50 + i, "YouTube": 20, "Other": 30 + 4 * i}, 100 + 5 * i)
+            for i in range(3)]
+    partial = ({"Ads": 60, "Search": 45, "Other": 25}, 85)
+    assert slim_all(*full, partial)[-1] == ({"Ads", "Other"}, True)
+
+
+def test_included_item_and_second_cut_are_removed():
+    # META：美国含在美加里；AMZN：产品 / 服务是另一套切法，加起来也是总额
+    meta = [({"USCanada": 60 + i, "Europe": 30, "Asia": 20, "UnitedStates": 55 + i}, 110 + i)
+            for i in range(3)]
+    assert all(x == ({"USCanada", "Europe", "Asia"}, True) for x in slim_all(*meta))
+    amzn = [({"Online": 6_100 + 90 * i, "AWS": 3_300 + 250 * i, "Ads": 1_700 + 40 * i,
+              "ProductMember": 4_720 + 70 * i, "ServiceMember": 6_380 + 310 * i}, 11_100 + 380 * i)
+            for i in range(3)]
+    assert all(x == ({"Online", "AWS", "Ads"}, True) for x in slim_all(*amzn))
+
+
+def test_a_sum_that_fits_only_once_removes_nothing():
+    """只在一期里碰巧加得上的不算规律：宁可标「对不上」，也不删成员。"""
+    cells = [({"A": 60, "B": 40, "C": 100}, 200), ({"A": 70, "B": 45, "C": 90}, 205),
+             ({"A": 75, "B": 50, "C": 95}, 220)]
+    assert all(x == ({"A", "B", "C"}, True) for x in slim_all(*cells))
+    # SOFI 分部含 Corporate/Other 调节项：对不上就标 False，不乱删
+    sofi = ({"Lending": 725, "FS": 466, "Tech": 85}, 1_219)
+    assert slim_all(sofi, sofi) == [({"Lending", "FS", "Tech"}, False)] * 2
+
+
+def test_two_full_cuts_in_one_period_only():
+    """IBM 2018 年第一季：同一份申报里两套切法各自都等于总额，柱子会画成总营收的两倍。"""
+    usual = [({"Services": 120 + i, "Products": 60}, 180 + i) for i in range(4)]
+    odd = ({"Services": 125, "Products": 60, "Cloud": 80, "Consulting": 70, "Infra": 35}, 185)
+    assert slim_all(*usual, odd)[-1] == ({"Services", "Products"}, True)
+    # 多出来的那几项凑不满一整套：不动，标「对不上」
+    odd = ({"Services": 125, "Products": 60, "Cloud": 80}, 185)
+    assert slim_all(*usual, odd)[-1] == ({"Services", "Products", "Cloud"}, False)
+
+
+def test_slim_without_a_total():
+    assert _slim({"A": 1e6}, None, ({}, [], set())) == ({"A": 1e6}, None)
 
 
 def test_detect_aliases_rename():
@@ -97,12 +145,107 @@ def test_conc_group_includes_type_and_benchmark():
 def test_build_axes_kind_split():
     cells = {("segment", "2025-01-01", "2025-03-31"): ("f", {"A": 60e6, "B": 40e6}),
              ("segment", "2025-01-01", "2025-12-31"): ("f", {"A": 240e6, "B": 160e6})}
-    totals = {("2025-01-01", "2025-03-31"): ("f", 100e6),
-              ("2025-01-01", "2025-12-31"): ("f", 400e6)}
-    axes = _build_axes(cells, totals)
+    totals = {("2025-01-01", "2025-03-31"): [("f", 100e6)],
+              ("2025-01-01", "2025-12-31"): [("f", 400e6)]}
+    axes, _ = _build_axes(cells, totals)
     assert set(axes["segment"]["quarterly"]) == {"2025-03-31"}
     assert set(axes["segment"]["annual"]) == {"2025-12-31"}
     assert axes["segment"]["annual"]["2025-12-31"]["reconciled"] is True
+
+
+def _versions(*filings):
+    """[(申报日, 起, 止, 成员（百万）)] -> _collect_versions 的 versions / totals（总额 = 成员和）。"""
+    versions, totals = {}, {}
+    for filed, s, e, members in filings:
+        versions.setdefault(("segment", s, e), []).append(
+            (filed, {k: v * M for k, v in members.items()}))
+        totals.setdefault((s, e), []).append((filed, sum(members.values()) * M))
+    return versions, totals
+
+
+Q = [("2022-07-01", "2022-09-30"), ("2022-10-01", "2022-12-31"), ("2023-01-01", "2023-03-31")]
+FY = ("2022-07-01", "2023-06-30")
+
+
+def _q4(*filings):
+    versions, totals = _versions(*filings)
+    aliases = _detect_aliases(versions)
+    axes, rules = _build_axes(_pick_cells(versions, aliases), totals)
+    _derive_q4(axes, versions, totals, aliases, rules)
+    cell = axes["segment"]["quarterly"].get(FY[1])
+    return cell and {k: round(v / M) for k, v in cell["members"].items()}
+
+
+def test_q4_uses_one_grouping_for_all_four_numbers():
+    """MSFT 2024-08 把一块业务从「个人计算」挪进「生产力」，下一年逐季重报了上一年的三季，
+    年度却还是旧分组的数：各取最新会推出生产力 432 亿（实际 183 亿），合计照样对得上。"""
+    old = [("2022-10-25", *Q[0], {"Prod": 160, "PC": 130}), ("2023-01-24", *Q[1], {"Prod": 170, "PC": 140}),
+           ("2023-04-25", *Q[2], {"Prod": 175, "PC": 130}), ("2023-07-27", *FY, {"Prod": 688, "PC": 545})]
+    regrouped = [("2024-10-30", *Q[0], {"Prod": 90, "PC": 200}), ("2025-01-29", *Q[1], {"Prod": 100, "PC": 210}),
+                 ("2025-04-30", *Q[2], {"Prod": 105, "PC": 200})]
+    assert _q4(*old, *regrouped) == {"Prod": 183, "PC": 145}
+    # 年度也按新分组重报过：用新的那一套
+    assert _q4(*old, *regrouped, ("2025-07-30", *FY, {"Prod": 410, "PC": 823})) == {"Prod": 115, "PC": 213}
+
+
+def test_q4_after_a_fiscal_year_change():
+    """改财年后有两个重叠的十二个月：后一个的「前三季」里有一季是刚推出来的，没有申报可取。"""
+    q = {"A": 60, "B": 40}
+    filings = [("2023-08-01", s, e, q) for s, e in (
+        ("2022-01-01", "2022-03-31"), ("2022-04-01", "2022-06-30"), ("2022-07-01", "2022-09-30"),
+        ("2023-01-01", "2023-03-31"), ("2023-04-01", "2023-06-30"))]
+    versions, totals = _versions(*filings, ("2023-02-01", "2022-01-01", "2022-12-31", {"A": 250, "B": 160}),
+                                 ("2023-11-20", "2022-10-01", "2023-09-30", {"A": 255, "B": 165}))
+    axes, rules = _build_axes(_pick_cells(versions, {}), totals)
+    _derive_q4(axes, versions, totals, {}, rules)
+    assert axes["segment"]["quarterly"]["2022-12-31"]["members"] == {"A": 70 * M, "B": 40 * M}
+    assert "2023-09-30" not in axes["segment"]["quarterly"]
+
+
+def test_many_product_lines_do_not_hang():
+    """药企的产品线有四五十项，找加总关系的组合数是指数级的：走够步数就停，不能算上几分钟。"""
+    import random
+    rnd = random.Random(1)
+    base = [rnd.lognormvariate(5, 1.2) for _ in range(45)]
+    cells = [({f"P{i}": round(b * rnd.uniform(.9, 1.1)) * M for i, b in enumerate(base)}, 0) for _ in range(12)]
+    cells = [({**m, "Total": sum(m.values())}, sum(m.values())) for m, _ in cells]
+    t = time.perf_counter()
+    rules = _overlap_rules(cells)
+    assert time.perf_counter() - t < 5
+    assert all(_slim(m, total, rules)[1] for m, total in cells)       # 合计行照样去掉
+
+
+def test_two_regroupings_a_year_apart_are_two():
+    """IBM 2019：5 月那份改了去年同期的分法，下一年 5 月又把它自己报的数改掉。隔了 366 天，
+    但被改的数就是换口径那天报的，只能是又换了一次。"""
+    versions, _ = _versions(
+        ("2018-05-01", "2018-01-01", "2018-03-31", {"Svc": 120, "HW": 50}),
+        ("2019-05-05", "2018-01-01", "2018-03-31", {"Svc": 130, "HW": 40}),
+        ("2019-05-05", "2019-01-01", "2019-03-31", {"Svc": 124, "HW": 54}),
+        ("2020-05-05", "2019-01-01", "2019-03-31", {"Svc": 119, "HW": 59}),
+        ("2019-08-04", "2019-04-01", "2019-06-30", {"Svc": 123, "HW": 65}),
+        ("2020-08-04", "2019-04-01", "2019-06-30", {"Svc": 118, "HW": 70}))
+    assert fs._regroup_dates(versions, "segment", None) == ["2019-05-05", "2020-05-05"]
+
+
+def test_q4_refuses_an_impossible_negative():
+    """IBM 剥离一块业务后只重报了年度：年度减三季得出 −59 亿的服务收入，不能画出来。"""
+    q = [("2022-10-25", *Q[0], {"Svc": 160, "HW": 30}), ("2023-01-24", *Q[1], {"Svc": 170, "HW": 40}),
+         ("2023-04-25", *Q[2], {"Svc": 175, "HW": 30})]
+    assert _q4(*q, ("2024-02-01", *FY, {"Svc": 440, "HW": 160})) is None
+
+
+def test_q4_pairs_the_one_line_that_was_renamed():
+    q = [("2022-10-25", *Q[0], {"Advertising": 10, "Online": 50}), ("2023-01-24", *Q[1], {"Advertising": 11, "Online": 60}),
+         ("2023-04-25", *Q[2], {"Advertising": 12, "Online": 55})]
+    assert _q4(*q, ("2023-07-27", *FY, {"AdvertisingServices": 47, "Online": 230})) == \
+        {"Advertising": 14, "Online": 65}
+
+
+def test_sixteen_week_quarter_is_a_quarter():
+    """COST 的第四季、KR 的第一季是 16–17 周：按 80–100 天筛会当成没有。"""
+    doc = _IXBRL_DOC.replace(b"2026-04-27", b"2026-05-11").replace(b"2026-07-26", b"2026-08-30")
+    assert list(_parse_instance(doc)["periods"]) == [("2026-05-11", "2026-08-30")]
 
 
 def test_tol_floor():
@@ -114,6 +257,8 @@ def test_tol_floor():
 import io
 import json
 import zipfile
+
+import time
 
 import pytest
 
@@ -213,9 +358,9 @@ def test_collect_versions_skips_structural_failure(monkeypatch):
     versions, totals, conc, skipped, dropped = fs._collect_versions(
         None, 1, [{"acc": "bad-acc", "filed": "2026-08-26"},
                   {"acc": "good-acc", "filed": "2026-05-20"}])
-    assert skipped == [("bad-acc", "申报 bad-acc 里找不到 XBRL instance")]
+    assert skipped == [("bad-acc", "申报 bad-acc 里找不到 XBRL instance", False)]
     assert ("segment", "2026-01-01", "2026-03-31") in versions
-    assert totals[("2026-01-01", "2026-03-31")][1] == 100e6
+    assert totals[("2026-01-01", "2026-03-31")] == [("2026-05-20", 100e6)]
     assert dropped == {}
 
 
@@ -368,11 +513,11 @@ def test_build_segments_all_skipped_raises_true_cause(monkeypatch):
         {"acc": "a2", "filed": "2026-05-20", "report": "2026-04-26"}])
     monkeypatch.setattr(fs, "_sweep_stale_cache", lambda: None)
     monkeypatch.setattr(fs, "_collect_versions", lambda c, k, p: (
-        {}, {}, {}, [("a1", "申报 a1 里找不到 XBRL instance"),
-                     ("a2", "申报 a2 里找不到 XBRL instance")], {}))
+        {}, {}, {}, [("a1", "申报 a1 里找不到 XBRL instance", False),
+                     ("a2", "申报 a2 里找不到 XBRL instance", False)], {}))
     # 文案在 PR #16 评审后合并了两种成因，不再写死「全部」（混合批次里那是
     # 假话）——断言仍钉住"真实成因必须被携带"这个意图
-    with pytest.raises(SegmentsError, match="2 份申报取不到 XBRL instance"):
+    with pytest.raises(SegmentsError, match="2 份申报没读到（申报 a1 里找不到 XBRL instance）"):
         fs.build_segments("XXXX", "t@e.st", cik=1)
 
 
@@ -467,7 +612,7 @@ def test_zero_period_error_carries_both_causes(monkeypatch):
         {"acc": "a2", "filed": "2026-05-20", "report": "2026-04-26"}])
     monkeypatch.setattr(fs, "_sweep_stale_cache", lambda: None)
     monkeypatch.setattr(fs, "_collect_versions", lambda c, k, p: (
-        {}, {}, {}, [("a1", "申报 a1 里找不到 XBRL instance")],
+        {}, {}, {}, [("a1", "申报 a1 里找不到 XBRL instance", False)],
         {"num-comma-decimal": 7}))
     with pytest.raises(SegmentsError) as e:
         fs.build_segments("XXXX", "t@e.st", cik=1)
@@ -475,3 +620,47 @@ def test_zero_period_error_carries_both_causes(monkeypatch):
     assert "XBRL instance" in msg          # 成因一仍在
     assert "num-comma-decimal" in msg      # 成因二：可行动的名字不许被吞掉
     assert "全部" not in msg               # 混合批次里"全部"是假话
+
+
+# ---- 读不了的申报：说清楚是哪种，太大的记下来、没下全的不记 ----
+
+@pytest.fixture
+def one_filing(monkeypatch, tmp_path):
+    monkeypatch.setattr(fs, "CACHE_DIR", tmp_path)
+    box = {"content": _IXBRL_DOC, "calls": 0}
+
+    def fetch(client, cik, acc):
+        box["calls"] += 1
+        return box["content"]
+    monkeypatch.setattr(fs, "_fetch_instance", fetch)
+    return box
+
+
+def test_oversized_filing_is_reported_and_remembered(one_filing):
+    one_filing["content"] = None
+    for _ in range(2):
+        with pytest.raises(SegmentsError, match="超过 30 MB") as e:
+            fs._parse_filing_cached(None, 1, "0-0-1")
+        assert not e.value.transient and not e.value.retry
+    assert one_filing["calls"] == 1             # 58 MB 的文件不要每次都重下
+
+
+def test_truncated_filing_is_reported_but_not_cached(one_filing):
+    one_filing["content"] = _IXBRL_DOC[:900]
+    with pytest.raises(SegmentsError, match="不完整") as e:
+        fs._parse_filing_cached(None, 1, "0-0-1")
+    assert e.value.retry
+    one_filing["content"] = _IXBRL_DOC          # 下一次下全了就好
+    assert fs._parse_filing_cached(None, 1, "0-0-1")["periods"]
+    assert fs._parse_filing_cached(None, 1, "0-0-1")["periods"] and one_filing["calls"] == 2
+
+
+def test_nothing_readable_because_of_truncated_files_is_transient(monkeypatch):
+    monkeypatch.setattr(fs, "_list_filings", lambda c, k, cut: [
+        {"acc": "a1", "filed": "2026-08-26", "report": "2026-07-26"}])
+    monkeypatch.setattr(fs, "_sweep_stale_cache", lambda: None)
+    monkeypatch.setattr(fs, "_collect_versions", lambda c, k, p: (
+        {}, {}, {}, [("a1", "XBRL 文件不完整，读不了", True)], {}))
+    with pytest.raises(SegmentsError) as e:
+        fs.build_segments("XXXX", "t@e.st", cik=1)
+    assert e.value.transient

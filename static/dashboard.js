@@ -37,14 +37,16 @@ $("freqSeg").addEventListener("click", (e) => {
   if (e.target.dataset.v) {
     state.autoAnnual = null;
     setFreq(e.target.dataset.v);
-    if ($("ticker").value.trim()) load();
+    reload();
   }
 });
-$("years").addEventListener("change", () => { if ($("ticker").value.trim()) load(); });
-$("go").addEventListener("click", load);
+// 只换口径 / 年数 / 对比票时，内部人、增发、概况三张卡的内容不变，不重取
+function reload() { if ($("ticker").value.trim()) load({ keepCards: true }); }
+$("years").addEventListener("change", reload);
+$("go").addEventListener("click", () => load());
 $("ticker").addEventListener("keydown", (e) => { if (e.key === "Enter") load(); });
 $("compare").addEventListener("keydown", (e) => { if (e.key === "Enter") load(); });
-$("compare").addEventListener("change", () => { if ($("ticker").value.trim()) load(); });
+$("compare").addEventListener("change", reload);
 
 function setStatus(cls, msg, title) {
   const el = $("status");
@@ -91,10 +93,19 @@ function fmtUSD(v) {
   return (v / 1e6).toFixed(0) + "M";
 }
 const fmtPct = (v) => v == null ? "—" : (v * 100).toFixed(1) + "%";
-// 同比：季度用 i-4 避开季节性，年度用 i-1
-const yoy = (arr, i, step) =>
-  arr && arr[i] != null && arr[i - step] != null && arr[i - step] > 0
-    ? arr[i] / arr[i - step] - 1 : null;  // 负基数（去年亏损）不算同比
+// 同比：按期末日期找一年前（±20 天，容得下 52/53 周）的那一期，不按位置往前数——中间缺一季时
+// 往前数四格会数到五个季度前。找不到就不给；负基数（去年亏损）也不算同比
+const DAY = 864e5;
+function yoy(arr, i, periods) {
+  if (!arr || arr[i] == null) return null;
+  const t = Date.parse(periods[i].end) - 365 * DAY;
+  let best = -1, gap = 20 * DAY + 1;
+  periods.forEach((p, j) => {
+    const g = Math.abs(Date.parse(p.end) - t);
+    if (g < gap && !p.placeholder) { best = j; gap = g; }
+  });
+  return best >= 0 && arr[best] > 0 ? arr[i] / arr[best] - 1 : null;
+}
 // 对比票按日历季对齐：NVDA(1月年结) vs AAPL(9月年结) 的期末就近匹配
 function alignCompare(mainPeriods, cmpPeriods, cmpArr, winDays) {
   const cmpDates = cmpPeriods.map(p => new Date(p.end).getTime());
@@ -256,14 +267,13 @@ function renderIncome(d, labels) {
   const inc = d.income, m = inc.margins;
   const opt = baseOpt();
   opt.axisPointer = { link: [{ xAxisIndex: "all" }] };
-  const step = d.freq === "quarterly" ? 4 : 1;
   const seriesData = { "营收": inc.revenue, "营业成本": inc.cogs,
                        "运营费用": inc.opex, "净利润": inc.net_income };
   opt.tooltip.formatter = (ps) => {
     let html = `<b>${ps[0].axisValue}</b>`;
     for (const p of ps) {
       const pct = p.axisIndex === 1 || p.seriesName.includes("率") || p.seriesName.includes("YoY");
-      const g = yoy(seriesData[p.seriesName], p.dataIndex, step);
+      const g = yoy(seriesData[p.seriesName], p.dataIndex, d.periods);
       html += `<br>${p.marker} ${p.seriesName}: ${pct ? fmtPct(p.value) : fmtUSD(p.value)}${fmtYoY(g)}`;
     }
     // 一次性/市值波动项污染净利 ≥20% 的期，hover 直接给明细
@@ -338,7 +348,7 @@ function renderIncome(d, labels) {
       itemStyle: { color: C.s8 }, symbol: "circle", symbolSize: 4 },
     // 营收 YoY 线默认藏在图例里（点图例开），财报前第一问是增速拐点
     { name: "营收 YoY%", type: "line",
-      data: inc.revenue.map((_, i) => yoy(inc.revenue, i, step)),
+      data: inc.revenue.map((_, i) => yoy(inc.revenue, i, d.periods)),
       xAxisIndex: 1, yAxisIndex: 1, connectNulls: false,
       lineStyle: { width: 2, color: C.s1 }, itemStyle: { color: C.s1 },
       symbol: "circle", symbolSize: 4 },
@@ -359,7 +369,7 @@ function renderIncome(d, labels) {
     });
     const cm = cd.income.margins;
     const cmpYoY = cd.income.revenue.map((_, i) =>
-      yoy(cd.income.revenue, i, cd.freq === "quarterly" ? 4 : 1));
+      yoy(cd.income.revenue, i, cd.periods));
     const cmpSeries = [
       cmpLine("毛利率", cm.gross, C.s5),
       cmpLine("营业利润率", cm.operating, C.s6),
@@ -382,14 +392,13 @@ function renderEps(d, labels) {
     return;
   }
   card.style.display = "block";
-  const step = d.freq === "quarterly" ? 4 : 1;
   const opt = baseOpt();
   opt.axisPointer = { link: [{ xAxisIndex: "all" }] };
   opt.tooltip.formatter = (ps) => {
     let html = `<b>${ps[0].axisValue}</b>`;
     for (const p of ps) {
       if (p.seriesName === "稀释 EPS") {
-        const g = yoy(inc.eps_diluted, p.dataIndex, step);
+        const g = yoy(inc.eps_diluted, p.dataIndex, d.periods);
         html += `<br>${p.marker} 稀释 EPS: ${p.value == null ? "—" : "$" + p.value.toFixed(2)}${fmtYoY(g)}`;
         // ADR：XBRL 是每普通股，补一个每 ADS 的折算，好和 Yahoo / 券商对数
         if (p.value != null && d.adr_ratio && d.adr_ratio !== 1)
@@ -514,7 +523,9 @@ function wfItems(d, i) {
   }
   if (tax != null) push("所得税", -tax);
   const drift = ni - run;
-  if (Math.abs(drift) > Math.abs(rev) * 0.001) push("其他(税后)", drift);
+  // 没有税前利润这个小计时，营业外损益也在这一段里
+  if (Math.abs(drift) > Math.abs(rev) * 0.001)
+    push(pretax != null ? "其他(税后)" : op != null ? "其他(营业外+税后)" : "其他费用及营业外", drift);
   items.push({ name: "净利润", val: ni, total: true });
   return items;
 }
@@ -631,7 +642,17 @@ function renderWaterfall(d, i) {
 const SEG_COLORS = [C.s1, C.s2, C.s3, C.s4, C.s5, C.s6, C.s7];
 const OTHER_COLOR = "#7a7b88";
 
+// 98%–102% 之间多给一位小数，免得写成「100%」
+const pctOf = (r) => (r * 100).toFixed(Math.abs(r - 1) < 0.02 ? 1 : 0) + "%";
+
+function segWarn(axis) {
+  const parts = [state.segData && state.segData.warning, axis && axis.note].filter(Boolean);
+  $("segWarn").textContent = parts.length ? "⚠ " + parts.join("；") : "";
+  $("segWarn").style.display = parts.length ? "" : "none";
+}
+
 function renderSegments(axis) {
+  segWarn(axis);
   const el = $("cSegments");
   if (state.charts.cSegments) { state.charts.cSegments.dispose(); delete state.charts.cSegments; }
   el.innerHTML = "";
@@ -648,7 +669,6 @@ function renderSegments(axis) {
   const toPct = (arr) => arr.map((v, i) =>
     v != null && rowSum[i] ? v / rowSum[i] : null);
   const opt = baseOpt();
-  const step = (state.data && state.data.freq === "annual") ? 1 : 4;
   const rawByName = {};
   axis.members.forEach((m, j) => { rawByName[m.label] = axis.series[j]; });
   if (axis.other) rawByName["其他"] = axis.other;
@@ -665,10 +685,12 @@ function renderSegments(axis) {
       // 成员名源自申报文件（第三方数据），拼 HTML 前必须转义
       const raw = rawByName[p.seriesName] ? rawByName[p.seriesName][i] : null;
       const share = raw != null && rowSum[i] ? ` · 占 ${(raw / rowSum[i] * 100).toFixed(1)}%` : "";
-      const g = yoy(rawByName[p.seriesName], i, step);
+      const g = yoy(rawByName[p.seriesName], i, axis.periods);
       html += `<br>${p.marker} ${esc(p.seriesName)}: ${fmtUSD(raw)}${share}${fmtYoY(g)}`;
     }
-    if (axis.reconciled[i] === false) html += `<br>⚠ 该期分部与合并总额未对账`;
+    // 分母是图上各项的合计，不是总营收；两者对不上时说清楚差多少
+    if (axis.reconciled[i] === false && axis.total[i] && rowSum[i])
+      html += `<br>⚠ 各项合计是总营收的 ${pctOf(rowSum[i] / axis.total[i])}`;
     return html;
   };
   // 图例一键隔离：点亮目标后按「反选」即单看一个分部
@@ -752,11 +774,8 @@ async function loadSegments(ticker, freq, years) {
     const d = await res.json();
     if (seq !== state.segSeq) return;
     state.segData = d;
-    // 服务端逐份跳过了缺 instance 的申报：如实展示，别让缺柱看起来像没披露
-    if (d.warning) {
-      $("segWarn").textContent = "⚠ " + d.warning;
-      $("segWarn").style.display = "";
-    }
+    // 有申报没读到、分项合计和总营收对不上：如实展示，别让缺柱看起来像没披露
+    segWarn(null);
     if (d.axes.length) {
       // 记住用户上次选的轴；没有同名轴再回默认（业务线>经营分部>地区）
       const pick = d.axes.find(x => x.key === state.segAxis) || d.axes[0];
@@ -894,7 +913,8 @@ function renderTickerCard(d) {
       parts.push(tEl("span", `${o.qty < 0 ? "卖" : "买"} ${o.expiry} ${o.strike}${o.right} ×${Math.abs(o.qty)}`, "tev"));
     }
     if (!parts.length) parts.push("没有持仓");
-    box.appendChild(tRow("持仓", parts, `两户合计，快照 ${hd.asof}`));
+    box.appendChild(tRow("持仓", parts, `两户合计，报表日期 ${hd.asof || "未知"}`
+      + (hd.newer ? `（较旧的一户；另一户到 ${hd.newer}）` : "")));
   } else {
     box.appendChild(tRow("持仓", ["没有（未配置持仓快照目录 IBKR_DIR）"]));
   }
@@ -956,6 +976,7 @@ async function loadTickerCard(ticker) {
     renderTickerCard(d);
   } catch (e) {
     if (seq !== state.cardSeq) return;
+    state.cardsFor = null;
     box.textContent = "概况卡加载失败：" + e.message;
     box.style.display = "";
   }
@@ -978,6 +999,7 @@ async function loadOffering(ticker) {
     renderOffering(d);
   } catch (e) {
     if (seq !== state.offSeq) return;
+    state.cardsFor = null;
     box.textContent = "定价增发信息加载失败：" + e.message;
     box.style.display = "";
   }
@@ -993,11 +1015,11 @@ function fmtUsdCn(v) {
   return v >= 1e8 ? `$${(v / 1e8).toFixed(2).replace(/\.?0+$/, "")} 亿` : `$${Math.round(v / 1e4).toLocaleString()} 万`;
 }
 
-// ATM 额度：只数新开的（修订、续展都不算一次），悬停列出全部。
+// ATM 额度：只数新开的（修订、续展都不算一次；只有这两种时也要说），悬停列出全部。
 // 申报日收盘只是参考价——ATM 按市价陆续卖出，成交价看定期报告（atm_sales）
 function atmSummary(list) {
+  if (!list.length) return null;
   const fresh = list.filter(a => !a.amendment && !a.rollover);
-  if (!fresh.length) return null;
   const size = (a) => a.usd ? `上限 ${fmtUsdCn(a.usd)}` : a.shares ? `上限 ${fmtSharesCn(a.shares)}` : "额度未注明";
   const ref = (a) => a.close == null ? "" : a.close_src === "封面"
     ? `，封面前收盘 ${a.close_date.slice(5)} $${Number(a.close).toFixed(2)}`
@@ -1008,10 +1030,18 @@ function atmSummary(list) {
     : a.rollover ? `旧额度续展（${size(a)}）${ref(a)}`
     : `${size(a)}${sold[a.date] ? `，后实卖 ${fmtUsdCn(sold[a.date])}` : ""}${ref(a)}`;
   const nRoll = list.filter(a => a.rollover).length;
+  const title = list.map(a => `${a.date}  ${line(a)}`).join("\n");
+  if (!fresh.length) {
+    const roll = list.filter(a => a.rollover && !a.amendment).length;
+    const kinds = [[roll, "旧额度续展"], [list.length - roll, "修订"]]
+      .filter(([n]) => n).map(([n, what]) => `${n} 次${what}`).join("、");
+    return { fresh: false, title, url: list[0].url,
+             text: `没有新开 ATM 额度，有 ${kinds}，最近一次 ${list[0].date}` };
+  }
   const last = fresh[0];
   return {
+    fresh: true, title,
     text: `${fresh.length} 次 ATM 额度${nRoll ? `（另 ${nRoll} 次旧额度续展）` : ""}，最近新额度 ${last.date} ${size(last)}`,
-    title: list.map(a => `${a.date}  ${line(a)}`).join("\n"),
     url: last.url,
   };
 }
@@ -1020,7 +1050,8 @@ function atmSummary(list) {
 function saleWhat(e) {
   return e.kind === "collar"
     ? `领口远期 ${fmtSharesCn(e.shares)}，价格区间 $${e.avg_price.toFixed(2)}${e.avg_high ? "–" + e.avg_high.toFixed(2) : ""}（交割时定）`
-    : `卖出 ${fmtSharesCn(e.shares)}，均价 $${e.avg_price.toFixed(2)}`;
+    : `卖出 ${fmtSharesCn(e.shares)}，均价 $${e.avg_price.toFixed(2)}`
+      + (e.proceeds_kind === "net" ? "（净收入口径，已扣佣金）" : "");
 }
 
 function saleWindow(e) {
@@ -1074,7 +1105,7 @@ function renderOffering(d) {
     box2.className = "offer-sales";
     const head = document.createElement("div");
     head.className = "muted";
-    head.textContent = "ATM 实际成交（按时间；均价 = 毛收入 ÷ 股数）";
+    head.textContent = "ATM 实际成交（按时间；均价取原文，没写的用收入 ÷ 股数）";
     box2.appendChild(head);
     for (const e of sales) {
       const row = document.createElement("div");
@@ -1098,15 +1129,16 @@ function renderOffering(d) {
     }
     box.appendChild(box2);
   };
+  const none = `近 ${d.lookback_years} 年${d.unread ? "读到的招股书里" : ""}没有定价增发`;
   if (!o && atm) {
-    add(`近 ${d.lookback_years} 年没有定价增发；开过 `);
+    add(`${none}；${atm.fresh ? "开过 " : ""}`);
     addAtm("");
     add("ATM 按市价陆续卖出：申报日价格不是成交价，以定期报告为准", "span", "tag");
   } else if (!o) {
-    add(`近 ${d.lookback_years} 年没有定价增发，也没有开 ATM（发债、员工计划不计）`);
+    add(`${none}，也没有开 ATM（发债、员工计划不计）`);
   } else {
     const price = Number(o.price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
-    add("最近定价增发 ");
+    add(d.unread ? `更新的 ${d.unread} 份招股书没读到，读到的最近一次定价增发 ` : "最近定价增发 ");
     add(`${o.date} · $${price}`, "b");
     const parts = [o.date_kind === "定价日" ? null : `（${o.date_kind}）`, o.who_label, fmtSharesCn(o.shares)];
     if (o.discount_pct != null)
@@ -1118,7 +1150,7 @@ function renderOffering(d) {
     a.href = o.url;
     a.target = "_blank";
     a.rel = "noopener";
-    if (atm) addAtm(" · 之后又开过 ");
+    if (atm) addAtm(atm.fresh ? " · 之后又开过 " : " · 之后");
     // 三档：≤30 个交易日（承销商稳定期）提示不托底；≤120 提示仍在跑输窗口；之后只说不是压力/支撑位
     const tag = add(o.stabilizing
       ? `发行后第 ${o.trading_days_since} 个交易日：发行价不托底（前 30 日跌破反而多约 6pp），120 日平均跑输约 9pp`
@@ -1263,7 +1295,7 @@ function renderConcentration(c) {
         tdP.appendChild(sp);
       });
       const latestCell = g.cells.reduce((x, y) => x.end >= y.end ? x : y);
-      const sp = latestCell.annual ? "年度" : latestCell.days <= 100 ? "单季" : "YTD";
+      const sp = latestCell.annual ? "年度" : latestCell.days <= 120 ? "单季" : "YTD";
       tr.insertCell().textContent = `截至 ${latestCell.end}（${sp}）`;
     }
     return tbl;
@@ -1318,8 +1350,10 @@ function renderCashflow(d, labels) {
     // 股东回报与 SBC 相对 FCF 的比例——回购是不是 FCF 付得起、激励有多重
     const i = ps[0].dataIndex;
     const fcf = cf.fcf[i], ret = (cf.buyback[i] || 0) + (cf.dividends[i] || 0);
-    if (fcf && ret) html += `<br><span style="color:${C.muted}">股东回报(回购+分红) ${fmtUSD(ret)} = FCF 的 ${(ret / fcf * 100).toFixed(0)}%</span>`;
-    if (fcf && cf.sbc[i]) html += `<br><span style="color:${C.muted}">SBC = FCF 的 ${(cf.sbc[i] / fcf * 100).toFixed(0)}%</span>`;
+    // FCF 为负时没有「占几成」可言，只说付不起
+    const ofFcf = (v) => fcf > 0 ? ` = FCF 的 ${(v / fcf * 100).toFixed(0)}%` : "，FCF 为负";
+    if (fcf && ret) html += `<br><span style="color:${C.muted}">股东回报(回购+分红) ${fmtUSD(ret)}${ofFcf(ret)}</span>`;
+    if (fcf > 0 && cf.sbc[i]) html += `<br><span style="color:${C.muted}">SBC${ofFcf(cf.sbc[i])}</span>`;
     const flp = (cf.finance_lease_principal || [])[i];
     if ((cf.fcf_less_finance_lease || [])[i] != null && flp != null)
       html += `<br><span style="color:${C.muted}">融资租赁本金 ${fmtUSD(flp)}（筹资活动流出，不在资本开支里）</span>`;
@@ -1418,7 +1452,9 @@ async function loadInsider(ticker) {
     renderInsider(d);
   } catch (e) {
     // 瞬态失败不能说成「没有内部人交易」——那是错误的否定信号
-    if (seq === state.insSeq) insEmpty("内部人数据加载失败：" + e.message);
+    if (seq !== state.insSeq) return;
+    state.cardsFor = null;
+    insEmpty("内部人数据加载失败：" + e.message);
   }
 }
 
@@ -1637,8 +1673,9 @@ $("insYears").addEventListener("click", (e) => {
 });
 
 // ---- 加载与渲染 ----
-async function load() {
-  const ticker = $("ticker").value.trim().toUpperCase();
+// ticker：不看输入框、指定要哪只（自动切到年度重取时用，免得取到用户正打到一半的代码）；
+// keepCards：同一只票只换了口径，内部人 / 增发 / 概况三张卡不重取
+async function load({ ticker = $("ticker").value.trim().toUpperCase(), keepCards = false } = {}) {
   if (!ticker) return setStatus("err", "请输入股票代码");
   // 「自动切到年度」只为那一只票：换成别的票时还原成季度（自动切换只会从季度切出来）
   if (state.autoAnnual && state.autoAnnual.ticker !== ticker) {
@@ -1671,7 +1708,7 @@ async function load() {
       if (body.code === "annual_only" && freq === "quarterly") {
         state.autoAnnual = { ticker, why: body.detail || "SEC 只有年度数据" };
         setFreq("annual");
-        await load();
+        await load({ ticker, keepCards });
         return;
       }
       throw new Error(body.detail || `请求失败（HTTP ${res.status}）`);
@@ -1711,9 +1748,12 @@ async function load() {
       if (state.charts[id]) state.charts[id].group = "sync";
     echarts.connect("sync");
     loadSegments(d.ticker, freq, years);  // 独立异步，不阻塞主图状态
-    loadInsider(d.ticker);                // 同上；不随季度/年度与年数切换
-    loadOffering(d.ticker);               // 同上：一行增发信息，失败只影响这一行
-    loadTickerCard(d.ticker);             // 同上：顶部概况卡，只读本机文件
+    if (!keepCards || state.cardsFor !== d.ticker) {   // 这三张不随季度/年度与年数变
+      state.cardsFor = d.ticker;
+      loadInsider(d.ticker);              // 失败各自显示，不影响别的卡
+      loadOffering(d.ticker);             // 一行增发信息
+      loadTickerCard(d.ticker);           // 顶部概况卡，只读本机文件
+    }
     // 瀑布图期数下拉：默认最新一期
     const sel = $("wfPeriod");
     sel.innerHTML = "";
@@ -1755,10 +1795,10 @@ async function load() {
     const stTitle = [fx && fx.title, sup && `SEC 的 companyfacts 接口没有收录 ${sup.filed} 交的 ` +
       `${sup.form}（期末 ${sup.report_date}），这一年的数字直接取自该申报自带的 XBRL，` +
       "口径与 SEC 收录后一致"].filter(Boolean).join("\n");
+    // 口径提醒放进 baseStatus：对比票的提示接在它后面，不能把它顶掉
     const baseStatus = `${d.periods.length} 期 · ${freq === "quarterly" ? "季度" : "年度"}` +
-      `${auto}${opDerived}${fxText}`;
-    if (d.warning) setStatus("err", `${d.periods.length} 期 · ⚠ ${d.warning}${fxText}`, stTitle);
-    else setStatus("ok", baseStatus, stTitle);
+      `${d.warning ? ` · ⚠ ${d.warning}` : ""}${auto}${opDerived}${fxText}`;
+    setStatus(d.warning ? "err" : "ok", baseStatus, stTitle);
     // 对比票异步落地：主图先出，虚线后叠；失败提示写进最终状态不被覆盖
     cmpP.then((cmpD) => {
       if (seq !== state.seq) return;
@@ -1819,11 +1859,12 @@ function csvInsider() {
   const d = state.insData;
   if (!d) return null;
   const L = [["交易日", "申报日", "申报人", "身份", "类型", "交易代码", "股数", "价格",
-              "金额", "交易后持有", "间接持有", "修正申报", "迟报工作日", "原文"]];
+              "金额", "交易后持有", "间接持有", "修正申报", "迟报工作日", "证券", "原文"]];
   for (const r of d.rows)
     L.push([r.date, r.filed, r.owner, r.role, (INS_KIND[r.kind] || INS_KIND.other).label,
             r.code, r.shares, r.price, r.value, r.after, r.indirect ? (r.nature || "是") : "",
-            r.form === "4/A" ? "是" : "", r.late_days || "", r.url]);
+            r.form === "4/A" ? "是" : "", r.late_days || "",
+            (r.security || "") + (nonAdrRow(r) ? "（股数与价格不是 ADR 口径）" : ""), r.url]);
   return L;
 }
 document.addEventListener("click", async (e) => {

@@ -104,7 +104,7 @@ def _prices(ticker: str, since: str) -> list[list]:
     """日收盘 [[date, close], ...]; 取不到返回 [] (卡片照出, 只是不画点)。"""
     import yfinance as yf
     start = (date.fromisoformat(since) - timedelta(days=7)).isoformat()
-    hist = yf.Ticker(ticker).history(start=start, auto_adjust=False, timeout=15)
+    hist = yf.Ticker(ticker.replace(".", "-")).history(start=start, auto_adjust=False, timeout=15)
     if hist.empty:
         return []
     close = hist["Close"].dropna()
@@ -135,7 +135,7 @@ async def _load(ticker: str, years: int, email: str) -> dict:
         if not px:
             warnings.append("取不到股价，图上不画买卖点（表格照常）")
         if ins["missing"]:
-            warnings.append(f"有 {ins['missing']} 份申报本次没拉到，数据不完整，稍后刷新可补齐")
+            warnings.append(f"有 {ins['missing']} 份申报本次没拉到，数据不完整，过一两分钟刷新可补齐")
         rows = ins["rows"]
         for r in rows:
             r["url"] = filing_url(info["cik"], r["acc"])
@@ -143,10 +143,10 @@ async def _load(ticker: str, years: int, email: str) -> dict:
                 "since": ins["since"], "years": years, "prices": px,
                 "rows": rows, "markers": markers(rows, px),
                 "summary": summarize(rows),
-                "warning": "；".join(warnings) or None}
+                "partial": bool(warnings), "warning": "；".join(warnings) or None}
 
     return await get_or_fetch(_cache, _locks, f"{ticker}:{years}",
-                              INS_TTL, CACHE_MAX, fetch)
+                              INS_TTL, CACHE_MAX, fetch, partial=lambda d: d["partial"])
 
 
 @router.get("/api/insider/{ticker}")
