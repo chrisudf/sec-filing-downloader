@@ -285,7 +285,8 @@ def _find_number(digits: str, quote: str) -> list[tuple[str, str]]:
 
 # 「net loss of $1.23」「loss per diluted share was $0.45」：说亏损的词后面直接跟着这个数。
 # 「net income (loss) per share of $1.23」不算——那是两可的行名，数字自己带不带括号才算数
-_LOSS_BEFORE = re.compile(r"\bloss(?:es)?(?: [a-z-]+){0,6}? (?:of|was|were|totaled|to)"
+# 中间换了主语的（losses net income was $1.23）也不算
+_LOSS_BEFORE = re.compile(r"\bloss(?:es)?(?: (?!income|earnings|profit|eps\b)[a-z-]+){0,6}? (?:of|was|were|totaled|to)"
                           r"(?: approximately| about)? ?[$€£¥]? ?$")
 
 
@@ -297,11 +298,12 @@ def _negative_in_quote(digits: str, quote: str, *, percent: bool, words: bool) -
 
     def negative(before: str, after: str) -> bool:
         head = re.sub(r"[$€£¥ ]+$", "", before)
-        # 正文里「up $1.2 billion (12%)」的括号只是补充说明，表格里的「(12)%」「(12%)」才是负数
-        if head.endswith("(") and re.match(r" ?%? ?\)", after) and (table or not percent):
-            return True
-        # 「$1.10-$1.23」「318-325」的横线是区间，不是负号
-        if head.endswith("-") and not re.search(r"[\w%)] ?-$", head):
+        if head.endswith("(") and re.match(r" ?%? ?\)", after):
+            # 正文里的括号常常只是补充说明：「up $1.2 billion (12%)」「record deliveries (464,000)」。
+            # 表格里的、写成 $(1.23) 的、本来就是利润类的，括号才是负号
+            return table or (not percent and (words or bool(re.search(r"[$€£¥]\($", head))))
+        # 负号紧贴着数字，前面不是另一个数：「- 464,000 辆」的横线是列表符号，「$1.10-$1.23」是区间
+        if re.search(r"(?:^|[^\d%) ] ?|[ (|] ?)-[$€£¥]?$", before) and not re.search(r"[\d%)] ?-[$€£¥]?$", before):
             return True
         return words and bool(_LOSS_BEFORE.search(before))
     return bool(hits) and all(negative(b, a) for b, a in hits)
@@ -636,13 +638,16 @@ def judge(clean: dict, consensus: dict | None) -> dict:
     exp, exp_ya = q.get("rev_avg"), q.get("rev_year_ago")
     # 预期来源已经换季、或者口径不同：本季不能比，它的「下一季」也不是新闻稿说的下一季
     other_period = bool(exp_ya) and rev_ya is not None and not _close(rev_ya, exp_ya, 1)
+    # 单位填错差的是一千倍。去年同期对得上就不是单位的事；外币公司的预期可能是美元，也不能这么猜
+    wrong_unit = (bool(rev) and bool(exp) and not 1 / 300 <= abs(rev / exp) <= 300
+                  and not (exp_ya and _close(rev_ya, exp_ya, 1))
+                  and (clean.get("currency") or "USD").upper() == "USD")
     if rev is not None and exp:
-        if other_period:
+        if wrong_unit:
+            row.update(actual=None, yoy_pct=None)        # 数字本身就是错的，连实际数也不显示
+            out["notes"].append("营收：抽出来的数和预期差了几百倍以上，多半是单位错了，不显示")
+        elif other_period:
             out["notes"].append("营收：新闻稿的去年同期数和预期来源的对不上（期间或口径不同），不比")
-        elif not 0.02 <= rev / exp <= 50:
-            # 差几十倍以上只可能是单位填错：数字本身就是错的，连实际数也不显示
-            row.update(actual=None, yoy_pct=None)
-            out["notes"].append("营收：抽出来的数和预期差了几十倍以上，多半是单位错了，不显示")
         elif not 0.5 <= rev / exp <= 2:
             out["notes"].append("营收：实际数和预期差得离谱，多半是单位或期间错了，不比")
         else:

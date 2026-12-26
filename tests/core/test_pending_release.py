@@ -235,6 +235,15 @@ def test_results_in_the_second_exhibit(monkeypatch):
     assert got == [("10-Q", "2026-07-23"), ("8-K ", "2026-10-21")]
 
 
-def test_missing_exhibit_is_skipped(monkeypatch):
+def test_listed_but_missing_exhibit_is_an_error(monkeypatch):
+    """清单里列着、文件一直 404：不是「没有附件」，不能照旧按上一季跑完。"""
+    with pytest.raises(edgar.EdgarError, match="还取不到"):
+        _pack(monkeypatch, [EARN, Q2], {})
+
+
+def test_8k_without_attachments_is_skipped(monkeypatch):
+    async def none(*a, **k):
+        return []
+    monkeypatch.setattr(edgar, "_8k_exhibits", none)
     got, _ = _pack(monkeypatch, [EARN, Q2], {})
     assert got == [("10-Q", "2026-07-23")]

@@ -591,37 +591,46 @@ async def _fill(rec: dict, consensus: dict | None) -> None:
     """取新闻稿、让模型填表，结果写进 rec。任何失败都落到 status / error，不往外抛。"""
     acc, ticker = rec["accession"], rec["ticker"]
     try:
-        # 取文件不占名额：SEC 忙的时候要等几轮，别把后面的几家也堵住
-        async with edgar._client(edgar.contact_email()) as client:
-            got = await edgar._8k_release(client, rec["cik"], acc, rec["primary"], waits=FETCH_WAITS)
-        if got is None:
-            rec["status"] = "no_exhibit"
-            return
-        rec["urls"]["exhibit"] = got[0]
-        async with _sem[0]:
-            text = await asyncio.to_thread(fx.html_to_text, got[2])
-            rec["text_chars"] = len(text)
-            if len(text) < 500:
-                rec["status"] = "no_text"
-            elif len(text) > fx.MAX_DOC_CHARS:
-                rec["status"] = "too_long"
-            elif not llm.enabled():
-                rec["status"] = "no_llm"
-            else:
-                raw, usage = await llm.fill(
-                    fx.SYSTEM_PROMPT, fx.user_prompt(ticker, rec["company"], rec["filed"], text),
-                    fx.SCHEMA, name="earnings_brief")
-                clean, dropped = fx.verify(raw, text)
-                judged = fx.judge(clean, consensus)
-                if consensus and consensus.get("note"):
-                    judged["notes"].insert(0, consensus["note"])
-                rec.update(status="complete", extraction=clean, dropped=dropped,
-                           judged=judged, usage=usage)
+        for wait in (*FETCH_WAITS, None):
+            try:
+                async with _sem[0]:      # 取文件也占名额：一份几 MB，二十家一起到会撑爆内存
+                    return await _extract(rec, consensus)
+            except edgar.EdgarError as e:
+                if wait is None or isinstance(e, edgar.EdgarBlocked):
+                    raise
+            await asyncio.sleep(wait)    # 等的时候让出名额，别把后面的几家也堵住
     except Exception as e:  # noqa: BLE001 —— 任何失败都落到记录里给管理页看，不能让它悄悄消失
         # LLMError / EdgarError 的文字本来就是写给人看的；别的异常带上类名才知道是哪一步
         why = str(e) if isinstance(e, (llm.LLMError, edgar.EdgarError)) else f"{type(e).__name__}: {e}"
         rec.update(status="failed", error=why[:500])
         log.warning("财报速看 %s %s 处理失败：%s", ticker, acc, rec["error"])
+
+
+async def _extract(rec: dict, consensus: dict | None) -> None:
+    """取一次、抽一次。SEC 那边取不到抛 EdgarError（_fill 隔一会儿再来）。"""
+    async with edgar._client(edgar.contact_email()) as client:
+        got = await edgar._8k_release(client, rec["cik"], rec["accession"], rec["primary"], waits=())
+    if got is None:
+        rec["status"] = "no_exhibit"
+        return
+    rec["urls"]["exhibit"] = got[0]
+    text = await asyncio.to_thread(fx.html_to_text, got[2])
+    rec["text_chars"] = len(text)
+    if len(text) < 500:
+        rec["status"] = "no_text"
+    elif len(text) > fx.MAX_DOC_CHARS:
+        rec["status"] = "too_long"
+    elif not llm.enabled():
+        rec["status"] = "no_llm"
+    else:
+        raw, usage = await llm.fill(
+            fx.SYSTEM_PROMPT, fx.user_prompt(rec["ticker"], rec["company"], rec["filed"], text),
+            fx.SCHEMA, name="earnings_brief")
+        clean, dropped = fx.verify(raw, text)
+        judged = fx.judge(clean, consensus)
+        if consensus and consensus.get("note"):
+            judged["notes"].insert(0, consensus["note"])
+        rec.update(status="complete", extraction=clean, dropped=dropped, judged=judged, usage=usage)
 
 
 _FILING_KEYS = ("accession", "form", "items", "filed", "primary", "accepted_at")

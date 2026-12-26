@@ -361,17 +361,20 @@ async def _8k_release(client: httpx.AsyncClient, cik: int, accession: str, prima
     看前两个附件，取第一个有利润数的：阿波罗的 EX-99.1 只是一封短信，数字在另一个附件里。
     都没有利润数（比如交付量公告）就是第一个。"""
     acc = accession.replace("-", "")
-    first = None
+    first, missing = None, False
     names = await _8k_exhibits(client, cik, accession, primary, waits=waits)
     for ex in names[:2]:
         url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
         resp = await _get_retry(client, url, waits=waits, missing_ok=True)
         if resp is None:
+            missing = True
             continue
         got = (url, ex.rsplit("/", 1)[-1], resp.content)
         if await asyncio.to_thread(_is_results_release, resp.content):
             return got
         first = first or got
+    if missing:          # 有利润数的可能就是没取到的那个
+        raise EdgarError(502, "SEC 的清单里有新闻稿附件，但文件还取不到（404），请稍后重试")
     return first
 
 

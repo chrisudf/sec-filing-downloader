@@ -695,6 +695,16 @@ def test_sec_hiccup_while_fetching_is_retried(earn, monkeypatch):
     monkeypatch.setattr(edgar, "_client",
                         lambda email: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     assert run_one()["status"] == "complete"
+    # 等重试的时候不占名额：别家照常处理
+    order = []
+
+    async def nap(seconds):
+        order.append(me._sem[0]._value)
+    monkeypatch.setattr(me, "FETCH_WAITS", (1, 1, 1))
+    monkeypatch.setattr(me.asyncio, "sleep", nap)
+    state.update(n=0)
+    assert run_one("CCC", "0000000001-26-000078")["status"] == "complete"
+    assert order and set(order) == {me.MAX_PARALLEL}
     # 一直取不到：说「没抽出来」，不说「没找到附件」
     state.update(n=0, down=999)
     rec = run_one("BBB", "0000000001-26-000077")
