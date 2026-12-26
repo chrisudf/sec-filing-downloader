@@ -82,8 +82,10 @@ def waterfall_items(d: dict, i: int) -> list[dict] | None:
         run = op
     if pretax is not None:
         if abs(pretax - run) > floor:
-            # 银行的税前桥接项主体是信贷损失拨备，不是「营业外」
-            push("拨备及其他" if d.get("bank_format") else "营业外损益", pretax - run)
+            # 银行的税前桥接项主体是信贷损失拨备，不是「营业外」；没有营业利润这个小计时，
+            # 没列出来的经营费用也在里面（CVX 的折旧和税费，JNJ 口径不一致而空着的销管）
+            push("拨备及其他" if d.get("bank_format") else "营业外损益" if op is not None
+                 else "其他费用及营业外", pretax - run)
         run = pretax
     if tax is not None:
         push("所得税", -tax)

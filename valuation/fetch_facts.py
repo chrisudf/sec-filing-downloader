@@ -1139,9 +1139,15 @@ def _ttm_item(it: dict, end: str, flow: bool = False) -> dict:
         return {"value": None, "mixed": True,
                 "error": f"口径不一致：{b['filed']} 的申报重述了以前各期{size}，"
                          "窗口里还有旧口径的数，相加没有意义"}
-    last = max(max(q, default=""), max(it["annual"], default=""))
-    return {"value": None,
-            "error": f"口径滞后：最新期 {last}" if last else "无季度亦无年度数据"}
+    return {"value": None, "error": _gap_error(max(max(q, default=""), max(it["annual"], default="")), end)}
+
+
+def _gap_error(last: str, end: str) -> str:
+    """这个科目为什么凑不出截至 end 的十二个月：真落后才说滞后；最新一期就在 end 的是中间缺季，
+    或者刚上市、还没报满四季。"""
+    if not last:
+        return "无季度亦无年度数据"
+    return f"口径滞后：最新期 {last}" if last < end else "最近四季凑不齐（中间缺季，或申报还不满一年）"
 
 
 def _ttm_table(items: dict, core, others=()) -> dict:
@@ -1180,26 +1186,16 @@ def _ttm_table(items: dict, core, others=()) -> dict:
             out[name] = {"value": it["annual"][end]["val"], "end": end, "fiscal": True,
                          "caveat": True, "note": f"= FY({end})（{why}）"}
         else:
-            last = newest(name)
-            out[name] = {"value": None, "error": f"口径滞后：最新期 {last}" if last
-                         else "无季度亦无年度数据"}
+            out[name] = {"value": None, "error": _gap_error(newest(name), end)}
     _flag_odd_totals(out)
     return out
 
 
 def _flag_odd_totals(ttm: dict) -> None:
-    """取错标签时最便宜的兜底：营收合计是负数就不出；净利比营收还大的照出、注明 —— 有真的
-    （DD、JNJ 的剥离收益，MSTR 的比特币重估），也有营收只取到一部分的（MTB 曾把手续费
-    收入当成总营收，净利率 176%）。原地改写。"""
-    rev, ni = (ttm.get(k) or {} for k in ("revenue", "net_income"))
-    if rev.get("value") is None:
-        return
-    if rev["value"] < 0:
+    """营收合计是负数就不出：多半取错了标签。原地改写。净利比营收还大的照出，由 sanity_notes 提醒。"""
+    rev = ttm.get("revenue") or {}
+    if (rev.get("value") or 0) < 0:
         ttm["revenue"] = {"value": None, "error": f"合计是负数（{rev['value'] / 1e6:,.0f}M），多半取错了标签"}
-    elif ni.get("value") is not None and ni["value"] > rev["value"]:
-        rev["caveat"] = True
-        rev["note"] = "；".join(filter(None, [rev.get("note"), "净利比营收还大，通常是投资或剥离收益，"
-                                              "也可能是营收没取全，用之前先对原文"]))
 
 
 # --------------------------------------------------------------------------
@@ -1470,7 +1466,7 @@ def sanity_notes(out: dict) -> list[str]:
     rev, ni = val.get("revenue"), val.get("net_income")
     if rev and ni and ni > rev > 0:
         notes.append(f"TTM 净利（{ni / 1e6:,.0f}M）大于营收（{rev / 1e6:,.0f}M），"
-                     "营收可能取错了科目，用之前先对原文")
+                     "通常是投资或剥离收益，也可能是营收没取全，用之前先对原文")
     for suffix, label, n in (("quarterly", "季度", 12), ("annual", "年度", 5)):
         bad = [k for k, v in list((out.get("revenue_" + suffix) or {}).items())[-n:] if v < 0]
         if bad:

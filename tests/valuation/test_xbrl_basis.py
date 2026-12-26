@@ -388,19 +388,27 @@ def test_band_skips_a_window_with_mixed_bases(band):
     assert band("HON", "rps")["ttm_period"] == "2026-06-30"
 
 
-def test_ttm_flags_impossible_totals():
-    """营收合计是负数不出数；净利比营收还大的照出、注明；正常的一个字都不加。"""
-    def run(rev, ni):
-        ttm = {"revenue": {"value": rev, "end": "2026-09-30"},
-               "net_income": {"value": ni, "end": "2026-09-30"}}
+def test_negative_revenue_total_is_refused():
+    def run(rev):
+        ttm = {"revenue": {"value": rev, "end": "2026-09-30"}, "net_income": {"value": 1e6}}
         ff._flag_odd_totals(ttm)
         return ttm["revenue"]
-    assert run(100e6, 20e6) == {"value": 100e6, "end": "2026-09-30"}
-    assert run(0, -5e6)["value"] == 0                                     # 还没有收入的公司
-    odd = run(1718e6, 3016e6)                                             # MTB 修之前的样子
-    assert odd["value"] == 1718e6 and odd["caveat"] and "净利比营收还大" in odd["note"]
-    bad = run(-2556e6, 100e6)
+    assert run(100e6) == {"value": 100e6, "end": "2026-09-30"}
+    assert run(0)["value"] == 0 and run(None)["value"] is None            # 还没有收入的公司照出
+    bad = run(-2556e6)
     assert bad["value"] is None and "负数" in bad["error"]
-    ttm = {"revenue": {"value": None, "error": "x"}, "net_income": {"value": 1.0}}
-    ff._flag_odd_totals(ttm)
-    assert ttm["revenue"] == {"value": None, "error": "x"}
+
+
+def test_ttm_gap_says_stale_only_when_it_is():
+    """刚上市只有三季、或中间缺一季时，最新期就是今天这一期，不能说「滞后」。"""
+    def item(*ends):
+        return {"quarterly": {e: {"val": 1e8, "filed": "2026-11-01"} for e in ends},
+                "annual": {}, "ytd": {}, "breaks": []}
+    q = ("2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30")
+    core = ("revenue", "op_income", "net_income")
+    new = ff._ttm_table({n: item(*q[1:]) for n in core}, core)
+    assert all("凑不齐" in new[n]["error"] for n in core)
+    t = ff._ttm_table({"revenue": item(*q), "op_income": item(q[0], *q[2:]),
+                       "net_income": item(*q[:3])}, core)
+    assert "凑不齐" in t["op_income"]["error"]
+    assert t["net_income"]["error"] == "口径滞后：最新期 2026-06-30"

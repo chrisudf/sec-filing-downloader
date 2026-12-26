@@ -506,9 +506,10 @@ function wfItems(d, i) {
   }
   if (pretax != null) {
     const nonop = pretax - run;
-    // 银行的税前桥接项主体是信贷损失拨备，不是「营业外」
+    // 银行的税前桥接项主体是信贷损失拨备，不是「营业外」；没有营业利润这个小计时，
+    // 没列出来的经营费用也在里面（CVX 的折旧和税费，JNJ 口径不一致而空着的销管）
     if (Math.abs(nonop) > Math.abs(rev) * 0.001)
-      push(d.bank_format ? "拨备及其他" : "营业外损益", nonop);
+      push(d.bank_format ? "拨备及其他" : op != null ? "营业外损益" : "其他费用及营业外", nonop);
     run = pretax;
   }
   if (tax != null) push("所得税", -tax);
