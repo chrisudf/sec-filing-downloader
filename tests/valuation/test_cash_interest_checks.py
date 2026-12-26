@@ -1,0 +1,109 @@
+# -*- coding: utf-8 -*-
+"""判断层给的净现金、其他收益，对着资产负债表和净利息核一遍。数字都是真实财报里的。"""
+import pytest
+
+from tests.valuation.test_valuation_guards import _NS
+from valuation.fetch_facts import assemble_series
+
+ceiling, net_interest, crosscheck = (_NS[k] for k in (
+    "net_cash_ceiling_check", "net_interest_check", "other_income_crosscheck"))
+END = "2026-10-25"
+QS = ("2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30")
+
+
+def _bs(end=END, latest=None, **musd):
+    return {"data_latest": latest or end} | {k + "_instant": {end: v * 1e6} for k, v in musd.items()}
+
+
+NVDA = dict(cash=29_089, debt_securities_st=24_423, equity_securities_st=44_219, lt_debt=32_371,
+            afs_securities_total=36_200)
+
+
+def test_cash_equivalents_counted_twice():
+    """DeepSeek Flash 把附注的可供出售总额 36,200 加在现金上，里面 11,777 是现金等价物。"""
+    (lv, msg), = ceiling(77_137, _bs(**NVDA), [])
+    assert lv == "yellow" and "多 11,777M" in msg and "算两遍" in msg
+
+
+@pytest.mark.parametrize("nc", [16_203, 21_141, 65_360, 68_000])
+def test_other_ways_to_count_net_cash_pass(nc):
+    """不算上市股权、再扣应付收购款、算满股权、差一点点，都不该响。"""
+    assert ceiling(nc, _bs(**NVDA), []) == []
+
+
+def test_a_reported_total_already_contains_the_equity_line():
+    f = _bs(cash=10_000, st_securities=50_000, equity_securities_st=20_000)
+    assert ceiling(60_000, f, []) == []
+    (_, msg), = ceiling(80_000, f, [])
+    assert "多 20,000M" in msg
+
+
+def test_only_events_already_counted_raise_the_ceiling():
+    f = _bs(cash=11_222, st_securities=71_227, lt_debt=80_922)
+    ev = {"net_cash_impact_musd": 12_500, "reflected_in_net_cash": True}
+    assert ceiling(11_280, f, [ev]) == []
+    for events in ([], None, [{**ev, "reflected_in_net_cash": False}], [{**ev, "net_cash_impact_musd": True}], ["x"]):
+        assert ceiling(11_280, f, events)
+
+
+@pytest.mark.parametrize("facts", [
+    None, {}, _bs(cash=100), _bs(latest="2026-12-31", cash=100, st_securities=100),
+    {**_bs(cash=100), "st_securities_instant": {"2020-01-26": 1e9}}])
+def test_no_comparison_without_a_matching_balance_sheet(facts):
+    """证券没标、停在旧期，或余额比最新数据旧：上限会偏低，不能拿来报警。"""
+    assert ceiling(9_000, facts, []) == []
+
+
+def _oi(ii, ie, other):
+    return {"data_latest": QS[-1]} | {k + "_quarterly": {q: v * 1e6 / 4 for q in QS} for k, v in (
+        ("interest_income", ii), ("interest_expense_nonop", ie), ("other_nonop", other))}
+
+
+def test_wrong_net_interest_hides_behind_one_off_gains():
+    """MSFT：原始合计 9,773M，给 3,000M 看着保守，净利息其实是 −154M。"""
+    args = (_oi(3_069, 3_223, 9_927), 3_000, 20.78, 7_446)
+    assert crosscheck(*args) == []
+    (lv, msg), = net_interest(*args)
+    assert lv == "yellow" and "-154M" in msg and "+3,154M" in msg
+
+
+@pytest.mark.parametrize("oi", [-1_000, -400, 100, 250])
+def test_reasonable_other_income_passes(oi):
+    assert net_interest(_oi(3_069, 3_223, 9_927), oi, 20.4, 7_446) == []
+
+
+@pytest.mark.parametrize("facts, eps, shares", [
+    ({}, 20, 7_446), (_oi(3_069, 3_223, 0), None, 7_446), (_oi(3_069, 3_223, 0), 0.0, 7_446),
+    (_oi(3_069, 3_223, 0), 20, 0)])
+def test_net_interest_needs_data_and_a_denominator(facts, eps, shares):
+    assert net_interest(facts, 90_000, eps, shares) == []
+
+
+def test_the_two_other_income_checks_are_combined():
+    warn = _NS["other_income_warnings"]
+    big = _oi(4_747, 4_484, 69_536)
+    assert len(warn(big, -2_000, 8.58, 11_000)) == 1                    # 差额那句已经列了利息收支
+    no_other = {k: v for k, v in _oi(3_069, 3_223, 0).items() if not k.startswith("other_nonop")}
+    assert [("无法与财报对照" in m, "净利息" in m) for _, m in warn(no_other, 3_000, 20.78, 7_446)] == \
+        [(True, False), (False, True)]
+
+
+def _tag(vals, form="10-Q"):
+    starts = dict(zip(QS, ("2025-10-01", "2026-01-01", "2026-04-01", "2026-07-01")))
+    return {"units": {"USD": [{"start": starts[e], "end": e, "val": v, "filed": "2026-10-30", "form": form,
+                               "fp": "Q3", "fy": 2026} for e, v in vals.items()]}}
+
+
+@pytest.mark.parametrize("tag", ["InvestmentIncomeNet", "InterestIncomeOther"])
+def test_interest_income_falls_back_only_where_missing(tag):
+    """MSFT、GOOG 用别的标签；主标签有的期一律不动。"""
+    facts = {tag: _tag({QS[2]: 755, QS[3]: 744})}
+    assert assemble_series(facts, "interest_income")[1] == {QS[2]: 755, QS[3]: 744}
+    facts["InvestmentIncomeInterest"] = _tag({QS[3]: 700})
+    assert assemble_series(facts, "interest_income")[1] == {QS[2]: 755, QS[3]: 700}
+
+
+def test_interest_and_dividends_wins_over_investment_income():
+    """V 两个都标：721 含投资损益，573 才是利息加股息。"""
+    facts = {"InvestmentIncomeNet": _tag({QS[3]: 721}), "InvestmentIncomeInterestAndDividend": _tag({QS[3]: 573})}
+    assert assemble_series(facts, "interest_income")[1] == {QS[3]: 573}

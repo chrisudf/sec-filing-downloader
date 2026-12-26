@@ -93,7 +93,13 @@ SPEC = {
     # Q2'26 单季 +99B 把净利率推到 94%——必须单独拆出来标示
     "equity_inv_gain": _item(["EquitySecuritiesFvNiGainLoss",
                               "GainLossOnInvestments"], note=True),
-    "interest_income": _item(["InvestmentIncomeInterest"], note=True),
+    # 三个回退标签只补缺：GOOG 标 InterestIncomeOther，MSFT 的「Interest and dividends income」
+    # 标 InvestmentIncomeNet。之前整列为空，判断层把 MSFT 的净利息猜成 +3,000M（TTM 实际 −154M）。
+    # InvestmentIncomeNet 可能含投资损益（V 是 721M，利息加股息只有 573M），所以排最后。
+    # COST 的 InterestAndOtherIncome 混着汇兑等其他收益，不收
+    "interest_income": _item(["InvestmentIncomeInterest"], note=True,
+                             fill=["InterestIncomeOther", "InvestmentIncomeInterestAndDividend",
+                                   "InvestmentIncomeNet"]),
     "interest_expense_nonop": _item(["InterestExpense",
                                      "InterestExpenseNonoperating"], note=True),
     "fx_gain": _item(["ForeignCurrencyTransactionGainLossBeforeTax"], note=True),

@@ -1641,3 +1641,24 @@ XBRL 里最后一个股数，那是 2015 年的。HOOD 的最后一个股数是 
 - **两个数要一起用，先确认说的是同一段时间**。窗口往前走了，基准也得跟着走。
 
 已固化为：tests/core/test_pick_6k.py、tests/valuation/test_pipeline.py、test_judgment_scale.py、test_extract_sections.py。
+
+## 2026-12-27 · 核对没报错，是因为没拿到数
+
+**现象**：线上用 DeepSeek Flash 跑，两处填错都没有拦住。MSFT 的 other_income 给了 +3,000M，TTM 净利息其实是 −154M；
+NVDA 的净现金多算 11,777M。
+
+**机制**：
+- MSFT 的利息收入标的是 InvestmentIncomeNet，我们只认 InvestmentIncomeInterest，整列是空的。核对每次只说「无法对照」，
+  五份 MSFT 报告都带着这句，没有人去查为什么。
+- 就算有了数，原来的核对也抓不到：它比的是含一次性收益的合计（9,773M），3,000M 看着反而保守。
+- NVDA 附注里的可供出售债券总额含货币基金，和现金一加就算了两遍。净现金原来只查「是不是差着数量级」。
+
+**改了什么**：利息收入加三个只补缺的回退标签；other_income 另外和净利息比一次；净现金和资产负债表撑得起的上限比一次。
+都是黄旗，不改目标价。14 份留档只多出 NVDA 这一处和 AMZN 一条 other_income 提示。
+
+**教训**：
+- **「无法核对」本身就是待办**：同一只票次次都凑不齐数，先去看它用的是哪个标签。
+- **对照物要挑没有噪音的那个**：合计里有几十亿一次性收益时，拿它当参照等于没有参照。
+- **附注的合计和资产负债表的行不能混着加**。
+
+已固化为：tests/valuation/test_cash_interest_checks.py。
