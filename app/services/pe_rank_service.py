@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """Watchlist PE 分位表服务：读 valuation/pe_rank.py 的最近一份结果 + 后台刷新。
 
-GET  /api/pe_rank           -> 最近一份 reports/pe_rank/pe_rank_YYYY-MM-DD.json（没有则 404）
+GET  /api/pe_rank           -> 最近一份 reports/pe_rank/pe_rank_YYYY-MM-DD.json（没有则 404），按现在的票单
+                               取行、排序；computing / missing = 票单里有、表里还没有的（正在现算 / 还没算出来）
+GET  /api/pe_rank/watchlist -> {tickers}：这张表的票单（app/core/pe_watchlist.py）
+PUT  /api/pe_rank/watchlist -> 整份替换票单，马上生效：删掉的行不再给，新加的在后台现算
 GET  /api/pe_rank/status    -> {status: idle|running|done|failed, done, total, current, error, note}
 POST /api/pe_rank/refresh   -> 起一次后台重跑（同一时间只允许一次），返回任务状态
 
@@ -21,8 +24,10 @@ import time
 from pathlib import Path
 
 from fastapi import APIRouter
+from pydantic import BaseModel
 
-from app.core import edgar
+from app.core import edgar, pe_watchlist
+from app.services import pe_ondemand
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "reports" / "pe_rank"
@@ -45,7 +50,7 @@ EXTRA_RESULT = re.compile(r"^pe_rank_extra_\d{4}-\d{2}-\d{2}\.json$")
 
 
 def latest_extra_file(out_dir: Path | None = None) -> Path | None:
-    """手机用户自己加的票的那份（pe_rank.extra_stem）。网页不读它，只有手机接口读。"""
+    """手机用户自己加的票的那份（pe_rank.extra_stem）。手机接口读；网页只从里面找刚加进票单的票。"""
     d = out_dir or OUT_DIR
     files = sorted(p for p in d.glob("pe_rank_extra_*.json") if EXTRA_RESULT.match(p.name))
     return files[-1] if files else None
@@ -117,7 +122,64 @@ async def pe_rank_latest():
     except (OSError, json.JSONDecodeError):
         raise edgar.EdgarError(503, "结果文件读取失败，稍后再试")
     # SPY/QQQ：主表里是「ETF/指数：SEC 没有 EPS」，换成成分股合成的那行（valuation/etf_pe.py）
-    return etf_overlay(table, etf_doc(f.parent), add_missing=True)   # SPY 不在票单里也给出来
+    table = etf_overlay(table, etf_doc(f.parent), add_missing=True)
+    others = [_read(p) for p in (latest_extra_file(f.parent), f.parent / pe_ondemand.ONDEMAND_FILE) if p]
+    table, missing = by_watchlist(table, pe_watchlist.tickers(), others)
+    # 整表正在刷新时不另起一个进程（容器内存有限）；刷完页面会重读，还缺的那时再算
+    if _state.get("status") != "running":
+        pe_ondemand.request(missing)
+    computing = [t for t in missing if pe_ondemand.is_pending(t)]
+    return {**table, "computing": computing, "missing": [t for t in missing if t not in computing]}
+
+
+def _read(p: Path) -> dict | None:
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def by_watchlist(table: dict, names: list[str], others: list[dict | None]) -> tuple[dict, list[str]]:
+    """按票单取行、排序 -> (表, 还没有行的票)。纯函数。
+
+    表是票单改动之前跑的：删掉的票连同脚注一起拿掉；新加的从 others（给手机算的那两份）里找，只认不比
+    这张表旧的 —— 旧几天的 PE 摆在今天的旁边看不出来。others 里靠前的优先。"""
+    asof = table.get("asof") or ""
+    old = {r["ticker"]: r for r in table.get("rows", [])}
+    found: dict[str, dict] = {}
+    for doc in others:
+        for r in (doc or {}).get("rows", []):
+            if (r.get("asof") or doc.get("asof") or "") >= asof:
+                found.setdefault(r["ticker"], r)
+    rows, notes, missing = [], [], []
+    for t in names:
+        spare = t in found and "skip" not in found[t]
+        if t in old and not ("skip" in old[t] and spare):       # 整表这次没取到、另一份有数：用有数的
+            rows.append(old[t])
+        elif t in found:
+            rows.append(found[t])
+            notes += [f"{t}: {n}" for n in found[t].get("notes", [])]
+        else:
+            missing.append(t)
+    gone = set(old) - set(names)            # 脚注都以「代码: 」或「代码 TTM: 」开头
+    kept = [n for n in table.get("notes", []) if re.split(r"[: ]", n, maxsplit=1)[0] not in gone]
+    # skipped（「未纳入」那句）是按跑表时的行写好的，去掉，网页自己按现在的行重新拼
+    out = {k: v for k, v in table.items() if k != "skipped"}
+    return {**out, "rows": rows, "notes": kept + notes}, missing
+
+
+class WatchlistBody(BaseModel):
+    tickers: list[str]
+
+
+@router.get("/api/pe_rank/watchlist")
+async def pe_watchlist_get():
+    return {"tickers": pe_watchlist.tickers()}
+
+
+@router.put("/api/pe_rank/watchlist")
+async def pe_watchlist_put(body: WatchlistBody):
+    return {"tickers": pe_watchlist.save(body.tickers)}
 
 
 def etf_doc(out_dir: Path | None = None) -> dict | None:
@@ -144,6 +206,8 @@ async def pe_rank_status():
 async def pe_rank_refresh():
     if _state.get("status") == "running":
         raise edgar.EdgarError(409, "已有一次刷新在运行，请等它完成")
+    if pe_ondemand.busy():      # 不用 409：页面把 409 当成「已经在刷新」去接进度
+        raise edgar.EdgarError(503, "刚加的票正在算 PE，服务器内存不够两边一起跑，过一分钟再刷新")
     edgar.contact_email()   # 没配 SEC 邮箱就当场报错，别等子进程跑起来才失败
     _state.clear()
     _state.update(status="running", done=0, total=None, current=None, started=time.time())

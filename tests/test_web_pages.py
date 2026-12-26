@@ -195,6 +195,59 @@ def test_refresh_interrupted_by_a_restart_says_so():
     assert "刷新被中断" in r["text"] and r["off"] is False
 
 
+def test_editing_the_watchlist_saves_the_whole_list():
+    r = run("""
+      const sent = []; let bad = true;
+      const h = open("watchlist.js", async (u, o = {}) => {
+        if (!u.endsWith("/watchlist")) return u === "/api/pe_rank" ? reply({}, 404) : reply({ status: "idle" });
+        if (o.method !== "PUT") return reply({ tickers: ["NVDA", "MSTR", "COIN"] });
+        sent.push(JSON.parse(o.body).tickers);
+        if (bad) { bad = false; return reply({ detail: "股票代码格式不对" }, 400); }
+        return reply({ tickers: sent.at(-1) });
+      });
+      h.get("editor").style.display = "none";
+      await h.get("edit").fire("click");
+      const chip = (t) => h.get("chips").children.find((c) => c.textContent.startsWith(t));
+      await chip("MSTR").children.at(-1).fire("click");
+      await chip("COIN").children.at(-1).fire("click");
+      const pending = h.get("editStatus").textContent;
+      h.get("addInput").value = "pltr, brk.b nvda";              // 没点「添加」直接保存
+      await h.get("saveEdit").fire("click");
+      const failed = [h.get("editor").style.display, h.get("editStatus").textContent];
+      await h.get("saveEdit").fire("click");
+      out({ sent, pending, failed, closed: h.get("editor").style.display });""")
+    assert r["pending"] == "删掉 MSTR、COIN（还没保存）"
+    assert r["sent"] == [["NVDA", "PLTR", "BRK-B"]] * 2
+    assert r["failed"] == ["", "没保存：股票代码格式不对"]        # 没存上：编辑框留着，改的不丢
+    assert r["closed"] == "none"
+
+
+def test_new_tickers_show_up_by_themselves():
+    r = run("""
+      const table = { rows: [], notes: [], generated_at: "2026-12-26T08:00:00+10:00" };
+      const seq = [{ ...table, computing: ["PLTR"], missing: ["ZZZ"] }, { ...table, computing: [], missing: [] }];
+      let k = 0;
+      const h = open("watchlist.js", async (u) => u === "/api/pe_rank" ? reply(seq[Math.min(k++, 1)]) : reply({ status: "idle" }),
+                     { setTimeout: (f) => setTimeout(f, 20) });
+      await sleep(5); const first = h.get("pending").textContent;
+      await sleep(80); out({ first, then: h.get("pending").textContent, k });""")
+    assert "正在算：PLTR" in r["first"] and "还没算出来：ZZZ" in r["first"]
+    assert r["then"] == "" and r["k"] == 2                        # 算好就不再重读
+
+
+def test_an_older_table_never_replaces_the_one_after_saving():
+    r = run("""
+      const table = (t) => ({ rows: [], notes: [], computing: [], missing: [t], generated_at: "2026-12-26T08:00:00+10:00" });
+      let k = 0;
+      const h = open("watchlist.js", async (u) => {
+        if (u !== "/api/pe_rank") return reply({ status: "idle" });
+        if (k++ === 0) { await sleep(40); return reply(table("OLD")); }
+        return reply(table("NEW"));
+      });
+      await h.run("load()"); await sleep(80); out(h.get("pending").textContent);""")
+    assert "NEW" in r and "OLD" not in r
+
+
 def test_lookup_ignores_answers_to_an_older_ticker():
     r = run("""
       const info = (t) => ({ ticker: t, name: t + " Inc", cik: 1, exchanges: [], latest: {} });

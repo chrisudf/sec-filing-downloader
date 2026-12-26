@@ -458,7 +458,7 @@ def test_daily_pe_rank_runs_etf_last_unless_switched_off(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(pr, "collect", lambda t, kind, email: {"ticker": t, "kind": kind, "skip": pr.ETF_SKIP})
     monkeypatch.setattr(pr, "contact_email", lambda: "x@example.com")
-    monkeypatch.setattr(pr, "extra_tickers", lambda known: [])
+    monkeypatch.setattr(pr, "extra_tickers", lambda known, **k: [])
     monkeypatch.setattr(ep_mod, "run", lambda out: calls.append(out) or out / ep_mod.OUT_FILE)
     wl = tmp_path / "w.toml"
     wl.write_text('[tickers.SPY]' + chr(10) + 'kind = "etf"' + chr(10), encoding="utf-8")

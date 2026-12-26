@@ -164,6 +164,20 @@ def test_added_ticker_is_kept_unless_the_fetch_failed(monkeypatch):
         assert not pe_rank.failed(added(gone, qt))            # SEC 本来就没有：写进去，不用再试
 
 
+def test_run_ondemand_keeps_the_scanner_etf_mark(tmp_path, monkeypatch):
+    """网页票单里删掉的 ETF，手机名单里还有：现算时照 scanner 标的 etf 跳过，不当个股去取。"""
+    from valuation import pe_rank
+    toml = tmp_path / "scanner.toml"
+    toml.write_text('[tickers.GLD]\nkind = "etf"\n', encoding="utf-8")
+    wl = tmp_path / "list.txt"
+    wl.write_text("QQQ etf\nNVDA\n", encoding="utf-8")
+    monkeypatch.setattr(pe_rank, "SCANNER_WATCHLIST", toml)
+    seen = []
+    monkeypatch.setattr(pe_rank, "collect_added", lambda t, kind, email: seen.append((t, kind)) or {"ticker": t})
+    assert pe_rank.run_ondemand(["GLD", "QQQ", "NVDA", "PLTR"], tmp_path, "x@example.com", wl) == 0
+    assert seen == [("GLD", "etf"), ("QQQ", "etf"), ("NVDA", "stock"), ("PLTR", "stock")]
+
+
 def test_run_ondemand_uses_watchlist_kind_and_fails_on_errors(tmp_path, monkeypatch):
     wl = tmp_path / "watchlist.toml"
     wl.write_text('[tickers.QQQ]' + chr(10) + 'kind = "etf"' + chr(10), encoding="utf-8")

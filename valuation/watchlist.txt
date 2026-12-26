@@ -1,0 +1,25 @@
+# 网页 Watchlist PE（/watchlist.html）的初始票单。一行一只，ETF / 指数在后面写 etf。
+# 网页上「编辑名单」保存过以后，用的是 reports/pe_rank/watchlist.txt，这份不再读（见 app/core/pe_watchlist.py）。
+SPY etf
+QQQ etf
+NVDA
+RKLB
+GOOG
+GLD etf
+MSFT
+SOFI
+HOOD
+COHR
+TSM
+ASML
+TSLA
+AAPL
+ISRG
+AMZN
+META
+DRAM etf
+SPCX
+COST
+BRK-B
+KO
+MO

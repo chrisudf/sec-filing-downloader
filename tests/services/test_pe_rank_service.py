@@ -33,7 +33,8 @@ def test_latest_endpoint_404_then_reads(tmp_path, monkeypatch):
         asyncio.run(ps.pe_rank_latest())
     assert e.value.status == 404
     (tmp_path / "pe_rank_2026-09-26.json").write_text('{"asof": "2026-09-26"}', encoding="utf-8")
-    assert asyncio.run(ps.pe_rank_latest()) == {"asof": "2026-09-26"}
+    got = asyncio.run(ps.pe_rank_latest())
+    assert got["asof"] == "2026-09-26" and got["rows"] == []
 
 
 def test_refresh_parses_progress_and_finishes():
@@ -167,6 +168,18 @@ def test_refresh_rejects_concurrent(monkeypatch):
         asyncio.run(ps.pe_rank_refresh())
     assert e.value.status == 409
     assert not started and ps._state == {"status": "running", "done": 3}   # 进行中的状态没被清掉
+
+
+def test_refresh_waits_for_newly_added_tickers(monkeypatch):
+    async def never(state):
+        raise AssertionError("不该起刷新")
+    monkeypatch.setattr(ps, "_state", {"status": "idle"})
+    monkeypatch.setattr(ps, "_refresh", never)
+    monkeypatch.setattr(ps.edgar, "contact_email", lambda: "a@b.c")
+    monkeypatch.setattr(ps.pe_ondemand, "busy", lambda: True)
+    with pytest.raises(EdgarError) as e:
+        asyncio.run(ps.pe_rank_refresh())
+    assert e.value.status == 503 and "正在算" in e.value.msg and ps._state == {"status": "idle"}
 
 
 def test_refresh_starts_background_job(monkeypatch):

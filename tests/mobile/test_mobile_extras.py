@@ -66,6 +66,29 @@ def test_extras_are_what_users_added_beyond_the_list(monkeypatch, tmp_path):
     assert pr.extra_tickers(["AAA", "PLTR", "SHOP", "NET"]) == []
 
 
+def test_phone_defaults_missing_from_the_web_list_are_still_computed(monkeypatch, tmp_path, capsys):
+    """网页票单和手机默认名单（scanner 的 watchlist.toml）是两份：网页上删掉的票，手机上照样每天有 PE。"""
+    from app.core import pe_watchlist
+    _users(monkeypatch, tmp_path, [["PLTR", "MSTR"]])
+    toml = tmp_path / "scanner.toml"
+    toml.write_text('[tickers.AAA]\n[tickers.MSTR]\n[tickers.GLD]\nkind = "etf"\n', encoding="utf-8")
+    live = tmp_path / "list.txt"
+    live.write_text("AAA\n", encoding="utf-8")
+    monkeypatch.setattr(pr, "SCANNER_WATCHLIST", toml)
+    monkeypatch.setattr(pe_watchlist, "LIVE", live)
+    seen = []
+    monkeypatch.setattr(pr, "collect", lambda t, kind, email: seen.append((t, kind)) or
+                        {"ticker": t, "skip": pr.ETF_SKIP, "nodata": True})
+    monkeypatch.setattr(pr, "contact_email", lambda: "test@example.com")
+    monkeypatch.setattr("sys.argv", ["pe_rank.py", "--out-dir", str(tmp_path / "o")])
+    pr.main()
+    assert seen == [("AAA", "stock"), ("MSTR", "stock"), ("GLD", "etf"), ("PLTR", "stock")]
+    main = json.loads(ps.latest_file(tmp_path / "o").read_text(encoding="utf-8"))
+    assert [r["ticker"] for r in main["rows"]] == ["AAA"]
+    monkeypatch.setattr(pr, "SCANNER_WATCHLIST", tmp_path / "none.toml")      # scanner 不在：只少这一块
+    assert pr.scanner_kinds() == {} and "读不到 scanner 的名单" in capsys.readouterr().err
+
+
 def test_reading_the_user_list_can_never_break_the_main_table(monkeypatch, tmp_path, capsys):
     _users(monkeypatch, tmp_path, [["PLTR"]])
 

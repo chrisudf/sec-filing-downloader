@@ -27,13 +27,13 @@
 
 | 键 | 用途 |
 |---|---|
-| `[tickers.<代码>]` 的表名 | 默认名单（顺序按文件里的顺序）；`pe_rank.py` 的票单 |
+| `[tickers.<代码>]` 的表名 | 手机的默认名单（顺序按文件里的顺序）；网页 PE 表的票单里没有的，`pe_rank.py` 每日单独算给手机看 |
 | `value_zone = [下沿, 上沿]`、`zone_asof` | 默认价值区（用户没填自己的时候用） |
 | `near_zone_pct`（票级，缺省取 `[settings].near_zone_pct`） | 「接近价值区」的距离 |
 | `kind`（`etf` / `index`） | `pe_rank.py` 跳过这类票（SEC 没有 EPS） |
 
 **谁读**：`app/mobile/context.py` 的 `scanner_config`、`app/services/ticker_card_service.py`、
-`valuation/pe_rank.py`（`DEFAULT_WATCHLIST`）、`app/mobile/earnings.py`（盯哪些公司）。
+`valuation/pe_rank.py`（`SCANNER_WATCHLIST`）、`app/mobile/earnings.py`（盯哪些公司）。
 
 **文件读不到或解析失败**：手机接口和单票概况卡当作空名单处理，不报错。所以 scanner 那边把 toml 写坏了，
 这两处只会表现为「没有默认名单、没有默认价值区」。
@@ -123,8 +123,9 @@ basic auth 后面，和 IBKR 面板同一层。
 | 文件 | 谁写 | 谁读 |
 |---|---|---|
 | `reports/pe_rank/pe_rank_YYYY-MM-DD.{json,csv,md}` | `valuation/pe_rank.py`（每日定时）或网页的刷新按钮 | `app/services/pe_rank_service.py`（网页 Watchlist PE）、手机接口的 PE 列 |
-| `reports/pe_rank/pe_rank_extra_YYYY-MM-DD.json` | 同上，手机用户加的票（最多 80 只） | 手机接口 |
-| `reports/pe_rank/pe_rank_ondemand.json` | `pe_rank.py --ondemand`（手机加票时现算） | 手机接口，排在主表和 extra 之后 |
+| `reports/pe_rank/pe_rank_extra_YYYY-MM-DD.json` | 每日定时任务：手机默认名单和用户自己加的、网页票单以外的票（最多 80 只） | 手机接口；网页只从里面找刚加进票单的票 |
+| `reports/pe_rank/pe_rank_ondemand.json` | `pe_rank.py --ondemand`（手机或网页加票时现算） | 同上，排在主表和 extra 之后 |
+| `reports/pe_rank/watchlist.txt` | 网页「编辑名单」（也可以手改） | `pe_rank.py`、网页。没有这个文件就读仓库里的 `valuation/watchlist.txt` |
 | `reports/pe_rank/pe_rank_*-manual.*` | `pe_rank.py --tickers` 的部分表 | 没人读，也不覆盖当天整表 |
 | `reports/pe_rank/etf_pe.json` | `valuation/etf_pe.py`（主表写完之后跑） | 网页和手机接口：盖住主表里 SPY/QQQ 的占位行 |
 | `reports/pe_rank/.pe_rank.lock` | `pe_rank.py` 跑整表时锁住，内容为空 | `pe_rank.py` 自己：同一时间只跑一份整表 |
