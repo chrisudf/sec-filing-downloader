@@ -52,7 +52,8 @@ async def _segments_cached(ticker: str, email: str) -> tuple[dict, dict]:
         return data, info
 
     return await get_or_fetch(_seg_cache, _seg_locks, ticker,
-                              SEG_TTL, CACHE_MAX, fetch)
+                              SEG_TTL, CACHE_MAX, fetch,
+                              partial=lambda v: any(again for *_, again in v[0].get("skipped") or []))
 
 
 def _conc_reshape(raw: list) -> dict | None:
@@ -182,6 +183,25 @@ def _conc_reshape(raw: list) -> dict | None:
     return {"risk": risk, "latest": latest, "trend": trend}
 
 
+def _axis_note(cells: dict, ends: list[str]) -> str | None:
+    """各项加起来不等于总营收时说清楚差多少，免得把占比当成全公司的占比。"""
+    off = [e for e in ends if cells[e]["reconciled"] is False and cells[e]["total"]]
+    if not off:
+        return None
+    ratio = {e: sum(cells[e]["members"].values()) / cells[e]["total"] for e in off}
+    share, over = ratio[off[-1]], [e for e in off if ratio[e] > 1]
+    n = "" if len(ends) == 1 else "各期" if len(off) == len(ends) else f"{len(off)} 期"
+    why = ("没列出来的部分不在图上" if share < 1 else "分项之间有重叠，或口径和总营收不同")
+    if share < 1 and over:      # 两种都有：早年的分部数常含内部往来，合计比总营收大
+        why = f"没列出来的部分不在图上；其中 {len(over)} 期的合计比总营收大，分项里有内部往来或重叠"
+    return (f"{n}的各项合计和总营收对不上（{period_label(off[-1])} 合计是总营收的"
+            f" {_share(share)}）：{why}").removeprefix("的")
+
+
+def _share(r: float) -> str:
+    return f"{r * 100:.{1 if abs(r - 1) < 0.02 else 0}f}%"
+
+
 def _reshape_axis(data: dict, freq: str, years: int) -> dict | None:
     kind = "quarterly" if freq == "quarterly" else "annual"
     cells = data[kind]
@@ -239,6 +259,7 @@ def _reshape_axis(data: dict, freq: str, years: int) -> dict | None:
         "other": other,
         "total": cell_vals(lambda e: cells[e]["total"]),
         "reconciled": cell_vals(lambda e: cells[e]["reconciled"]),
+        "note": _axis_note(cells, ends),
         "derived": [False if ph else cells[e]["derived"] for e, ph in grid],
     }
 
@@ -263,13 +284,14 @@ async def segments(
     if not axes and concentration is None:
         raise edgar.EdgarError(
             404, f"{ticker} 的申报里没有可用的{('季度' if freq == 'quarterly' else '年度')}分部营收数据")
-    # 结构性缺 instance 的申报被逐份跳过（fetch_segments），这里如实上浮：
+    # 读不了的申报被逐份跳过（fetch_segments），这里连原因一起上浮：
     # 沉默截断会让「已覆盖全部申报」成为假象
     warning = None
     skipped = data.get("skipped") or []
     if skipped:
-        warning = (f"{len(skipped)} 份申报缺 XBRL instance 已跳过"
-                   f"（{skipped[0][0]} 等），对应期间可能缺柱")
+        whys = "；".join(dict.fromkeys(why for _, why, _ in skipped))
+        warning = (f"{len(skipped)} 份申报没读到（{skipped[0][0]}{' 等' if len(skipped) > 1 else ''}："
+                   f"{whys}），对应期间可能缺柱")
     # 白名单外的 iXBRL transform 丢弃计数同样如实上浮：注册表演进时
     # 这是「柱在但可能缺数」的唯一可见信号
     dropped = data.get("dropped_transforms") or {}

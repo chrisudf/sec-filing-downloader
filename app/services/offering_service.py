@@ -11,7 +11,7 @@ COVER_BYTES 字节，交给 offering_cover.parse_cover；第一份「固定价�
 ATM 按市价陆续卖出，申报日收盘只是参考价（yfinance 一次取齐，拆股调整口径；取不到
 退回封面前收盘）；实际成交股数与均价取自最近一份 10-Q/10-K 附注（app/services/atm_sales.py，
 尽力而为，解析不到只给链接）。RKLB 2026-08 的教训：申报日收盘 $80.10 被当成「增发价」，
-而那份是续展，最近实际成交是 2026Q2 均价 $135.62。单线程顺序请求、每份间隔 REQUEST_GAP（README 的 SEC 合规约定）；
+而那份是续展，最近实际成交是 2026Q2 均价 $135.62。单线程顺序请求（间隔由 edgar._client 管，README 的 SEC 合规约定）；
 逐份解析结果按 accession 落盘（jobs/offering_cache/），同一份申报只下载一次。
 
 为什么只做一行、不画成关键价位：2026-10-19 的全样本事件研究（2015–2025 美股包销/定向
@@ -82,7 +82,6 @@ async def _offer_rows(client: httpx.AsyncClient, subs: dict, since: str) -> tupl
         # 分页按申报日切片；edgar._list_filings 用 reportDate 过滤，对 424B 不适用
         if f.get("filingTo", "9999-12-31") < since:
             continue
-        await asyncio.sleep(edgar.REQUEST_GAP)
         older = await edgar._get_json(client, edgar.SUBMISSIONS_URL.format(name=f["name"]))
         rows += edgar._rows(older)
     rows = [r for r in rows if r["form"] in FORMS and r["filingDate"] >= since]
@@ -116,11 +115,10 @@ async def _cover(client: httpx.AsyncClient, cik: int, row: dict) -> dict:
         except (OSError, json.JSONDecodeError):
             pass
     url = edgar.DOC_URL.format(cik=cik, acc=acc.replace("-", ""), doc=row["primaryDocument"])
-    await asyncio.sleep(edgar.REQUEST_GAP)
     buf = bytearray()
     async with client.stream("GET", url) as resp:
         if resp.status_code == 403:
-            raise edgar.EdgarError(502, "SEC 拒绝了请求（403），请确认邮箱格式真实有效")
+            raise edgar.EdgarBlocked()
         resp.raise_for_status()
         async for chunk in resp.aiter_bytes():
             buf.extend(chunk)
@@ -220,11 +218,10 @@ async def _attach_closes(ticker: str, atms: list[dict], since: date | None = Non
 
 
 async def _fetch_text(client: httpx.AsyncClient, url: str, cap: int) -> str:
-    await asyncio.sleep(edgar.REQUEST_GAP)
     buf = bytearray()
     async with client.stream("GET", url) as resp:
         if resp.status_code == 403:
-            raise edgar.EdgarError(502, "SEC 拒绝了请求（403），请确认邮箱格式真实有效")
+            raise edgar.EdgarBlocked()
         resp.raise_for_status()
         async for chunk in resp.aiter_bytes():
             buf.extend(chunk)
@@ -268,35 +265,41 @@ def _tag(entries: list, form: str, day: str, url: str) -> list:
     return [{**e, "source_form": form, "source_date": day, "source_url": url} for e in entries]
 
 
-async def _report_sales(client, cik: int, rep: dict, closes: dict) -> list:
+async def _report_sales(client, cik: int, rep: dict, closes: dict, undecided: list) -> list:
     acc = rep["accessionNumber"]
     name = f"sales_{acc}_v{atm_sales.PARSE_VER}.json"
     entries = _cached_entries(name)
     if entries is None:
         url = edgar.DOC_URL.format(cik=cik, acc=acc.replace("-", ""), doc=rep["primaryDocument"])
         text = await _fetch_text(client, url, REPORT_BYTES)
-        entries = atm_sales.parse_atm_sales(text, rep["reportDate"], _price_range(closes, rep["reportDate"]))
-        _cache_entries(name, entries)
+        unsure: list = []
+        entries = atm_sales.parse_atm_sales(text, rep["reportDate"],
+                                            _price_range(closes, rep["reportDate"]), unsure)
+        if not unsure:          # 等取到股价再定单位，这次的结果不落盘
+            _cache_entries(name, entries)
+        undecided += unsure
     return _tag(entries, rep["form"], rep["filingDate"],
                 edgar.INDEX_HTML_URL.format(cik=cik, acc=acc.replace("-", ""), acc_dashed=acc))
 
 
-async def _eightk_sales(client, cik: int, row: dict, closes: dict) -> list:
+async def _eightk_sales(client, cik: int, row: dict, closes: dict, undecided: list) -> list:
     """8-K 附件新闻稿（EX-99*）里的 ATM 完成公告。逐份落盘。"""
     acc = row["accessionNumber"]
     name = f"sales8k_{acc}_v{atm_sales.PARSE_VER}.json"
     entries = _cached_entries(name)
     if entries is None:
         nd = acc.replace("-", "")
-        await asyncio.sleep(edgar.REQUEST_GAP)
         idx = await edgar._get_json(client, edgar.INDEX_URL.format(cik=cik, acc=nd))
         docs = [it["name"] for it in idx.get("directory", {}).get("item", [])
                 if re.search(r"ex-?99", it["name"], re.I) and it["name"].lower().endswith((".htm", ".html"))]
-        entries = []
+        entries, unsure = [], []
         for doc in docs[:3]:
             text = await _fetch_text(client, edgar.DOC_URL.format(cik=cik, acc=nd, doc=doc), EIGHTK_BYTES)
-            entries += atm_sales.parse_atm_sales(text, row["filingDate"], _price_range(closes, row["filingDate"]))
-        _cache_entries(name, entries)
+            entries += atm_sales.parse_atm_sales(text, row["filingDate"],
+                                                 _price_range(closes, row["filingDate"]), unsure)
+        if not unsure:
+            _cache_entries(name, entries)
+        undecided += unsure
     return _tag(entries, "8-K", row["filingDate"],
                 edgar.INDEX_HTML_URL.format(cik=cik, acc=acc.replace("-", ""), acc_dashed=acc))
 
@@ -337,19 +340,41 @@ def _assign(entries: list, atms: list[dict], report_date: str | None) -> None:
 
 
 async def _atm_sales(client: httpx.AsyncClient, cik: int, subs: dict, atms: list[dict],
-                     closes: dict[str, float]) -> dict | None:
+                     closes: dict[str, float], notes: list[str]) -> dict | None:
     """ATM 实际成交：最近一份定期报告附注 + 之后的 8-K 完成公告（季报出来前卖完的那笔
-    只在 8-K 里，RKLB 2026-08-13→09-15 即是），按卖出窗口时间排序。"""
+    只在 8-K 里，RKLB 2026-08-13→09-15 即是），按卖出窗口时间排序。
+
+    逐份容错：哪份没取到写进 notes，已经读到的照给；SEC 回 403 就不再往下请求。"""
     rows = edgar._rows(subs["filings"]["recent"])
     first = min(a["date"] for a in atms)
     reps = [r for r in rows if r["form"] in PERIODIC_FORMS and r["filingDate"] >= first]
     rep = max(reps, key=lambda r: r["filingDate"]) if reps else None
-    entries = await _report_sales(client, cik, rep, closes) if rep else []
+    entries: list = []
+    undecided: list = []
+    blocked = False
+    if rep:
+        try:
+            entries += await _report_sales(client, cik, rep, closes, undecided)
+        except (httpx.HTTPError, edgar.EdgarError) as e:
+            blocked = isinstance(e, edgar.EdgarBlocked)
+            notes.append(f"{rep['form']}（{rep['reportDate']}）没取到，ATM 实际成交不全")
     after = rep["filingDate"] if rep else first
     eights = [r for r in rows if r["form"] == "8-K" and r["filingDate"] >= after
               and any(i in (r.get("items") or "") for i in ("7.01", "8.01"))]
+    missed = 0
     for r in sorted(eights, key=lambda r: r["filingDate"])[-MAX_8K:]:
-        entries += await _eightk_sales(client, cik, r, closes)
+        if blocked:
+            missed += 1
+            continue
+        try:
+            entries += await _eightk_sales(client, cik, r, closes, undecided)
+        except (httpx.HTTPError, edgar.EdgarError) as e:
+            blocked = isinstance(e, edgar.EdgarBlocked)
+            missed += 1
+    if missed:
+        notes.append(f"{missed} 份 8-K 没取到，ATM 实际成交可能不全")
+    if undecided:
+        notes.append(f"{len(undecided)} 笔 ATM 成交要靠股价判断金额单位，这次没取到股价，先不列")
     if rep is None and not entries:
         return None
     _assign(entries, atms, rep["reportDate"] if rep else None)
@@ -393,18 +418,18 @@ async def find_offering(client: httpx.AsyncClient, ticker: str, today: date | No
         notes.append(price_note)
     sales = None
     if atms:
-        try:
-            sales = await _atm_sales(client, cik, subs, atms, closes)
-        except httpx.HTTPError:
-            notes.append("定期报告下载失败，ATM 实际成交缺失")
-    if skipped:
-        notes.append(f"{'/'.join(skipped)} 超过 {NOTE_HEAVY} 份（票据定价补充），未扫描这类表格")
+        sales = await _atm_sales(client, cik, subs, atms, closes, notes)
     if failed:
         notes.append(f"{failed} 份招股书下载失败已跳过")
+    partial = bool(notes)          # 到这里为止的都是这次没取到，过会儿再取可能就有
+    if skipped:
+        notes.append(f"{'/'.join(skipped)} 超过 {NOTE_HEAVY} 份（票据定价补充），未扫描这类表格")
     if found is None and len(rows) > MAX_SCAN:
         notes.append(f"近 {LOOKBACK_YEARS} 年共 {len(rows)} 份 424B，只扫描了最新 {MAX_SCAN} 份")
     return {"ticker": ticker, "cik": cik, "name": subs.get("name") or "",
             "lookback_years": LOOKBACK_YEARS, "candidates": len(rows), "scanned": scanned,
+            # 没读到的都比 found 新（读到定价增发就停），标题要说「最近」就得先交代这几份
+            "unread": failed, "partial": partial,
             "offering": found, "atm_programs": atms, "atm_sales": sales,
             "warning": "；".join(notes) or None}
 
@@ -422,4 +447,4 @@ async def offering(ticker: str):
             raise edgar.EdgarError(502, f"SEC 数据请求失败：{type(e).__name__}，请稍后重试")
 
     return await get_or_fetch(_offer_cache, _offer_locks, ticker,
-                              OFFER_TTL, CACHE_MAX, fetch)
+                              OFFER_TTL, CACHE_MAX, fetch, partial=lambda d: d["partial"])

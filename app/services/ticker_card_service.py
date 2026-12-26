@@ -21,8 +21,9 @@ import glob
 import json
 import math
 import os
+import re
 import tomllib
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -45,6 +46,11 @@ STATE_LABEL = {
     "NO_DATA": "数据不足",
 }
 TIER_MARK = {"urgent": "🔴", "important": "🟠", "headline": "⚪"}
+
+
+def _sym(s) -> str:
+    """分级股的写法统一成横线：BRK.B（网页输入）、BRK B（IBKR）、BRK-B（PE 表、scanner）是同一只。"""
+    return re.sub(r"[.\s/]+", "-", str(s or "").strip().upper())
 
 
 def _read_json(p: Path) -> dict | None:
@@ -254,6 +260,27 @@ def _vp(vp) -> dict | None:
 # 持仓 (ibkr-portfolio 快照)
 # --------------------------------------------------------------------------
 
+_MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august",
+           "september", "october", "november", "december")
+STALE_HOLDINGS_DAYS = 3        # 两户的报表日期差超过这么多天才提（隔个周末是正常的）
+
+
+def _statement_date(d: dict) -> str | None:
+    """快照自己的报表日期。文件时间不算数：从服务器拉一次，两份都会变成拉取那一刻。
+    和 ibkr-portfolio 的 parser/snapshots.py::_as_of_date 同一套取法。"""
+    hist = d.get("nav_history") or []
+    if hist and hist[-1].get("date"):
+        return hist[-1]["date"]
+    period = (d.get("statement") or {}).get("Period") or ""
+    iso = re.findall(r"\d{4}-\d{2}-\d{2}", period)
+    if iso:
+        return max(iso)
+    for mon, day, year in reversed(re.findall(r"([A-Za-z]+)\s+(\d{1,2}),\s*(\d{4})", period)):
+        if mon.lower() in _MONTHS:
+            return f"{year}-{_MONTHS.index(mon.lower()) + 1:02d}-{int(day):02d}"
+    return None
+
+
 def holdings_block(ticker: str, ibkr_dir: str | None = None) -> dict | None:
     """两户合计的正股和这只票的期权; 没配目录 = None (页面显示"没有, 未配置")。"""
     folder = IBKR_DIR if ibkr_dir is None else ibkr_dir
@@ -262,19 +289,22 @@ def holdings_block(ticker: str, ibkr_dir: str | None = None) -> dict | None:
     files = sorted(glob.glob(os.path.join(folder, "U*.json")))
     if not files:
         return {"error": "持仓快照目录里没有 U*.json"}
-    shares, cost, opts = 0.0, 0.0, {}
+    shares, cost, opts, days = 0.0, 0.0, {}, []
     try:
         for f in files:
             d = json.loads(Path(f).read_text(encoding="utf-8"))
             for s in d.get("stocks") or []:
-                if s.get("symbol") == ticker:
+                if _sym(s.get("symbol")) == ticker:
                     shares += float(s.get("quantity") or 0)
                     cost += float(s.get("cost_basis") or 0)
             for o in d.get("options") or []:
-                if o.get("underlying") == ticker:
+                if _sym(o.get("underlying")) == ticker:
                     k = (o["expiry"], float(o["strike"]), o["right"])
                     opts[k] = opts.get(k, 0.0) + float(o["quantity"])
-        asof = datetime.fromtimestamp(max(os.path.getmtime(f) for f in files))
+            days.append(_statement_date(d)
+                        or datetime.fromtimestamp(os.path.getmtime(f)).date().isoformat())
+        old, new = min(days), max(days)
+        lag = (date.fromisoformat(new) - date.fromisoformat(old)).days
         # 到期日转换也在 try 里: 生成器若留到外面 sorted 才求值, 一个坏日期就是 500
         options = sorted(
             [{"expiry": datetime.strptime(e, "%d%b%y").date().isoformat(), "strike": k,
@@ -282,7 +312,8 @@ def holdings_block(ticker: str, ibkr_dir: str | None = None) -> dict | None:
             key=lambda o: (o["expiry"], o["strike"]))
     except (OSError, ValueError, KeyError, TypeError) as e:
         return {"error": f"持仓快照读取失败: {type(e).__name__}"}
-    return {"asof": asof.strftime("%Y-%m-%d %H:%M"), "shares": shares or None,
+    # 合计只能新到最旧的那一户
+    return {"asof": old, "newer": new if lag > STALE_HOLDINGS_DAYS else None, "shares": shares or None,
             "avg_cost": (cost / shares) if shares else None, "options": options}
 
 
@@ -335,6 +366,7 @@ def status_line(v: dict | None, s: dict | None, h: dict | None) -> str:
 
 def build_card(ticker: str, *, pe_dir: Path | None = None, scanner_dir: Path | None = None,
                ibkr_dir: str | None = None) -> dict:
+    ticker = _sym(ticker)
     v = valuation_block(ticker, pe_dir)
     s = scanner_block(ticker, scanner_dir)
     h = holdings_block(ticker, ibkr_dir)

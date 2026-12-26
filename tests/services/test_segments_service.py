@@ -174,3 +174,23 @@ def test_reshape_axis_member_fold():
     shaped = _reshape_axis({"quarterly": cells, "annual": {}}, "quarterly", 1)
     assert len(shaped["members"]) == 7                  # 上限 7
     assert shaped["other"][0] == (3 + 2) * 1e9          # 最小两个（3e9+2e9）折叠进其他
+
+
+def _axis(*cells):
+    """[(期末, 成员和, 总额)] -> 分部图上那句「对不上」的说明。"""
+    data = {"quarterly": {e: {"members": {"AMember": m}, "total": t, "derived": False,
+                              "reconciled": None if t is None else abs(m - t) <= t * 0.005}
+                          for e, m, t in cells}}
+    return _reshape_axis(data, "quarterly", 3)["note"]
+
+
+def test_note_says_how_much_of_revenue_the_split_covers():
+    # GOOG 的业务线不含云：分项合计只有总营收的四分之三，占比不是全公司的占比
+    assert _axis(("2026-06-30", 100.0, 100.0), ("2026-09-30", 100.0, 100.0)) is None
+    note = _axis(("2026-06-30", 76.0, 100.0), ("2026-09-30", 75.0, 100.0))
+    assert note == "各期的各项合计和总营收对不上（Sep '26 合计是总营收的 75%）：没列出来的部分不在图上"
+    note = _axis(("2026-06-30", 100.0, 100.0), ("2026-09-30", 101.2, 100.0))
+    assert note.startswith("1 期的各项合计") and "101.2%" in note and "重叠" in note
+    assert _axis(("2026-09-30", 75.0, None)) is None
+    note = _axis(("2025-09-30", 107.0, 100.0), ("2026-09-30", 99.3, 100.0))
+    assert "合计是总营收的 99.3%" in note and "其中 1 期的合计比总营收大" in note

@@ -58,3 +58,5 @@
 | 2026-12-26 · 特斯拉的估值约六成会在最后一步失败，因为 EPS 先取了整 | [valuation](docs/lessons/valuation.md) |
 | 2026-12-26 · HOOD 的「合计」行被当成一个占 47% 的客户 | [data](docs/lessons/data.md) |
 | 2026-12-26 · 同一家公司的数，不等于能加在一起 | [data](docs/lessons/data.md) |
+| 2026-12-26 · 合计对得上，明细照样可以全错 | [data](docs/lessons/data.md) |
+| 2026-12-26 · 部分失败时，提示、缓存、停手三件事要一起改 | [engineering](docs/lessons/engineering.md) |

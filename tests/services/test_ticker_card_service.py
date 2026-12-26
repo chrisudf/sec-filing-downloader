@@ -113,6 +113,47 @@ def test_holdings_errors(tmp_path):
     assert "读取失败" in tc.holdings_block("ABC", str(tmp_path))["error"]
 
 
+def _accounts(tmp, **periods):
+    d = tmp / "ibkr"
+    d.mkdir()
+    for name, extra in periods.items():
+        (d / f"{name}.json").write_text(json.dumps({
+            "stocks": [{"symbol": "BRK B", "quantity": 5, "cost_basis": 2000.0}],
+            "options": [{"underlying": "BRK B", "expiry": "18DEC26", "strike": 400.0, "right": "P",
+                         "quantity": -1}], **extra}), encoding="utf-8")
+    return str(d)
+
+
+def test_class_shares_match_however_they_are_written(tmp_path):
+    """网页输入 BRK.B、PE 表写 BRK-B、IBKR 写「BRK B」：是同一只。"""
+    pe = tmp_path / "pe"
+    pe.mkdir()
+    (pe / "pe_rank_2026-11-27.json").write_text(json.dumps(
+        {"asof": "2026-11-27", "rows": [{"ticker": "BRK-B", "close": 500.0, "gaap": {"pe": 15.0}}]}),
+        encoding="utf-8")
+    folder = _accounts(tmp_path, U1={})
+    for typed in ("BRK.B", "BRK-B"):
+        c = tc.build_card(typed, pe_dir=pe, scanner_dir=tmp_path, ibkr_dir=folder)
+        assert c["valuation"]["ttm_pe"] == 15.0
+        assert c["holdings"]["shares"] == 5 and len(c["holdings"]["options"]) == 1
+
+
+def test_holdings_date_is_the_older_account(tmp_path):
+    """两户合计只能新到较旧的那一户；文件时间不算数（拉一次两份都是刚才）。"""
+    folder = _accounts(
+        tmp_path, U1={"nav_history": [{"date": "2026-12-20"}, {"date": "2026-12-23"}]},
+        U2={"statement": {"Period": "November 1, 2026 - December 3, 2026"}})
+    h = tc.holdings_block("BRK-B", folder)
+    assert (h["asof"], h["newer"], h["shares"]) == ("2026-12-03", "2026-12-23", 10)
+
+
+def test_holdings_a_weekend_apart_are_not_flagged(tmp_path):
+    folder = _accounts(tmp_path, U1={"statement": {"Period": "2026-12-01 → 2026-12-18"}},
+                       U2={"statement": {"Period": "2026-12-21 → 2026-12-21"}})
+    h = tc.holdings_block("BRK-B", folder)
+    assert (h["asof"], h["newer"]) == ("2026-12-18", None)
+
+
 def test_endpoint_validates_ticker(monkeypatch, tmp_path):
     monkeypatch.setattr(tc, "SCANNER_DIR", tmp_path)
     monkeypatch.setattr(tc, "IBKR_DIR", "")

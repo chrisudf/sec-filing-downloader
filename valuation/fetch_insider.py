@@ -25,7 +25,6 @@ import json
 import os
 import re
 import tempfile
-import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -34,14 +33,19 @@ from pathlib import Path
 
 import httpx
 
-REQUEST_GAP = 0.12        # SEC 限速 10 次/秒, 留余量
+try:
+    from valuation import sec_rate
+    from valuation.us_holidays import federal_holidays
+except ImportError:      # 直接跑脚本时没有包路径
+    import sec_rate
+    from us_holidays import federal_holidays
+
+REQUEST_GAP = sec_rate.GAP
 CACHE_DIR = Path(__file__).resolve().parent.parent / "jobs" / "insider_cache"
 PARSE_VER = 1             # 改了 parse_form4 的输出就 +1, 旧缓存自动作废 (sweep 会清掉旧版本)
 MAX_FETCH = 900           # 单次最多拉多少份新 XML (2 年大票约 400 份)
+STOP_AFTER = 3            # 连续几份取不到就停手
 ESPP_CLUSTER_MIN = 5      # 同一天同一价格 ≥5 人 = 公司代买计划
-
-_rate_lock = threading.Lock()
-_last_request = [0.0]
 
 # 公司代买类计划 (坑 2)。只看挂在交易本身 (证券名/日期/代码/数量价格) 上的
 # 脚注和持有方式 —— 挂在"交易后持股"上的脚注常写"其中 N 股来自 ESPP",
@@ -84,11 +88,7 @@ def _headers(email: str) -> dict:
 
 def _get(client: httpx.Client, url: str) -> httpx.Response:
     for attempt in (0, 1):
-        with _rate_lock:
-            wait = _last_request[0] + REQUEST_GAP - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            _last_request[0] = time.monotonic()
+        sec_rate.wait(REQUEST_GAP)
         r = client.get(url)
         if r.status_code == 200:
             return r
@@ -248,12 +248,12 @@ def _superseded(f: dict, owner_key: str, txn_date: str, filings: list[dict]) -> 
 
 
 def _busdays(a: str, b: str) -> int:
-    """a -> b 之间的工作日数 (不含 a, 含 b; 不算美国假日, 判迟报够用)。"""
+    """a -> b 之间的工作日数 (不含 a, 含 b; 联邦假日 SEC 不收件, 不算)。"""
     d0, d1 = date.fromisoformat(a), date.fromisoformat(b)
     n, d = 0, d0
     while d < d1:
         d += timedelta(days=1)
-        if d.weekday() < 5:
+        if d.weekday() < 5 and d not in federal_holidays(d.year):
             n += 1
     return n
 
@@ -326,6 +326,15 @@ def _cache_path(acc: str) -> Path:
     return CACHE_DIR / f"{acc.replace('-', '')}_v{PARSE_VER}.json"
 
 
+def _from_disk(row: dict) -> dict | None:
+    """这份申报本机已经有解析结果就用它, 没有就是 None (不联网)。"""
+    try:
+        doc = json.loads(_cache_path(row["acc"]).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return {"acc": row["acc"], "filed": row["filed"], "form": row["form"], "doc": doc}
+
+
 def _parse_cached(client: httpx.Client, cik: int, row: dict) -> dict | None:
     """单份申报解析结果按 accession 落盘 (申报提交后不会改, 修正是另一份)。
     非 XML 的老申报返回 None。"""
@@ -379,26 +388,35 @@ def build_insider(ticker: str, email: str, cik: int, years: int = 1,
     # 按申报日多拉 30 天: 窗口起点附近的交易可能迟报进来
     cutoff = (today - timedelta(days=365 * years + 30)).isoformat()
     _sweep_stale_cache()
-    filings, missing, fails = [], 0, 0
+    filings, missing, streak = [], 0, 0
     with httpx.Client(headers=_headers(email), timeout=60,
                       follow_redirects=True, transport=transport) as client:
         listed = _list_form4(client, cik, cutoff)
         fetched = 0
-        for row in listed:
+        for i, row in enumerate(listed):
             cached = _cache_path(row["acc"]).exists()
             if not cached and fetched >= MAX_FETCH:
                 missing += 1
                 continue
             try:
                 doc = _parse_cached(client, cik, row)
-            except (InsiderError, httpx.HTTPError, ET.ParseError):
+            except ET.ParseError:          # 坏的是这一份, 不是 SEC
                 missing += 1
-                fails += 1
-                if fails >= 3 and not filings:
-                    raise InsiderError("SEC 连续取数失败, 请稍后重试", transient=True)
                 continue
+            except (InsiderError, httpx.HTTPError) as e:
+                missing += 1
+                streak += getattr(e, "transient", True)
+                if streak < STOP_AFTER:
+                    continue
+                if not filings:
+                    raise InsiderError("SEC 连续取数失败, 请稍后重试", transient=True)
+                # SEC 已经在拒绝了, 再试剩下的只会被限得更久: 停手, 没读到的如实报
+                missing += sum(not _cache_path(r["acc"]).exists() for r in listed[i + 1:])
+                filings += [f for f in (_from_disk(r) for r in listed[i + 1:]) if f]
+                break
             if not cached:
                 fetched += 1
+                streak = 0
             if doc is not None:
                 filings.append({"acc": row["acc"], "filed": row["filed"],
                                 "form": row["form"], "doc": doc})

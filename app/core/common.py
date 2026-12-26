@@ -54,11 +54,14 @@ def bounded_lock(locks: dict, key, max_size: int = LOCKS_MAX) -> asyncio.Lock:
     return lock
 
 
+PARTIAL_TTL = 90       # 有几份没取到的结果只留这么久：刷新能补齐，又不至于每次刷新都重打一遍上游
+
+
 async def get_or_fetch(cache: dict, locks: dict, key: str,
-                       ttl: float, max_size: int, fetch):
+                       ttl: float, max_size: int, fetch, partial=None):
     """双检查 TTL 缓存 + 按键锁（同键防惊群、不同键并行）+
     过期清扫 + 超容量驱逐最旧。fetch 为无参异步闭包，异常原样上抛
-    （失败不落缓存，重试可再触发）。"""
+    （失败不落缓存，重试可再触发）。partial(value) 为真 = 这次没取全，只短暂缓存。"""
     hit = cache.get(key)
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
@@ -73,5 +76,6 @@ async def get_or_fetch(cache: dict, locks: dict, key: str,
             del cache[k]
         if len(cache) >= max_size:
             del cache[min(cache, key=lambda k: cache[k][0])]
-        cache[key] = (now, value)
+        short = partial is not None and partial(value)
+        cache[key] = (now - max(0, ttl - PARTIAL_TTL) if short else now, value)
         return value

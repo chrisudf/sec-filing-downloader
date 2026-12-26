@@ -37,7 +37,7 @@
 | PUT | `/api/m/me/devices` | 登记这台设备 `{"token": "ExponentPushToken[..]", "platform": "ios"}`；安卓可多带 `"fcm"`（Firebase 设备号，见「推送」） |
 | DELETE | `/api/m/me/devices/{token}` | 注销这台设备 |
 | GET | `/api/m/financials/{ticker}?freq=&years=` | 财务图表：营收 / 利润 / 利润率 / EPS / 现金流 / 现金与债务 |
-| GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒） |
+| GET | `/api/m/segments/{ticker}?freq=&years=` | 分部营收（首次要逐份解析申报，约 10–60 秒）。每根轴除了 `series`、`total`，还带和 `periods` 等长的 `reconciled`（各项加起来等不等于总营收；没有总额可比时 `null`）、`derived`（这一季是年度减前三季推出来的），以及 `note`（对不上时的一句说明，没有就是 `null`） |
 | GET | `/api/m/earnings/{ticker}` | 财报速看：最近一份业绩新闻稿的实际数、和预期差多少、要点；下次财报前的预期（见下面「财报速看」） |
 | GET | `/api/m/13f/{ticker}` | 13F 大佬动向：跟踪的管理人上一季建 / 加 / 减 / 清（见下面「13F 大佬动向」）；数据还没生成回 503 |
 

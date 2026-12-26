@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from datetime import date, datetime
 
-PARSE_VER = 1
+PARSE_VER = 2
 
 _NUM = r"(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
 SALE_RE = re.compile(
@@ -65,23 +65,29 @@ def _d(s: str) -> date | None:
 
 
 def _scale(amount: float, unit: str | None, shares: float, in_thousands: bool,
-           price_range: tuple[float, float] | None) -> float | None:
-    """金额 → 美元。有单位词直接用；没有时在 ×1 / ×1000 之间按市价区间择一（报表常是 in thousands）。"""
+           price_range: tuple[float, float] | None, undecided: list) -> float | None:
+    """金额 → 美元。有单位词直接用；没有时在 ×1 / ×1000 之间按市价区间择一（报表常是 in thousands）。
+
+    没有单位词又没有股价时判断不了：WELL 的整份 10-Q 是千美元，这一句写的却是完整金额，猜错差
+    1000 倍。返回 None 并记进 undecided，调用方据此不把结果落盘。"""
     if unit:
         return amount * UNIT[unit.lower()]
-    cands = [1e3, 1.0] if in_thousands else [1.0, 1e3]
-    if price_range:
-        lo, hi = price_range
-        for f in cands:
-            if lo / 3 <= amount * f / shares <= hi * 3:
-                return amount * f
+    if not price_range:
+        undecided.append(amount)
         return None
-    return amount * cands[0]
+    lo, hi = price_range
+    for f in ([1e3, 1.0] if in_thousands else [1.0, 1e3]):
+        if lo / 3 <= amount * f / shares <= hi * 3:
+            return amount * f
+    return None
 
 
 def parse_atm_sales(text: str, report_date: str,
-                    price_range: tuple[float, float] | None = None) -> list[dict]:
-    """返回本期（期末不早于报告期末 40 天前）的 ATM 成交条目，去重，按出现顺序。"""
+                    price_range: tuple[float, float] | None = None,
+                    undecided: list | None = None) -> list[dict]:
+    """返回本期（期末不早于报告期末 40 天前）的 ATM 成交条目，去重，按出现顺序。
+    因为没有股价而定不了单位的句子记进 undecided。"""
+    undecided = [] if undecided is None else undecided
     rep = date.fromisoformat(report_date)
     in_thousands = bool(re.search(r"in\s+thousands", text, re.I))
     out, seen = [], set()
@@ -110,7 +116,7 @@ def parse_atm_sales(text: str, report_date: str,
             e["avg_price"] = round(_f(m.group("avg")), 2)
         else:
             kw = m.group("prockw").lower()
-            usd = _scale(_f(m.group("amt")), m.group("unit"), shares, in_thousands, price_range)
+            usd = _scale(_f(m.group("amt")), m.group("unit"), shares, in_thousands, price_range, undecided)
             if usd is None:
                 continue
             e["proceeds_usd"] = usd
@@ -120,7 +126,7 @@ def parse_atm_sales(text: str, report_date: str,
                 e["kind"] = "collar"
                 mx = MAX_RE.search(text[m.end():m.end() + 200])
                 if mx:
-                    hi = _scale(_f(mx.group(1)), mx.group(2), shares, in_thousands, price_range)
+                    hi = _scale(_f(mx.group(1)), mx.group(2), shares, in_thousands, price_range, undecided)
                     e["avg_high"] = round(hi / shares, 2) if hi else None
         key = (e["shares"], e["avg_price"], e["kind"])
         if key in seen:
@@ -131,7 +137,7 @@ def parse_atm_sales(text: str, report_date: str,
         if not ATM_CTX_RE.search(text[max(0, m.start() - 1500):m.end() + 300]):
             continue
         shares = _f(m.group(4)) * (1e6 if m.group("mil") else 1)
-        usd = _scale(_f(m.group("amt")), m.group("unit"), shares, in_thousands, price_range) if shares else None
+        usd = _scale(_f(m.group("amt")), m.group("unit"), shares, in_thousands, price_range, undecided) if shares else None
         if not usd or shares < 1_000:
             continue
         e = {"shares": int(shares), "period_end": None, "quarterly": False, "span_months": None,

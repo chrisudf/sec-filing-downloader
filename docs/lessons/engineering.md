@@ -150,3 +150,23 @@ _ADR_FRAC_TOL_TIGHT = 0.08, 0.01` 这一行留在了原文件，搬走的函数�
 - **次数类的限制先占名额再做事**，做成了再退；不要做完才记。
 - 已固化为 `tests/core/test_body_limit.py`、`test_deploy_flags.py::test_server_caps_websocket_messages`、
   `test_mobile_login_hardening.py::test_parallel_guesses_are_all_counted`。
+
+---
+
+## 2026-12-26 · 部分失败时，提示、缓存、停手三件事要一起改
+
+**现象**：SEC 限流时，内部人那块写着「刷新可补齐」，刷新一小时都是同一份残缺结果；增发那块少读一份招股书，页面却写「最近
+定价增发是去年」；代码表过期后刷新失败，整站 500，而内存里明明有昨天的表。
+
+**机制**：每个取数函数都做了「单份失败就跳过」，但跳过之后没人管：结果照样按完整的缓存一小时，缺了哪份只在日志里，
+对方已经在拒绝了还逐份往下试。各模块又各自掐间隔，几块卡片同时加载就超过 SEC 每秒 10 次的上限，自己招来限流。
+
+**改了什么**：全进程共用一个 SEC 请求间隔（`valuation/sec_rate.py`）；没取全的结果只缓存 90 秒；连着几份失败就停手，
+用已经取到的；缺的份数传到页面。SEC 出错统一转成一句中文，不再是光秃秃的 500。网页脚本加了能真跑起来的测试
+（`tests/test_web_pages.py`），之前只查语法。
+
+**教训**：
+- **写「容错」时把三件事一起想**：用户看到什么、这份残缺结果留多久、对方在拒绝时还发不发。
+- **限速要按对方怎么数来做**：SEC 按 IP 数，就只能有一个间隔，不能每个模块一个。
+
+已固化为：tests/services/test_sec_requests.py、tests/valuation/test_fetch_insider.py、tests/services/test_offering_service.py。

@@ -930,20 +930,3 @@ def test_outbox_goes_with_the_account(phones):
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("DELETE FROM users WHERE name = 'alice'")
     assert store.pending_briefs() == []
-
-
-def test_sec_requests_share_one_gap(monkeypatch):
-    """几份同时处理、加上轮询：所有去 SEC 的请求排一个队，间隔不小于 REQUEST_GAP。"""
-    monkeypatch.setattr(edgar, "REQUEST_GAP", 0.05)
-    stamps = []
-
-    async def go():
-        loop = asyncio.get_running_loop()
-
-        async def one():
-            await me._sec_gap(None)
-            stamps.append(loop.time())
-        await asyncio.gather(*(one() for _ in range(5)))
-    asyncio.run(go())
-    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
-    assert len(stamps) == 5 and min(gaps) >= 0.045

@@ -351,3 +351,57 @@ def test_build_sec_down_is_transient(fast):
         fi.build_insider("SOFI", "x@y.z", SOFI, 1, today=date(2026, 10, 5),
                          transport=_transport({}, {}, [], fail=True))
     assert e.value.transient
+
+
+def test_federal_holidays_do_not_count_as_business_days():
+    # 周五 6/19（六月节）SEC 不收件：周四成交、下周一申报是第 1 个工作日
+    assert fi._busdays("2026-06-18", "2026-06-22") == 1
+    assert fi._busdays("2026-11-25", "2026-11-30") == 2          # 感恩节，黑五照常收件
+
+
+def _many(n):
+    subs = {"CIK0001818874.json": _subs([("4", f"0001-26-{i}", "2026-06-16", f"f{i}.xml")
+                                         for i in range(n)])}
+    return subs, {f"f{i}.xml": form4_xml(rows=[txn(100 + i, 1.0)]) for i in range(n)}
+
+
+def test_stops_when_sec_starts_refusing(fast):
+    """第 5 份起 SEC 回 403：原来会把剩下的逐份试完（每份两次、各等一秒半）。"""
+    subs, docs = _many(30)
+    calls = []
+
+    def handler(req):
+        name = req.url.path.rsplit("/", 1)[-1]
+        calls.append(name)
+        if name.endswith(".json"):
+            return httpx.Response(200, json=subs[name])
+        return httpx.Response(200, content=docs[name]) if len(calls) <= 5 else httpx.Response(403)
+    d = fi.build_insider("SOFI", "x@y.z", SOFI, 1, today=date(2026, 10, 5),
+                         transport=httpx.MockTransport(handler))
+    assert len(d["rows"]) == 4 and d["missing"] == 26
+    assert len(calls) == 5 + 2 * fi.STOP_AFTER
+
+
+def test_cached_filings_are_still_used_after_stopping(fast):
+    subs, docs = _many(12)
+    # 先把最后两份取到本机
+    tail = {"CIK0001818874.json": _subs([("4", f"0001-26-{i}", "2026-06-16", f"f{i}.xml") for i in (10, 11)])}
+    fi.build_insider("SOFI", "x@y.z", SOFI, 1, today=date(2026, 10, 5), transport=_transport(tail, docs, []))
+
+    def handler(req):
+        name = req.url.path.rsplit("/", 1)[-1]
+        if name.endswith(".json"):
+            return httpx.Response(200, json=subs[name])
+        return httpx.Response(200, content=docs[name]) if name == "f0.xml" else httpx.Response(503)
+    d = fi.build_insider("SOFI", "x@y.z", SOFI, 1, today=date(2026, 10, 5),
+                         transport=httpx.MockTransport(handler))
+    assert sorted(r["shares"] for r in d["rows"]) == [100, 110, 111] and d["missing"] == 9
+
+
+def test_a_few_broken_files_do_not_stop_the_rest(fast):
+    subs, docs = _many(8)
+    for i in range(4):
+        docs[f"f{i}.xml"] = b"<ownershipDocument><broken"
+    d = fi.build_insider("SOFI", "x@y.z", SOFI, 1, today=date(2026, 10, 5),
+                         transport=_transport(subs, docs, []))
+    assert len(d["rows"]) == 4 and d["missing"] == 4

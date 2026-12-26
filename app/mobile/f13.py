@@ -44,6 +44,7 @@ from lxml import etree
 from app.core import edgar
 from app.core.common import bounded_lock
 from app.mobile import quotes as mobile_quotes
+from valuation.us_holidays import federal_holidays
 
 log = logging.getLogger(__name__)
 
@@ -78,38 +79,6 @@ TOP_N = 3
 # --------------------------------------------------------------------------
 # 季度和截止日
 # --------------------------------------------------------------------------
-
-def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
-    d = date(year, month, 1)
-    d += timedelta(days=(weekday - d.weekday()) % 7)
-    return d + timedelta(weeks=n - 1)
-
-
-def _last_weekday(year: int, month: int, weekday: int) -> date:
-    d = date(year, month + 1, 1) - timedelta(days=1) if month < 12 else date(year, 12, 31)
-    return d - timedelta(days=(d.weekday() - weekday) % 7)
-
-
-def _observed(d: date) -> date:
-    return d - timedelta(days=1) if d.weekday() == 5 else d + timedelta(days=1) if d.weekday() == 6 else d
-
-
-def federal_holidays(year: int) -> set[date]:
-    """SEC 不收件的联邦假日（落在周末的按惯例挪到周五 / 周一）。"""
-    return {
-        _observed(date(year, 1, 1)),
-        _nth_weekday(year, 1, 0, 3),        # 马丁·路德·金纪念日
-        _nth_weekday(year, 2, 0, 3),        # 总统日
-        _last_weekday(year, 5, 0),          # 阵亡将士纪念日
-        _observed(date(year, 6, 19)),
-        _observed(date(year, 7, 4)),
-        _nth_weekday(year, 9, 0, 1),        # 劳动节
-        _nth_weekday(year, 10, 0, 2),       # 哥伦布日
-        _observed(date(year, 11, 11)),
-        _nth_weekday(year, 11, 3, 4),       # 感恩节
-        _observed(date(year, 12, 25)),
-    }
-
 
 def deadline(quarter_end: date) -> date:
     """这一季 13F 的截止日：季末后 45 天，碰上周末或联邦假日往后顺延。
@@ -242,20 +211,13 @@ def combine(filings: list[dict]) -> dict[str, list[float]] | None:
 # --------------------------------------------------------------------------
 
 class _Sec:
-    """SEC 请求：串行、每次间隔 REQUEST_GAP（限速 10 次/秒）。"""
+    """SEC 请求：串行（间隔由 edgar._client 管），出错就抛。"""
 
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
-        self.last = 0.0
 
     async def get(self, url: str) -> httpx.Response:
-        wait = self.last + edgar.REQUEST_GAP - time.monotonic()
-        if wait > 0:
-            await asyncio.sleep(wait)
-        try:
-            r = await self.client.get(url)
-        finally:
-            self.last = time.monotonic()
+        r = await self.client.get(url)
         r.raise_for_status()
         return r
 

@@ -264,3 +264,61 @@ def test_atm_sales_timeline_includes_8k_after_report():
         ("2026-08-13", "2026-09-15", "sale", 29_300_000, 66.35, "8-K", True),
     ]
     assert s["eightk_scanned"] == 1
+
+
+# ---- 有几份没取到：读到的照给，说清楚缺哪份，这次的结果不久留 ----
+
+ATM_ROWS = [row("0000000000-26-000020", "424B5", "2026-05-20", "rk26.htm"),
+            {**row("0000000000-26-000030", "10-Q", "2026-08-07", "q.htm"), "reportDate": "2026-06-30"},
+            {**row("0000000000-26-000040", "8-K", "2026-09-15", "pr_8k.htm"), "items": "8.01"}]
+
+
+def _run_with(status_of, rows=ATM_ROWS):
+    base, _ = make_handler(rows)
+    seen = []
+
+    def handler(req):
+        name = req.url.path.rsplit("/", 1)[-1]
+        seen.append(name)
+        return httpx.Response(status_of[name]) if name in status_of else base(req)
+    return run(handler), seen
+
+
+def test_unread_newer_prospectus_is_counted():
+    handler, _ = make_handler(BASE_ROWS, fail=("atm.htm",))
+    r = run(handler)
+    assert r["unread"] == 1 and r["partial"] is True
+    handler, _ = make_handler(BASE_ROWS)
+    r = run(handler)
+    assert r["unread"] == 0 and r["partial"] is False
+
+
+def test_failed_8k_keeps_what_the_report_said():
+    r, _ = _run_with({"index.json": 500})
+    whole, _ = _run_with({})
+    from_report = [e for e in whole["atm_sales"]["entries"] if e["source_form"] == "10-Q"]
+    assert from_report and r["atm_sales"]["entries"] == from_report
+    assert "1 份 8-K 没取到" in r["warning"] and r["partial"]
+
+
+def test_failed_report_keeps_the_8k():
+    r, _ = _run_with({"q.htm": 503})
+    assert [e["source_form"] for e in r["atm_sales"]["entries"]] == ["8-K"]
+    assert "10-Q（2026-06-30）没取到" in r["warning"]
+
+
+def test_403_on_extras_stops_asking_but_keeps_the_covers():
+    r, seen = _run_with({"q.htm": 403})
+    assert r["atm_programs"] and "index.json" not in seen
+    assert "10-Q（2026-06-30）没取到" in r["warning"] and "1 份 8-K 没取到" in r["warning"]
+
+
+def test_sales_without_a_price_are_not_written_to_disk(monkeypatch):
+    """Yahoo 偶尔取不到价：这次先不列，也不落盘，下次取到价就对了。"""
+    monkeypatch.setattr(svc, "_yahoo_closes", lambda *a: {})
+    r, _ = _run_with({})
+    assert "没取到股价，先不列" in r["warning"] and r["partial"]
+    monkeypatch.setattr(svc, "_yahoo_closes", lambda *a: dict(CLOSES))
+    r, _ = _run_with({})
+    sales = [e for e in r["atm_sales"]["entries"] if e["source_form"] == "10-Q" and e["kind"] == "sale"]
+    assert 135.62 in [e["avg_price"] for e in sales] and all(e["avg_price"] < 1000 for e in sales)
