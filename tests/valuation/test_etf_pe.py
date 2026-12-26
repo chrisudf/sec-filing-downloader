@@ -515,13 +515,13 @@ def test_partial_refresh_keeps_previous_row(tmp_path, monkeypatch):
     monkeypatch.setattr(ep, "compute", lambda out_dir=None: {
         "SPY": {"ticker": "SPY", "close": 3, "px_date": "2026-12-03"},
         "QQQ": {"ticker": "QQQ", "skip": "成分股合成失败：429"}})
-    ep.run(tmp_path)
+    assert ep.run(tmp_path) == ["SPY"]                       # 沿用旧行的不算这次算出来的
     rows = {r["ticker"]: r for r in ep.load(tmp_path)["rows"]}
     assert rows["SPY"]["close"] == 3 and rows["SPY"]["asof"] == "2026-12-03"
     assert rows["QQQ"]["close"] == 2 and rows["QQQ"]["asof"] == "2026-12-02"
     monkeypatch.setattr(ep, "compute", lambda out_dir=None: {"SPY": {"ticker": "SPY", "skip": "x"},
                                                              "QQQ": {"ticker": "QQQ", "skip": "x"}})
-    assert ep.run(tmp_path) is None and len(ep.load(tmp_path)["rows"]) == 2   # 全失败不动文件
+    assert ep.run(tmp_path) == [] and len(ep.load(tmp_path)["rows"]) == 2   # 全失败不动文件
 
 
 def test_fetch_one_falls_back_when_internal_api_changes(monkeypatch):

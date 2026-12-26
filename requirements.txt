@@ -18,6 +18,8 @@ anthropic==2.25.0
 openai==3.76.1
 
 # ---- 上面这些带进来的 ----
+# pydantic-core 和 httpcore2 不写：pydantic、httpx2 各自要求一个固定的版本，这里再写一遍，
+# 每周的升级 PR 会把两边升得对不上
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
@@ -32,7 +34,6 @@ docstring-parser==0.18.0
 et-xmlfile==2.0.0
 h11==0.16.0
 httpcore==1.0.9
-httpcore2==2.18.2
 httptools==0.9.0
 httpx2==2.18.2
 idna==3.22
@@ -49,7 +50,6 @@ pyasn1==0.6.5
 pyasn1-modules==0.4.2
 pycparser==3.12
 pydantic==2.14.4
-pydantic-core==2.50.5
 python-dateutil==4.0.0
 python-dotenv==1.2.5
 pytz==2026.6

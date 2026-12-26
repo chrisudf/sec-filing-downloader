@@ -1345,8 +1345,8 @@ def main():
 
 def run_table(a, email) -> bool:
     """整表（或 --tickers 的部分表）：逐只取数、落盘，再算额外的票和 SPY/QQQ 合成。
-    返回是不是每一步都成了（ETF 合成出错、一只都没算出来算没成）；主表没写成直接退出。"""
-    ok = True
+    返回这次算不算成（报不报平安）：过半的个股没取到、有 ETF 没合成出来都算没成，哪怕文件照写了——
+    沿用旧行的表看着是好的，只有这里知道它没更新。一只个股都没取到就直接退出。"""
     intraday = us_market_open()
     tickers = load_watchlist(a.watchlist, a.tickers)
     # --tickers 是只看几只的手工跑法，不带额外的票
@@ -1357,6 +1357,7 @@ def run_table(a, email) -> bool:
         # 「[i/n] 票」是 app/services/pe_rank_service.py 解析进度的格式，改这里要同步改那边
         print(f"[{i}/{total}] {t}", file=sys.stderr, flush=True)
         rows.append(collect(t, kind, email))
+    ok = sum(map(failed, rows)) * 2 <= sum(kind not in SKIP_KINDS for _, kind in tickers)
 
     asof = date.today().isoformat()
     gen = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1397,9 +1398,10 @@ def run_table(a, email) -> bool:
     if not (a.tickers or a.no_etf or os.environ.get("PE_RANK_ETF") == "0"):
         try:
             import etf_pe
-            p = etf_pe.run(out)
-            print(f"ETF 成分股合成：{p or '一只都没算出来，沿用上一份'}", file=sys.stderr)
-            ok = p is not None
+            missing = etf_pe.SUPPORTED - set(etf_pe.run(out))
+            print("ETF 成分股合成：" + (f"{'、'.join(sorted(missing))} 没算出来，沿用上一份" if missing else "都算出来了"),
+                  file=sys.stderr)
+            ok = ok and not missing
         except Exception as e:                           # noqa: BLE001
             print(f"ETF 成分股合成失败：{e}", file=sys.stderr)
             ok = False

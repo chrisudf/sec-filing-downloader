@@ -449,7 +449,7 @@ powershell -ExecutionPolicy Bypass -File scripts\mobile_backup_pull.ps1 -Server 
 
 | 变量 | 配在哪 | 任务 | 建议的周期 / 宽限 |
 |---|---|---|---|
-| `PE_RANK_HEARTBEAT_URL` | `deploy/.env` | 每日 PE 表（SPY/QQQ 合成没成也算失败） | cron `0 10 * * 2-6` / 2 小时 |
+| `PE_RANK_HEARTBEAT_URL` | `deploy/.env` | 每日 PE 表（过半个股没取到、SPY 或 QQQ 没合成出来也算失败） | cron `0 10 * * 2-6` / 2 小时 |
 | `F13_HEARTBEAT_URL` | `deploy/.env` | 每日 13F | cron `0 12 * * *` / 2 小时 |
 | `MOBILE_BACKUP_HEARTBEAT_URL` | `deploy/.env` | 每日账号库备份 | cron `30 3 * * *` / 2 小时 |
 | `SEC_BACKUP_PULL_HEARTBEAT_URL` | 本机的用户环境变量 | 本机拉备份 | 1 天 / 2 天（电脑可能没开） |

@@ -639,9 +639,9 @@ def compute(etfs=None, out_dir: Path | None = None) -> dict[str, dict]:
     return out
 
 
-def run(out_dir: Path | None = None) -> Path | None:
-    """算全部 SUPPORTED，写 reports/pe_rank/etf_pe.json（原子写）。一只都没算出来就不写，
-    读表的地方继续用上一份（行里有自己的日期）。"""
+def run(out_dir: Path | None = None) -> list[str]:
+    """算全部 SUPPORTED，写 reports/pe_rank/etf_pe.json（原子写），返回这次真算出来的那几只。
+    一只都没算出来就不写，读表的地方继续用上一份（行里有自己的日期）。"""
     out_dir = out_dir or OUT_DIR
     res = compute(out_dir=out_dir)
     good = {e: r for e, r in res.items() if "skip" not in r}
@@ -649,7 +649,8 @@ def run(out_dir: Path | None = None) -> Path | None:
         if "skip" in r:
             print(f"{e}: {r['skip']}", file=sys.stderr)
     if not good:
-        return None
+        return []
+    fresh = sorted(good)
     # 只算出一部分：没算出来的那只保留上一份的行（行里有自己的日期），不让它退回「SEC 没有 EPS」
     prev = load(out_dir) or {}
     for r in prev.get("rows") or []:
@@ -663,7 +664,7 @@ def run(out_dir: Path | None = None) -> Path | None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(doc, ensure_ascii=False, allow_nan=False), encoding="utf-8")
     os.replace(tmp, path)
-    return path
+    return fresh
 
 
 def load(out_dir: Path | None = None) -> dict | None:
@@ -712,7 +713,7 @@ if __name__ == "__main__":
         s_.reconfigure(encoding="utf-8", errors="replace")
     t0 = time.time()
     if len(sys.argv) > 1 and sys.argv[1] == "--write":
-        print(run() or "一只都没算出来，没写文件")
+        print("、".join(run()) or "一只都没算出来，没写文件")
         sys.exit(0)
     etfs = sys.argv[1].upper().split(",") if len(sys.argv) > 1 else None
     for e, r in compute(etfs).items():
