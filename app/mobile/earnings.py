@@ -680,7 +680,7 @@ async def flush_outbox(post=None, now: datetime | None = None, fcm_post=None) ->
                 log.warning("财报速看推送给 %s: %s", user["name"], err)
             if result["tickets"]:
                 await asyncio.to_thread(store.add_tickets, result["tickets"], now.timestamp())
-            if result["retry"]:
+            if mobile_push.again(result, ("brief", *key)):
                 done = set(result["direct"])
                 _direct_sent[key] = already | {(d["token"], d.get("fcm")) for d in todo
                                                if d["token"] in done}

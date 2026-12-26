@@ -62,3 +62,5 @@
 | 2026-12-26 · 部分失败时，提示、缓存、停手三件事要一起改 | [engineering](docs/lessons/engineering.md) |
 | 2026-12-26 · 霍尼韦尔的 P/S 低了四分之一：分拆被当成了拆股 | [valuation](docs/lessons/valuation.md) |
 | 2026-12-26 · 两版对比说「69 家完全一样」，其实两边都是空的 | [engineering](docs/lessons/engineering.md) |
+| 2026-12-26 · 自己加的票当天的事晚一天才推，动态页里没有 | [mobile](docs/lessons/mobile.md) |
+| 2026-12-26 · 「没有数据」被当成一个值拿去比 | [mobile](docs/lessons/mobile.md) |

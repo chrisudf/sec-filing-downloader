@@ -20,6 +20,7 @@ from app.core import edgar
 from app.core import symbol_dir
 from app.core.common import validate_ticker
 from app.mobile import history as mobile_history
+from app.mobile import quotes as mobile_quotes
 from app.mobile import store
 from app.services import pe_ondemand
 from app.services import pe_rank_service
@@ -294,7 +295,23 @@ class Ctx:
         return effective_zone(d, None, allow_default=self.allow_default)
 
     def zone(self, ticker: str) -> dict | None:
-        return effective_zone(self.default_zone(ticker), self.user_zones.get(ticker))
+        """生效的价值区。自己填的那个是拆股前填的话多一个 split（"1 拆 10 @ 2026-12-28"）：
+        数字照样给用户看，但不能拿现在的价去比。"""
+        z = effective_zone(self.default_zone(ticker), self.user_zones.get(ticker))
+        split = self._split(ticker) if z else None
+        return {**z, "split": split[1]} if split and before_split(z, split[0]) else z
+
+    def _split(self, ticker: str) -> tuple[str, str] | None:
+        """(哪天, 怎么说)：到这份扫描那天为止，这只票最近一次拆股 / 合股。scanner 只检查有默认区间
+        的票，其余的靠取报价时顺便看到的那份。扫描那天还没拆的不算：那时的价和价值区对得上。"""
+        found = []
+        m = SPLIT_RE.search((self.results.get(ticker) or {}).get("zone_invalid") or "")
+        if m:
+            found.append((m.group(1), m.group(0)))
+        s = mobile_quotes.known_split(ticker)
+        if s and s["day"] <= ((self.scan or {}).get("generated_et") or "")[:10]:
+            found.append((s["day"], f"{mobile_quotes.split_label(s)} @ {s['day']}"))
+        return max(found) if found else None
 
     def near_pct(self, ticker: str) -> float:
         return (self.cfg["tickers"].get(ticker) or {}).get("near_pct", self.cfg["near_pct"])
@@ -345,8 +362,23 @@ class Ctx:
                 "rows": [self.row(t) for t in self.tickers]}
 
 
-def snapshot_row(row: dict) -> dict:
-    """推送轮询记的那一小份：这只票按这个用户的价值区的状态和位置。"""
+SPLIT_RE = re.compile(r"[^（(]*@ (\d{4}-\d{2}-\d{2})")     # "拆股 3:1 @ 2026-11-05"
+
+
+def before_split(zone: dict, day: str) -> bool:
+    """这个价值区是不是 day（拆股生效日）以前定的。没标日期的当作是。"""
+    return str(zone.get("asof") or "") < day
+
+
+def snapshot_row(row: dict) -> dict | None:
+    """推送轮询记的那一小份：这只票按这个用户的价值区的状态和位置。这次没取到行情的返回 None ——
+    「数据不足」不是行情变化，记进去的话当天和恢复那天各推一条假的，真跌破下沿反而比不出来。
+
+    价值区是拆股前填的：位置和价值区标签都不作数，只留不看价值区的那部分状态。"""
+    if row["close"] is None or row["state"] in (None, "NO_DATA"):
+        return None
+    if (row["zone"] or {}).get("split"):
+        return {"state": base_state(row["state"]), "where": None}
     return {"state": row["state"], "where": (row["zone_pos"] or {}).get("where")}
 
 
@@ -354,7 +386,8 @@ def resnapshot(ctx: Ctx, ticker: str) -> None:
     """用户改了一只票的价值区之后，把推送快照里这只票对齐到新区间。
 
     不对齐的话，下一次尾盘会把「区间变了导致的标签变化」当成行情变化推出去。
-    最近一份不是尾盘扫描时（状态是盘中价算的）直接删掉这一行：下次尾盘只重新记，不报。"""
+    最近一份不是尾盘扫描（状态是盘中价算的）、或者那份里没取到它的行情时，直接删掉这一行：
+    下次尾盘只重新记，不报。"""
     closing = (ctx.scan or {}).get("mode") == "close"
     row = snapshot_row(ctx.row(ticker)) if closing and ticker in ctx.results else None
     store.set_snapshot_row(ctx.user["id"], ticker, row)
@@ -406,6 +439,15 @@ def insider_count_key(ctx: Ctx, ticker: str) -> str:
     return f"insider:{ticker}:{s.get('n')}:{s.get('n_buyers')}"
 
 
+def usd_short(v: float) -> str:
+    """25100 → $25K，2.5e6 → $2.5M。scanner 从 2.5 万美元起收，全按百万写的话小的都成了 $0.0M。"""
+    if v >= 999_500_000:
+        return f"${v / 1e9:.2f}B"
+    if v >= 999_500:
+        return f"${v / 1e6:.1f}M"
+    return f"${v / 1e3:.0f}K" if v >= 1000 else f"${v:.0f}"
+
+
 def feed_items(ctx: Ctx) -> list[dict]:
     """最近一份扫描里和这个用户名单有关的事。不存历史：换一份扫描就换一批。
 
@@ -447,7 +489,11 @@ def feed_items(ctx: Ctx) -> list[dict]:
                 add("state", t, day, f"{label(shown_prev, shown_prev)} → {label(cur, cur)}",
                     tier="important" if cur in ZONE_STATES + RIGHT_SIDE else "headline")
 
-        if row["below_floor"]:
+        if zone and zone.get("split"):
+            add("floor", t, day, f"价值区是拆股前填的（{zone['split']}），请重新设",
+                detail=f"价值区 {zone['lo']:g}–{zone['hi']:g}", tier="important",
+                ident=f"floor:{t}:split:{zone['split']}")
+        elif row["below_floor"]:
             add("floor", t, day, f"低于价值区下沿 {-row['zone_pos']['pct']:.0f}%",
                 detail=f"价值区 {zone['lo']:g}–{zone['hi']:g}"
                        f"（{'自己填的' if zone['source'] == 'user' else '默认'}）",
@@ -464,7 +510,7 @@ def feed_items(ctx: Ctx) -> list[dict]:
             value = ins.get("value")
             add("insider", t, day,
                 f"近 {ins.get('window_days')} 天 {ins.get('n_buyers')} 名内部人买入"
-                + (f"，合计 ${value / 1e6:.1f}M" if value else ""),
+                + (f"，合计 {usd_short(value)}" if value else ""),
                 tier="important" if ins.get("cluster") else "headline",
                 # 汇总是滚动窗口，天天都在；有新报上来的买入才算新的一件事
                 ident=insider_keys(ctx, t)[0])
@@ -480,6 +526,18 @@ def feed_items(ctx: Ctx) -> list[dict]:
     return items
 
 
+CALENDAR_KINDS = ("earnings", "exdiv")
+
+
+def _moved(item: dict, said: dict) -> bool:
+    """这个财报日 / 除息日后来改了吗：那天之前最后一份取到日历的扫描说的是别的日期，就是改了。
+    只看那天之前的：到了当天，Yahoo 可能已经换成下一季的日期，不算改期。"""
+    if item["kind"] not in CALENDAR_KINDS:
+        return False
+    before = [d for gen, d in said.get((item["kind"], item["ticker"]), []) if gen < item["date"]]
+    return bool(before) and before[-1] != item["date"]
+
+
 FEED_HISTORY_MAX_ITEMS = 500    # 带历史的动态最多回这么多条（最新的），再多手机也翻不完
 
 
@@ -491,6 +549,7 @@ def feed_history(ctx: Ctx, days: int, *, now: float | None = None) -> tuple[list
     刚加进名单的票马上能看到它前几天的事，删掉的票不再出现；改过价值区的话，「低于下沿」和
     状态变化按新区间重判，和当时推送里说的可能不一样。
     同一件事（id 一样）在好几份扫描里都有时只留最早那次：ts / scan 就是它第一次出现的那份。
+    财报 / 除息改了日期的，只留改过以后的那个。
     最近一份扫描不管多旧都算进来（长假里窗口内可能一份都没有），所以结果不会比不带 days 时少。"""
     now = time.time() if now is None else now
     mobile_history.record(ctx.sdir, now=now)
@@ -503,8 +562,14 @@ def feed_history(ctx: Ctx, days: int, *, now: float | None = None) -> tuple[list
         scans.sort(key=lambda s: s["ts"])
     seen: dict[str, dict] = {}
     buys: set[str] = set()          # 前面各份扫描里见过的每一笔内部人买入
+    said: dict[tuple[str, str], list[tuple[str, str]]] = {}     # (哪类, 代码) -> [(扫描日, 说的日期)]
     for snap in scans:
         at = ctx.at(snap)
+        gen = (snap.get("generated_et") or "")[:10]
+        for r in snap["results"]:
+            for kind in CALENDAR_KINDS:
+                if r.get(kind):             # 空的是没取到，不是取消
+                    said.setdefault((kind, r.get("symbol")), []).append((gen, r[kind]))
         for item in feed_items(at):
             if item["kind"] == "insider":
                 # 要看所有笔，不能只看排第一的：老的一笔被修正申报后会排到最前，编号就换了
@@ -517,7 +582,7 @@ def feed_history(ctx: Ctx, days: int, *, now: float | None = None) -> tuple[list
                     continue
                 item = {**item, "id": new[0]}
             seen.setdefault(item["id"], {**item, "ts": snap["ts"], "scan": snap.get("generated_et")})
-    items = list(seen.values())
+    items = [i for i in seen.values() if not _moved(i, said)]
     # 和 feed_items 一个排法：日期新到旧，同一天里要紧的在前；再相同的，后出现的在前
     items.sort(key=lambda i: i["ts"], reverse=True)
     items.sort(key=lambda i: TIER_ORDER.get(i["tier"], 3))
@@ -548,7 +613,10 @@ def card(ctx: Ctx, ticker: str) -> dict:
                                             "from_52w_high_pct")} if res else None),
         "valuation": v,
         "events": ev.get("events") or [],
-        "events_error": ev.get("events_error"),
+        # app 只有这一个地方说明「为什么是空的」，前面固定写着「这次没取到：」，所以没查的、
+        # 查不了的也放在这里 —— 空着的话它会显示「没有」
+        "events_error": ev.get("events_error") or ev.get("events_note"),
         "insider": ev.get("insider"),
+        "insider_error": ev.get("insider_error") or ev.get("insider_note"),
         "vp": tc._vp(tech.get("vp")),
     }

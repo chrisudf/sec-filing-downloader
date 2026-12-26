@@ -28,6 +28,7 @@ from pathlib import Path
 
 from fastapi import APIRouter
 
+from app.core import symbol_dir
 from app.core.common import validate_ticker
 from app.services import pe_rank_service
 
@@ -223,18 +224,40 @@ def scanner_block(ticker: str, scanner_dir: Path | None = None) -> dict | None:
     }
 
 
+NOT_CHECKED = "自己加的票只查看的人最多的前 40 只，这只没轮到"      # 40 = scanner extras.EVENTS_TOP
+
+
+def _no_filings(ticker: str) -> bool:
+    """ETF、指数、加密货币: 没有 8-K 和内部人这回事。认不出来的 (代码目录没加载) 当作有。"""
+    return (ticker.startswith("^") or ticker.endswith("-USD")
+            or bool((symbol_dir.lookup(ticker) or {}).get("etf")))
+
+
 def events_block(r: dict) -> dict:
     """一条 scanner 结果里的申报和内部人买入 -> 卡片上那两块。主名单的票和手机用户
-    自己加的票 (extra_results) 是同一个形状, 都从这里出。"""
-    k8 = r.get("8k") or {}
-    ins = (r.get("insider") or {}).get("summary") or {}
+    自己加的票 (extra_results) 是同一个形状, 都从这里出。
+
+    空的要说清是哪一种: events_error 是取数失败; events_note 是这次没查 / 查不了 (外国发行人交的
+    6-K 不在这里); 两个都没有才是真没有。ETF 和指数本来就没有这两样, 不算失败。"""
+    k8, insider = r.get("8k") or {}, r.get("insider") or {}
+    ins = insider.get("summary") or {}
+    fund = _no_filings(r.get("symbol") or "")
+
+    def unchecked(key):         # scanner 给没查的票明确写 None
+        return not fund and r.get("extra") and key in r and r[key] is None
+    note = (NOT_CHECKED if unchecked("8k")
+            else "外国发行人，交的是 6-K，这里只看 8-K 和增发"
+            if k8.get("foreign") and not k8.get("events") and not k8.get("error") else None)
     return {
         "events": [{"tier": e.get("tier"), "mark": TIER_MARK.get(e.get("tier"), ""),
                     "form": e.get("form"), "filed": e.get("filed"),
                     "labels": " · ".join(f"{i} {n}".strip() for i, n, _l in e.get("labels", [])),
                     "snippet": e.get("snippet"), "url": e.get("url")}
                    for e in k8.get("events", [])],
-        "events_error": k8.get("error"),
+        "events_error": None if fund else k8.get("error"),
+        "events_note": note,
+        "insider_error": None if fund else insider.get("error"),
+        "insider_note": NOT_CHECKED if unchecked("insider") else None,
         "insider": ({"n": ins.get("n"), "n_buyers": ins.get("n_buyers"),
                      "value": ins.get("value"), "avg_price": ins.get("avg_price"),
                      "cluster": ins.get("cluster"), "window_days": ins.get("window_days")}

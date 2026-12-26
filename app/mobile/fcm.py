@@ -26,6 +26,8 @@ from pathlib import Path
 
 import httpx
 
+from app.core import tls
+
 log = logging.getLogger("mobile_fcm")
 
 SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
@@ -118,7 +120,7 @@ async def send(items: list[tuple[str, dict]], post=None) -> dict:
         return out
 
     sem = asyncio.Semaphore(CONCURRENCY)
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with httpx.AsyncClient(timeout=15, verify=tls.context()) as client:
         send_one = post or (lambda p, t, b: _post(client, p, t, b))
 
         async def one(fcm: str, msg: dict):

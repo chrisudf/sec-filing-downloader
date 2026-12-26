@@ -316,3 +316,76 @@ def test_insider_item_from_a_pre_upgrade_snapshot_is_not_doubled(hist):
     _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings=None, **_insider(*buys))], "close", D30_CLOSE)
     d = [i for i in _feed(client, h, days=14)["items"] if i["kind"] == "insider"]
     assert [i["ts"] for i in d] == [_ts(D27_CLOSE)]
+
+
+def _two_pass(sdir, main, extra, generated, meta=None, mode="close"):
+    """scanner 的真实写法：同一次扫描写两遍，第二遍才有 extra_meta。"""
+    global _MTIME
+    _MTIME += 1
+    src = sdir / "reports" / f"latest-{mode}.json"
+    src.write_text(json.dumps({"mode": mode, "generated_et": generated, "regime": {}, "results": main,
+                               "extra_results": extra, **({"extra_meta": meta} if meta else {})}),
+                   encoding="utf-8")
+    os.utime(src, ns=(_MTIME * 10**9, _MTIME * 10**9))
+    return mh.record(sdir, now=NOW)
+
+
+def test_second_pass_of_a_scan_replaces_the_first(hist):
+    client, login, sdir = hist
+    h = login("alice")
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAA", "NEW"]}, headers=h)
+    main = [_res("AAA", "LEFT_ZONE", 95.0, prev="LEFT_ZONE", earnings=None)]
+    old = _res("NEW", "TREND", 50.0, prev="TREND", earnings=None)
+    new = _res("NEW", "PULLBACK", 45.0, prev="TREND", earnings=None,
+               **_filing("https://www.sec.gov/new.htm", "2026-11-30"))
+    assert _two_pass(sdir, main, [old], D30_CLOSE) == 1
+    assert _two_pass(sdir, main, [new], D30_CLOSE, {"n": 1}) == 1
+    got = {i["kind"] for i in _feed(client, h, days=14)["items"] if i["ticker"] == "NEW"}
+    assert got == {"stop", "filing"}
+    mh._seen.clear()                                    # 服务重启：同样的内容不重写
+    assert mh.record(sdir, now=NOW) == 0
+
+
+def test_rescheduled_earnings_only_keep_the_new_date(hist):
+    client, login, sdir = hist
+    h = login("alice")
+
+    def dates():
+        return [i["date"] for i in _feed(client, h, days=14)["items"] if i["kind"] == "earnings"]
+
+    def day(mode, generated, earnings):
+        _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, prev="LEFT_ZONE", earnings=earnings)], mode, generated)
+
+    day("close", D27_CLOSE, "2026-12-02")
+    day("open", D30_OPEN, "2026-12-04")
+    assert dates() == ["2026-12-04"]
+    day("close", D30_CLOSE, None)                       # 没取到日历，不算取消
+    assert dates() == ["2026-12-04"]
+
+
+def test_next_quarter_date_on_the_day_itself_is_not_a_reschedule(hist):
+    client, login, sdir = hist
+    h = login("alice")
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings="2026-11-30")], "close", D27_CLOSE)
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, earnings="2027-02-20")], "close", D30_CLOSE)
+    assert [i["date"] for i in _feed(client, h, days=14)["items"] if i["kind"] == "earnings"] == ["2026-11-30"]
+
+
+def test_small_insider_amounts_are_not_zero_million():
+    assert [context.usd_short(v) for v in (900, 25100, 999_400, 999_600, 2.5e6, 1.25e9)] == [
+        "$900", "$25K", "$999K", "$1.0M", "$2.5M", "$1.25B"]
+
+
+def test_split_note_is_dated_from_the_split_on(hist):
+    """拆股前的几份扫描，价和价值区对得上，不该冒出「请重新设」。"""
+    from app.mobile import quotes, store
+    client, login, sdir = hist
+    h = login("alice")
+    client.put("/api/m/me/zones/AAA", json={"lo": 90, "hi": 100}, headers=h)
+    with store.connect() as con:
+        con.execute("UPDATE zones SET updated = '2026-11-01'")
+    quotes._remember_split("AAA", {"day": "2026-11-30", "ratio": 10.0})
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 95.0, prev="LEFT_ZONE", earnings=None)], "close", D27_CLOSE)
+    _scan(sdir, [_res("AAA", "LEFT_ZONE", 9.5, prev="LEFT_ZONE", earnings=None)], "close", D30_CLOSE)
+    got = [i for i in _feed(client, h, days=14)["items"] if i["kind"] == "floor"]
+    assert [i["ts"] for i in got] == [_ts(D30_CLOSE)] and got[0]["title"].endswith("请重新设")

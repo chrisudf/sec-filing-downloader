@@ -26,6 +26,8 @@ from pathlib import Path
 
 import httpx
 
+from app.core import tls
+
 from valuation import sec_rate
 
 log = logging.getLogger(__name__)
@@ -106,7 +108,7 @@ def contact_email() -> str:
 def _client(email: str) -> httpx.AsyncClient:
     headers = {"User-Agent": f"sec-filing-downloader/0.1 ({email})"}
     return httpx.AsyncClient(headers=headers, timeout=30.0, follow_redirects=True,
-                             event_hooks={"request": [_pace]})
+                             verify=tls.context(), event_hooks={"request": [_pace]})
 
 
 async def _get_json(client: httpx.AsyncClient, url: str) -> dict:

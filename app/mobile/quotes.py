@@ -21,40 +21,59 @@
     ext           盘前 / 盘后有成交时：{"session": "pre"|"post", "price", "change_pct"（相对 price）, "time"}；
                   没有则为 null
     market        现在处在哪一段：pre / regular / post / closed（按这只票交易所的时段算）
-取不到的票回 null，app 那一行接着显示扫描里的价。
+    split         近几天有拆股 / 合股时才有：{"day": 纽约日期, "ratio": 1 股变成几股}
+取不到的票回 null，app 那一行接着显示扫描里的价。偶尔一次没取到、而几分钟前刚取到过的，接着给
+那一份（time 照旧，看得出是几点的价）。
 """
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 import httpx
 
+from app.core import tls
 from app.core.common import bounded_lock
 from app.mobile import limit as mobile_limit
+from app.mobile import store
+
+log = logging.getLogger("mobile_quotes")
 
 URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 PARAMS = {"range": "1d", "interval": "1m", "includePrePost": "true"}
-DAILY_PARAMS = {"range": "5d", "interval": "1d"}
-PREV_TTL = 600.0            # 昨收一天只变一次
+DAILY_PARAMS = {"range": "5d", "interval": "1d", "events": "split"}
+PREV_TTL = 600.0            # 昨收一天只变一次（换了交易日马上重取，不等它过期）
 TTL = 15.0                  # 取到的价，15 秒内直接用
 FAIL_TTL = 60.0             # 取不到的，1 分钟内不再问
+KEEP_GOOD = 300.0           # 上一次取到还不超过这么久：这次失败就接着用那一份
+RETRY_TTL = 20.0            # 这种情况下隔多久再问
 MAX_TICKERS = 60            # 一次最多问这么多只（名单上限之内）
 CONCURRENCY = 8
 TIMEOUT = 6.0
 MAX_CACHE = 2000
+SPLIT_DAYS = 7              # 拆股后这么多天内的报价带上 split
 # 所有人加起来，每分钟最多去上游取这么多次
 FETCH = ("quote_fetch", 600, 60.0)
 
 _cache: dict[str, tuple[float, dict | None]] = {}
+_good_at: dict[str, float] = {}                 # 代码 -> _cache 里那份价是什么时候取到的
 _locks: dict[str, asyncio.Lock] = {}
-_prev: dict[str, tuple[float, float]] = {}      # 代码 -> (过期时间, 昨收)
+# 代码 -> (过期时间, 昨收, 这个昨收是对哪个交易日说的)
+_prev: dict[str, tuple[float, float, int]] = {}
+# 代码 -> 最近一次拆股 / 合股。见过的都留着（也存进用户库，重启后读回来）：价值区是不是拆股前填的
+# 要靠它判断，而日线只给最近 5 天。None = 还没从库里读
+_splits: dict[str, dict] | None = None
 
 
 def reset() -> None:
+    global _splits
     _cache.clear()
+    _good_at.clear()
+    _splits = None
     _locks.clear()
     _prev.clear()
 
@@ -110,6 +129,56 @@ def prev_close_from_daily(payload: dict, reg_time: float) -> float | None:
         if isinstance(ts, (int, float)) and _day(ts, offset) < today and _num(c):
             return round(float(c), 4)
     return None
+
+
+def split_from_daily(payload: dict) -> dict | None:
+    """日线里最近一次拆股 / 合股：{"day": 当地日期, "ratio": 1 股变成几股}（1 拆 10 是 10，2 合 1 是 0.5）。"""
+    try:
+        result = payload["chart"]["result"][0]
+        offset = int(result["meta"].get("gmtoffset") or 0)
+        events = list(result["events"]["splits"].values())
+        last = max(events, key=lambda e: e["date"])
+        ratio = _num(last["numerator"]) / _num(last["denominator"])
+        day = datetime.fromtimestamp(last["date"] + offset, timezone.utc).date().isoformat()
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, OSError, OverflowError):
+        return None
+    return {"day": day, "ratio": round(ratio, 6)}
+
+
+def split_label(split: dict) -> str:
+    r = split["ratio"]
+    return f"1 拆 {r:g}" if r >= 1 else f"{1 / r:g} 合 1"
+
+
+def _since(day: str, now: float) -> float:
+    return now - datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp()
+
+
+def _all_splits() -> dict[str, dict]:
+    global _splits
+    if _splits is None:
+        try:
+            _splits = store.get_splits()
+        except Exception:  # noqa: BLE001 —— 读不了库不能拖垮报价
+            log.exception("读拆股记录失败")
+            return {}
+    return _splits
+
+
+def known_split(ticker: str) -> dict | None:
+    """取报价时见过的最近一次拆股；不联网。"""
+    return _all_splits().get(ticker)
+
+
+def _remember_split(ticker: str, split: dict) -> None:
+    known = _all_splits()
+    if known.get(ticker) == split:
+        return
+    known[ticker] = split
+    try:
+        store.save_split(ticker, split["day"], split["ratio"])
+    except Exception:  # noqa: BLE001
+        log.exception("存 %s 的拆股失败", ticker)
 
 
 def parse(payload: dict, now: float, prev_close: float | None = None) -> dict | None:
@@ -169,20 +238,30 @@ async def _fetch(client: httpx.AsyncClient, ticker: str) -> dict | None:
     if intraday is None:
         return None
     now = time.time()
+    try:
+        meta = intraday["chart"]["result"][0]["meta"]
+        reg_time = float(meta["regularMarketTime"])
+        day = _day(reg_time, int(meta.get("gmtoffset") or 0))
+    except (KeyError, IndexError, TypeError, ValueError):
+        reg_time = day = None
+    # 昨收是跟着 price 那个交易日走的：开盘前存下的是「前天」的收盘，一开盘就不能再用
     hit = _prev.get(ticker)
-    prev = hit[1] if hit and now < hit[0] else None
+    prev = hit[1] if hit and now < hit[0] and hit[2] == day else None
     if prev is None:
-        try:
-            reg_time = float(intraday["chart"]["result"][0]["meta"]["regularMarketTime"])
-        except (KeyError, IndexError, TypeError, ValueError):
-            reg_time = None
         daily = await _get_json(client, ticker, DAILY_PARAMS) if reg_time else None
         prev = prev_close_from_daily(daily, reg_time) if daily else None
+        split = split_from_daily(daily) if daily else None
+        if split:
+            await asyncio.to_thread(_remember_split, ticker, split)
         if prev:
             if len(_prev) >= MAX_CACHE:
                 _prev.clear()
-            _prev[ticker] = (now + PREV_TTL, prev)
-    return parse(intraday, now, prev)
+            _prev[ticker] = (now + PREV_TTL, prev, day)
+    quote = parse(intraday, now, prev)
+    split = known_split(ticker)
+    if quote and split and _since(split["day"], now) < SPLIT_DAYS * 86400:
+        quote["split"] = split
+    return quote
 
 
 async def get_quotes(tickers: list[str], fetch=None) -> dict[str, dict | None]:
@@ -205,19 +284,32 @@ async def get_quotes(tickers: list[str], fetch=None) -> dict[str, dict | None]:
                 return
             async with sem:
                 value = await fetch(client, t)
-            _store(t, value)
-            out[t] = value
+            out[t] = _store(t, value)
 
-    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
+    now = time.time()
+    if all((hit := _cache.get(t)) and now < hit[0] for t in tickers):
+        return {t: _cache[t][1] for t in tickers}       # 全在缓存里：不用建网络客户端
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True, verify=tls.context()) as client:
         await asyncio.gather(*(one(client, t) for t in tickers))
     return {t: out.get(t) for t in tickers}
 
 
-def _store(ticker: str, value: dict | None) -> None:
+def _store(ticker: str, value: dict | None) -> dict | None:
+    """存下这次的结果，返回该给调用方的那一份（这次没取到、几分钟前取到过的，还是那一份）。"""
     now = time.time()
+    if value is None:
+        old = _cache.get(ticker)
+        if old and old[1] and now - _good_at.get(ticker, 0) < KEEP_GOOD:
+            _cache[ticker] = (now + RETRY_TTL, old[1])
+            return old[1]
     if len(_cache) >= MAX_CACHE:
         for k in [k for k, (exp, _) in _cache.items() if exp <= now]:
             del _cache[k]
         if len(_cache) >= MAX_CACHE:
             del _cache[min(_cache, key=lambda k: _cache[k][0])]
+        for k in [k for k in _good_at if k not in _cache]:
+            del _good_at[k]
     _cache[ticker] = (now + (TTL if value else FAIL_TTL), value)
+    if value:
+        _good_at[ticker] = now
+    return value

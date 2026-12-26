@@ -586,3 +586,87 @@ def test_finnhub_symbols():
     src = ms.FinnhubSource("k")
     assert src.symbol("BRK.B") == "BRK.B"
     assert src.symbol("BTC-USD") == "BINANCE:BTCUSDT"
+
+
+def test_merge_takes_the_new_prev_close_only_for_the_same_day():
+    """推送流更快时底子旧，但昨收该更新：否则开盘前取的错昨收会跟一整天。"""
+    streamed = quote(price=150.03, prev=156.67, t=OPEN + 600, market="regular")
+    fixed = ms.merge(streamed, quote(price=150.0, prev=151.72, t=OPEN + 300, market="regular"))
+    assert (fixed["price"], fixed["prev_close"], fixed["change"], fixed["change_pct"]) == (150.03, 151.72, -1.69, -1.11)
+    old = ms.merge(streamed, quote(price=151.72, prev=140.0, t=CLOSE - DAY))      # 昨天的底子：昨收不能用
+    assert old["prev_close"] == 156.67
+
+
+def test_crypto_rolls_the_day_at_utc_midnight():
+    ny_midnight, utc_midnight = OPEN + 14 * 3600 + 1800, OPEN + 9 * 3600 + 1800
+    base = quote(price=101000.0, prev=100000.0, t=ny_midnight - 60, market="regular")
+    tick = {"price": 101010.0, "time": ny_midnight + 60, "session": "regular"}
+    day = ms.day_of("BTC-USD")
+    assert ms.apply_tick(base, tick, day)["change_pct"] == 1.01                 # 纽约零点不换昨收
+    base["time"] = utc_midnight - 60
+    assert ms.apply_tick(base, {**tick, "time": utc_midnight + 60}, day)["prev_close"] == 101000.0
+    assert ms.day_of("NVDA") is ms._ny_day
+
+
+class SlowClose(FakeUpstream):
+    """关闭要等一会儿的上游，每条连接各有各的队列。"""
+
+    def __init__(self):
+        super().__init__()
+        self.release = None
+
+    async def __aexit__(self, *a):
+        if self.opened == 1:
+            await self.release.wait()
+        return False
+
+
+def test_phone_joining_while_the_last_one_leaves_keeps_its_data():
+    """切页面：旧连接还在收尾时新连接已经上来了，收尾不能把新连接的底子和订阅清掉。"""
+    up = SlowClose()
+    hub = ms.Hub(connect=up, snapshot=snapshot_of({"AAA": 10.0}))
+
+    async def run():
+        up.release = asyncio.Event()
+        a, b = Inbox(1), Inbox(1)
+        ca, cb = ms.Client(a.send, a.user), ms.Client(b.send, b.user)
+        hub.join(ca)
+        await hub.set_tickers(ca, ["AAA"])
+        await _settle()
+        leaving = asyncio.create_task(hub.leave(ca))
+        await _settle()
+        hub.join(cb)
+        await hub.set_tickers(cb, ["AAA"])
+        await _settle()
+        up.release.set()
+        await leaving
+        assert hub.state["AAA"]["price"] == 10.0 and hub.live and hub._subscribed == {"AAA"}
+        up.push(raw("AAA", 11.0, OPEN + 120, 1))
+        await _settle()
+        assert hub.state["AAA"]["price"] == 11.0
+        await hub.stop()
+
+    asyncio.run(run())
+
+
+def test_flusher_exits_after_kicking_the_last_phone(monkeypatch):
+    monkeypatch.setattr(ms, "FLUSH", 0.01)
+    hub = ms.Hub(connect=FakeUpstream(), snapshot=snapshot_of({"AAA": 1.0}))
+
+    async def run():
+        ok = [True]
+
+        async def send(m):
+            if not ok[0]:
+                raise ConnectionError("gone")
+        c = ms.Client(send, {"id": 1})
+        hub.join(c)
+        await hub.set_tickers(c, ["AAA"])
+        ok[0] = False
+        hub.dirty.add("AAA")
+        await asyncio.sleep(0.1)
+        assert hub.clients == [] and hub._tasks == []
+        left = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        assert left == []
+
+    asyncio.run(run())

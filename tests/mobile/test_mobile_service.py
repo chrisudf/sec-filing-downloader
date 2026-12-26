@@ -80,6 +80,10 @@ def env(tmp_path, monkeypatch):
     from app.mobile import limit as mobile_limit
     mobile_limit.limiter.reset()        # 限流计数在进程内存里，别让上一个用例的请求算到这个头上
     monkeypatch.delenv("MOBILE_TRUST_PROXY", raising=False)
+    from app.mobile import alerts, push, quotes
+    alerts._last.clear()
+    push._unsure.clear()
+    quotes.reset()
     # 公司名来自 SEC 的代码表：测试里一律不联网，表给一份假的
 
     async def no_network():

@@ -26,7 +26,8 @@ def _chart(price=151.72, prev=156.42, reg_time=CLOSE, bars=(), periods=True):
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch, tmp_path):
+    monkeypatch.setenv("MOBILE_DB", str(tmp_path / "quotes.db"))      # 见过的拆股会存进库
     mq.reset()
     yield
     mq.reset()
@@ -248,3 +249,76 @@ def test_lock_table_stays_bounded(monkeypatch):
     monkeypatch.setattr(mq, "bounded_lock", lambda locks, key: common.bounded_lock(locks, key, 5))
     asyncio.run(run())
     assert len(mq._locks) <= 5
+
+
+def _limits():
+    from app.mobile import limit as mobile_limit
+    mobile_limit.limiter.reset()
+
+
+def test_prev_close_is_refetched_when_the_trading_day_changes():
+    """开盘前存下的昨收是对前一个交易日说的，一开盘就要重取，不能等它 10 分钟过期。"""
+    _limits()
+    before = asyncio.run(mq._fetch(FakeClient(_chart(price=151.72, reg_time=CLOSE - 86400), DAILY), "NVDA"))
+    after = asyncio.run(mq._fetch(FakeClient(_chart(price=150.03, reg_time=OPEN + 30), DAILY), "NVDA"))
+    assert before["prev_close"] != after["prev_close"] == 156.67
+
+
+def test_one_failed_fetch_keeps_the_last_good_price(monkeypatch):
+    now, up = [1000.0], [True]
+    monkeypatch.setattr(mq.time, "time", lambda: now[0])
+
+    async def fake(client, t):
+        return {"price": 100.0, "time": 990} if up[0] else None
+
+    def ask():
+        return asyncio.run(mq.get_quotes(["AAA"], fetch=fake))["AAA"]
+
+    assert ask()["price"] == 100.0
+    up[0] = False
+    now[0] += mq.TTL + 1
+    assert ask()["price"] == 100.0                      # 这次没取到：先用刚才那份
+    now[0] += mq.KEEP_GOOD
+    assert ask() is None                                # 太久了就老实说没有
+    now[0] += mq.FAIL_TTL - 1
+    up[0] = True
+    assert ask() is None                                # 1 分钟内不再问
+    now[0] += 2
+    assert ask()["price"] == 100.0
+
+
+def test_cached_quotes_do_not_open_a_client(monkeypatch):
+    async def fake(client, t):
+        return {"price": 1.0}
+
+    asyncio.run(mq.get_quotes(["AAA"], fetch=fake))
+
+    def boom(*a, **k):
+        raise AssertionError("全在缓存里，不该建网络客户端")
+    monkeypatch.setattr(mq.httpx, "AsyncClient", boom)
+    assert asyncio.run(mq.get_quotes(["AAA"]))["AAA"] == {"price": 1.0}
+
+
+def _with_split(payload, ts, num, den):
+    r = payload["chart"]["result"][0]
+    return {"chart": {"result": [{**r, "events": {"splits": {str(ts): {
+        "date": ts, "numerator": num, "denominator": den, "splitRatio": f"{num}:{den}"}}}}]}}
+
+
+def test_quote_carries_a_recent_split(monkeypatch):
+    _limits()
+    monkeypatch.setattr(mq.time, "time", lambda: float(OPEN + 60))
+    daily = _with_split(DAILY, OPEN, 10, 1)
+    daily["chart"]["result"][0]["meta"] = {"gmtoffset": -18000}
+    q = asyncio.run(mq._fetch(FakeClient(_chart(reg_time=OPEN + 30), daily), "AAA"))
+    assert q["split"] == {"day": "2026-12-03", "ratio": 10.0}
+    assert mq.split_label(q["split"]) == "1 拆 10" and mq.split_label({"ratio": 0.05}) == "20 合 1"
+    assert mq.known_split("AAA") == q["split"] and mq.known_split("BBB") is None
+    monkeypatch.setattr(mq.time, "time", lambda: float(OPEN + 9 * 86400))
+    q = asyncio.run(mq._fetch(FakeClient(_chart(reg_time=OPEN + 30), DAILY), "AAA"))
+    assert "split" not in q                             # 过了一周就不用再带
+    assert "split" not in asyncio.run(mq._fetch(FakeClient(_chart(), DAILY), "BBB"))
+    mq.reset()                                          # 重启、日线里也早没有了：还记得
+    assert mq.known_split("AAA") == {"day": "2026-12-03", "ratio": 10.0}
+    for bad in ({}, {"chart": {"result": [{"meta": {}, "events": {"splits": {}}}]}}, _with_split(DAILY, OPEN, 1, 0)):
+        assert mq.split_from_daily(bad) is None

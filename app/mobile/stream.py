@@ -38,7 +38,7 @@ import contextlib
 import json
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from app.mobile import quotes as mobile_quotes
@@ -107,6 +107,15 @@ def _ny_day(ts: float):
     return datetime.fromtimestamp(ts, NY).date()
 
 
+def _utc_day(ts: float):
+    return datetime.fromtimestamp(ts, timezone.utc).date()
+
+
+def day_of(ticker: str):
+    """这只票的「一天」怎么算：BTC-USD 这类全天交易的，Yahoo 按 UTC 换日；别的按纽约日期。"""
+    return _utc_day if ticker.endswith("-USD") else _ny_day
+
+
 def freshness(q: dict | None) -> float:
     """一份报价里最新那笔成交的时间。"""
     if not q:
@@ -114,7 +123,7 @@ def freshness(q: dict | None) -> float:
     return max(q.get("time") or 0, (q.get("ext") or {}).get("time") or 0)
 
 
-def apply_tick(q: dict | None, tick: dict) -> dict | None:
+def apply_tick(q: dict | None, tick: dict, day=_ny_day) -> dict | None:
     """把一笔成交叠到报价上，回新的报价；没有底子、或这笔不比已有的新，回 None。
 
     常规时段：换 price，涨跌对 prev_close；成交落在 price 那天之后的一天（新的一天开盘），
@@ -127,7 +136,7 @@ def apply_tick(q: dict | None, tick: dict) -> dict | None:
         return None
     if session == "regular":
         prev = q.get("prev_close")
-        if q.get("time") and _ny_day(ts) > _ny_day(q["time"]):
+        if q.get("time") and day(ts) > day(q["time"]):
             prev = q["price"]
         return {**q, "price": price, "prev_close": prev,
                 "change": round(price - prev, 4) if prev else None,
@@ -141,14 +150,20 @@ def apply_tick(q: dict | None, tick: dict) -> dict | None:
             "market": session}
 
 
-def merge(cur: dict | None, fresh: dict | None) -> dict | None:
-    """定期校底子：新取的不比现有的旧就整份换掉；旧了（推送流更快）只更新交易时段。
+def merge(cur: dict | None, fresh: dict | None, day=_ny_day) -> dict | None:
+    """定期校底子：新取的不比现有的旧就整份换掉；旧了（推送流更快）只更新交易时段和昨收。
+    昨收只在两份的 price 是同一个交易日时才换：隔了一天的底子，昨收是对前一天说的。
     新取的失败（None）就留着现有的。"""
     if fresh is None:
         return cur
     if cur is None or freshness(fresh) >= freshness(cur):
         return fresh
-    return {**cur, "market": fresh.get("market", cur.get("market"))}
+    out = {**cur, "market": fresh.get("market", cur.get("market"))}
+    prev, price = fresh.get("prev_close"), cur.get("price")
+    if prev and price and cur.get("time") and fresh.get("time") and day(cur["time"]) == day(fresh["time"]):
+        out.update(prev_close=prev, change=round(price - prev, 4),
+                   change_pct=mobile_quotes._pct(price, prev))
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -348,7 +363,7 @@ class Hub:
         if missing:
             fresh = await self._snapshot(missing)
             for t in missing:
-                self.state[t] = merge(self.state.get(t), fresh.get(t))
+                self.state[t] = merge(self.state.get(t), fresh.get(t), day_of(t))
         await client.send({"type": "quotes", "live": self.live,
                            "quotes": {t: self.state.get(t) for t in tickers}})
         self._start()
@@ -374,17 +389,20 @@ class Hub:
                                                               self._refresher)]
 
     async def stop(self) -> None:
+        # 先把共用的状态清干净再等旧任务收尾：等的这一会儿可能又有手机连上来，
+        # 等完再清，清掉的就是它的底子和订阅
         tasks, self._tasks = self._tasks, []
-        for t in tasks:
-            t.cancel()
-        me = asyncio.current_task()
-        for t in tasks:
-            if t is not me:             # 后台任务自己踢掉最后一台手机时，别等自己
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await t
         self._ws, self._subscribed, self.live = None, set(), False
         self.state.clear()
         self.dirty.clear()
+        # 后台任务自己踢掉最后一台手机时，别取消、也别等自己：它发现自己不在 _tasks 里会退出
+        me = asyncio.current_task()
+        others = [t for t in tasks if t is not me]
+        for t in others:
+            t.cancel()
+        for t in others:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
 
     async def _sync_upstream(self) -> None:
         want: dict[str, list[str]] = {}
@@ -441,7 +459,7 @@ class Hub:
     def on_raw(self, raw) -> None:
         for tick in self.src.ticks(raw):
             for t in self._from_up.get(tick["id"], []):
-                q = apply_tick(self.state.get(t), tick)
+                q = apply_tick(self.state.get(t), tick, day_of(t))
                 if q is not None:
                     self.state[t] = q
                     self.dirty.add(t)
@@ -454,7 +472,7 @@ class Hub:
             for t in chunk:
                 if t not in self.state and t not in self.wanted():
                     continue                    # 取的这一会儿没人要了
-                new = merge(self.state.get(t), fresh.get(t))
+                new = merge(self.state.get(t), fresh.get(t), day_of(t))
                 if new != self.state.get(t):
                     self.state[t] = new
                     self.dirty.add(t)
@@ -501,7 +519,8 @@ class Hub:
             await self.leave(c)
 
     async def _flusher(self) -> None:
-        while True:
+        me = asyncio.current_task()
+        while me in self._tasks:
             await asyncio.sleep(FLUSH)
             await self.flush()
 

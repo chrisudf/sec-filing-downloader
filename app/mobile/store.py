@@ -217,6 +217,12 @@ CREATE TABLE IF NOT EXISTS alert_outbox (
     text    TEXT NOT NULL,
     created REAL NOT NULL
 );
+-- 取报价时见过的最近一次拆股 / 合股：价值区是不是拆股前填的要靠它判断，服务重启不能忘
+CREATE TABLE IF NOT EXISTS splits (
+    ticker TEXT PRIMARY KEY,
+    day    TEXT NOT NULL,           -- 生效日（交易所当地）
+    ratio  REAL NOT NULL            -- 1 股变成几股
+);
 """
 
 PREF_KEYS = ("state", "filing", "insider", "calendar", "zone_live", "brief")
@@ -1447,9 +1453,12 @@ def get_prefs(uid: int, *, path: Path | None = None) -> dict[str, bool]:
 
 def set_prefs(uid: int, changes: dict[str, bool], *, path: Path | None = None) -> dict[str, bool]:
     """只改给了的那几项，其余保持。"""
-    prefs = {**get_prefs(uid, path=path),
-             **{k: bool(v) for k, v in changes.items() if k in PREF_KEYS and v is not None}}
+    was = get_prefs(uid, path=path)
+    prefs = {**was, **{k: bool(v) for k, v in changes.items() if k in PREF_KEYS and v is not None}}
     with connect(path) as con:
+        if prefs["zone_live"] and not was["zone_live"]:
+            # 关着的时候没人更新位置：重新打开时从头记，不拿关掉之前的位置来比
+            con.execute("DELETE FROM zone_live WHERE user_id = ?", (uid,))
         con.execute(
             f"INSERT INTO notify_prefs (user_id, {', '.join(PREF_KEYS)}) "
             f"VALUES (?, {', '.join('?' * len(PREF_KEYS))}) ON CONFLICT (user_id) DO UPDATE SET "
@@ -1572,17 +1581,19 @@ def delete_alert(uid: int, aid: int, *, path: Path | None = None) -> bool:
 
 
 def rearm_alert(uid: int, aid: int, *, path: Path | None = None) -> bool:
-    """触发过的重新打开，接着等。本来就在等的不动。没有这一条返回 False。"""
+    """触发过的重新打开，接着等；时间也算成现在重新设的（拆股提醒靠它判断价格是拆股前还是后填的）。
+    本来就在等的不动。没有这一条返回 False。"""
     with connect(path) as con:
-        return con.execute("UPDATE price_alerts SET triggered_at = NULL WHERE id = ? AND user_id = ?",
-                           (aid, uid)).rowcount > 0
+        return con.execute(
+            "UPDATE price_alerts SET created = CASE WHEN triggered_at IS NULL THEN created ELSE ? END, "
+            "triggered_at = NULL WHERE id = ? AND user_id = ?", (time.time(), aid, uid)).rowcount > 0
 
 
 def pending_alerts(*, path: Path | None = None) -> list[dict]:
     """所有人还在等的价格提醒，先建的在前（票太多要截断时先建的先保）。停用的账号不算。"""
     with connect(path) as con:
         return [dict(r) for r in con.execute(
-            "SELECT a.id, a.user_id, a.ticker, a.kind, a.price FROM price_alerts a "
+            "SELECT a.id, a.user_id, a.ticker, a.kind, a.price, a.created FROM price_alerts a "
             "JOIN users u ON u.id = a.user_id WHERE a.triggered_at IS NULL AND u.disabled = 0 "
             "ORDER BY a.created, a.id")]
 
@@ -1676,9 +1687,9 @@ def get_push_state(uid: int, *, path: Path | None = None) -> dict:
             "seen": {r["event_id"] for r in seen}}
 
 
-def save_push_state(uid: int, *, cursor: str, snapshot: dict[str, dict] | None,
-                    seen: set[str], path: Path | None = None) -> None:
-    """一次事务里记下：处理到哪份扫描、新报过的事、（给了才换）整份快照。"""
+def save_push_state(uid: int, *, cursor: str, snapshot: dict[str, dict] | None, seen: set[str],
+                    forget: set[str] = frozenset(), path: Path | None = None) -> None:
+    """一次事务里记下：处理到哪份扫描、新报过的事、不用再记的事、（给了才换）整份快照。"""
     now = time.time()
     with connect(path) as con:
         con.execute("INSERT INTO push_cursor (user_id, scan) VALUES (?, ?) "
@@ -1688,6 +1699,8 @@ def save_push_state(uid: int, *, cursor: str, snapshot: dict[str, dict] | None,
         con.executemany("INSERT INTO push_seen (user_id, event_id, created) VALUES (?, ?, ?) "
                         "ON CONFLICT (user_id, event_id) DO UPDATE SET created = excluded.created",
                         [(uid, e, now) for e in seen])
+        con.executemany("DELETE FROM push_seen WHERE user_id = ? AND event_id = ?",
+                        [(uid, e) for e in forget])
         con.execute("DELETE FROM push_seen WHERE user_id = ? AND created < ?",
                     (uid, now - SEEN_KEEP_DAYS * 86400))
         if snapshot is not None:
@@ -1695,6 +1708,18 @@ def save_push_state(uid: int, *, cursor: str, snapshot: dict[str, dict] | None,
             con.executemany(
                 "INSERT INTO push_snapshot (user_id, ticker, state, zone_where) VALUES (?, ?, ?, ?)",
                 [(uid, t, v.get("state"), v.get("where")) for t, v in snapshot.items()])
+
+
+def save_split(ticker: str, day: str, ratio: float, *, path: Path | None = None) -> None:
+    with connect(path) as con:
+        con.execute("INSERT INTO splits (ticker, day, ratio) VALUES (?, ?, ?) ON CONFLICT (ticker) "
+                    "DO UPDATE SET day = excluded.day, ratio = excluded.ratio", (ticker, day, ratio))
+
+
+def get_splits(*, path: Path | None = None) -> dict[str, dict]:
+    with connect(path) as con:
+        return {r["ticker"]: {"day": r["day"], "ratio": r["ratio"]}
+                for r in con.execute("SELECT ticker, day, ratio FROM splits")}
 
 
 def add_tickets(tickets: list[tuple[str, str]], sent: float, *, path: Path | None = None) -> None:

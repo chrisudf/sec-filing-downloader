@@ -102,8 +102,18 @@ def _prune(d: Path, now: float) -> None:
                 p.unlink()
 
 
+def _same(path: Path, text: str) -> bool:
+    try:
+        return path.read_text(encoding="utf-8") == text
+    except (OSError, ValueError):
+        return False
+
+
 def record(scanner_dir: Path | None = None, *, now: float | None = None) -> int:
-    """看一眼 scanner 的两个 latest 文件，没留过的留一份。返回这次新留了几份。
+    """看一眼 scanner 的两个 latest 文件，没留过的留一份。返回这次写了几份。
+
+    同一次扫描 scanner 会写两遍（docs/contracts.md 第 2 节）：第一遍里用户自己加的票还是上一份的，
+    几分钟后第二遍才换成这次的。所以同名的已经有了、内容不一样时要换掉，不能跳过。
 
     正式扫描优先；一份正式的都没有（本机开发）才留 -manual 的，和 _latest_scan 一个口径。
     文件没变（mtime 和大小都一样）就不读。出错只记日志：留历史不能拖累正常请求。"""
@@ -131,12 +141,12 @@ def record(scanner_dir: Path | None = None, *, now: float | None = None) -> int:
                     continue                    # 写到一半 / 坏文件：下次再看，不记成「看过了」
                 d = history_dir()
                 dest = d / f"{int(ts)}-{scan['mode']}.json"
-                if not dest.exists() and ts >= now - (MAX_DAYS + 1) * 86400:
+                text = json.dumps({**slim(scan), "manual": bool(suffix)},
+                                  ensure_ascii=False, separators=(",", ":"))
+                if ts >= now - (MAX_DAYS + 1) * 86400 and not _same(dest, text):
                     d.mkdir(parents=True, exist_ok=True)
                     tmp = dest.with_suffix(".tmp")
-                    tmp.write_text(json.dumps({**slim(scan), "manual": bool(suffix)},
-                                              ensure_ascii=False, separators=(",", ":")),
-                                   encoding="utf-8")
+                    tmp.write_text(text, encoding="utf-8")
                     os.replace(tmp, dest)
                     wrote += 1
                 _seen[str(src)] = mark

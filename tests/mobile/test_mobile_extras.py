@@ -6,7 +6,7 @@ from app.mobile import context as ctx
 from app.mobile import store
 from app.services import pe_rank_service as ps
 from app.services import ticker_card_service as tc
-from tests.mobile.test_mobile_service import _row, env  # noqa: F401 —— fixture
+from tests.mobile.test_mobile_service import _res, _row, _write_scan, env  # noqa: F401 —— fixture
 from valuation import pe_rank as pr
 
 WL = '[tickers]\nAAA = { kind = "stock" }\nQQQ = { kind = "etf" }\n'
@@ -245,3 +245,28 @@ def test_default_list_ticker_card_is_unchanged(env):
     for key in ("events", "events_error", "insider"):
         assert card[key] == block[key]
     assert card["events"][0]["labels"] == "5.02 高管/董事变动"
+
+
+def test_card_says_why_filings_are_empty(env, monkeypatch):  # noqa: F811
+    """没查、查失败、外国发行人都不能显示成「没有」；ETF 本来就没有，照旧显示没有。"""
+    from app.core import symbol_dir
+    monkeypatch.setitem(symbol_dir._cache, "map", {"FUND": {"name": "Some ETF", "etf": True}})
+    client, login, sdir = env
+    h = login("alice")
+    _write_scan(sdir, [
+        _res("AAA", "UPTREND", 110.0, **{"8k": {"events": [], "foreign": True}}, insider={"error": "SEC 超时"}),
+        _res("LATE", "UPTREND", 10.0, extra=True, **{"8k": None}, insider=None),
+        _res("FUND", "UPTREND", 10.0, extra=True, **{"8k": {"error": "SEC 代码表里没有这个代码"}},
+             insider={"error": "SEC 代码表里没有这个代码"}),
+        _res("DOWN", "UPTREND", 10.0, **{"8k": {"error": "取数失败"}}),
+        _res("NONE", "UPTREND", 10.0, **{"8k": {"events": []}}, insider={"summary": {"n": 0}})])
+
+    def why(t):
+        c = client.get(f"/api/m/ticker/{t}", headers=h).json()
+        assert c["events"] == [] and c["insider"] is None
+        return c["events_error"], c["insider_error"]
+
+    assert why("AAA") == ("外国发行人，交的是 6-K，这里只看 8-K 和增发", "SEC 超时")
+    assert all("没轮到" in x for x in why("LATE"))
+    assert why("FUND") == (None, None) and why("NONE") == (None, None)
+    assert why("DOWN") == ("取数失败", None)
