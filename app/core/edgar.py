@@ -50,6 +50,7 @@ MAX_PENDING_8K = 4     # 一个季度里最多看几份候选业绩 8-K
 QUARTER_FORMS = ("10-Q", "10-QT", "6-K")
 # 年报（20-F 为外国发行人，40-F 为加拿大公司；10-K405 是 2002 年以前 10-K 的一种）
 ANNUAL_FORMS = ("10-K", "10-KT", "10-K405", "20-F", "40-F")
+RARE_FORMS = ("10-QT", "10-KT", "10-K405")
 
 REQUEST_GAP = 0.12   # SEC 限速 10 req/s，留出余量
 # 单次打包上限，防止误选超大范围。zip 在内存里打，大公司一份 10-K 十几 MB——
@@ -169,6 +170,7 @@ TICKER_RETRY = 300     # 代码表刷新失败时先用旧表，过这么久再�
 
 
 _ticker_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()     # 事件循环 -> 锁
+_ticker_failed: list = [0.0, None]      # 最近一次首次下载失败：时间、原因
 
 
 async def _load_tickers(client: httpx.AsyncClient) -> None:
@@ -178,10 +180,18 @@ async def _load_tickers(client: httpx.AsyncClient) -> None:
 
 async def _ticker_map(client: httpx.AsyncClient) -> dict[str, dict]:
     if _ticker_cache["map"] is None:
+        asked = time.monotonic()
         lock = _ticker_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
         async with lock:              # 刚启动时同时来的几个请求只下载一份
             if _ticker_cache["map"] is None:
-                await _load_tickers(client)
+                at, err = _ticker_failed
+                if at >= asked and err:       # 排队时别人刚试过、没成：不再一个接一个地各等一次超时
+                    raise EdgarError(err.status, err.msg, err.code)
+                try:
+                    await _load_tickers(client)
+                except EdgarError as e:
+                    _ticker_failed[:] = [time.monotonic(), e]
+                    raise
     elif time.time() - _ticker_cache["ts"] > TICKER_TTL:
         # 先把下次刷新往后推，再去取：同时来的请求直接用旧表，取到一半被取消也不会每次都重来
         _ticker_cache["ts"] = time.time() - TICKER_TTL + TICKER_RETRY
@@ -291,6 +301,12 @@ async def company_info(ticker: str, email: str) -> dict:
         form = row["form"]
         if form in QUARTER_FORMS + ANNUAL_FORMS and form not in latest:
             latest[form] = {"filingDate": row["filingDate"], "reportDate": row["reportDate"]}
+    # 过渡期报告只在它就是最新一份时才列：2016 年换过财年的公司，不用一直挂着那份 10-KT
+    for group in (QUARTER_FORMS, ANNUAL_FORMS):
+        newest = max((latest[f]["filingDate"] for f in group if f in latest), default="")
+        for f in group:
+            if f in RARE_FORMS and f in latest and latest[f]["filingDate"] < newest:
+                del latest[f]
 
     return {
         "ticker": ticker,
@@ -490,18 +506,35 @@ async def _htm_attachments(client: httpx.AsyncClient, cik: int, acc: str, primar
 MAX_OLDER_PAGES = 12
 
 
-async def _older_rows(client: httpx.AsyncClient, subs: dict, rows: list[dict],
-                      form_groups: list[tuple[str, ...]], count: int) -> list[dict]:
-    """最近的清单里凑不够 count 份时，从新到旧翻分页补。
+def _pick_latest(rows: list[dict], group: tuple[str, ...], count: int) -> list[dict]:
+    """这一组表单里最新的 count 份，新的在前。改交过表单的公司（10-Q 换成 6-K），6-K 先挑出业绩再一起排。"""
+    six_k = [r for r in rows if r["form"] == "6-K" and "6-K" in group]
+    rest = [r for r in rows if r["form"] in group and r["form"] != "6-K"]
+    if not rest:
+        return _pick_latest_6k(six_k, count)
+    both = _pick_latest_6k(six_k, len(six_k)) + rest
+    return sorted(both, key=lambda r: r["reportDate"] or r["filingDate"], reverse=True)[:count]
+
+
+async def _latest_of_groups(client: httpx.AsyncClient, subs: dict, recent: list[dict],
+                            form_groups: list[tuple[str, ...]], count: int) -> list[list[dict]]:
+    """每组表单最新的 count 份。最近的清单里凑不够时，从新到旧翻分页补，每组各自够了就停。
 
     摩根大通一年发两万多份票据，清单只够装一年：要 2 份年报，第二份在第 10 页。"""
-    rows = list(rows)
-    pages = sorted(subs["filings"].get("files") or [], key=lambda p: p["filingTo"], reverse=True)
-    for page in pages[:MAX_OLDER_PAGES]:
-        if all(sum(r["form"] in g for r in rows) >= count for g in form_groups):
-            break
-        rows += _rows(await _get_json(client, SUBMISSIONS_URL.format(name=page["name"])))
-    return rows
+    pages = sorted(subs["filings"].get("files") or [], key=lambda p: p["filingTo"], reverse=True)[:MAX_OLDER_PAGES]
+    older: list[list[dict]] = []      # 翻过的分页，两组共用
+    out = []
+    for group in form_groups:
+        rows, top = list(recent), _pick_latest(recent, group, count)
+        for i, page in enumerate(pages):
+            if len(top) >= count:
+                break
+            if i == len(older):
+                older.append(_rows(await _get_json(client, SUBMISSIONS_URL.format(name=page["name"]))))
+            rows += older[i]
+            top = _pick_latest(rows, group, count)
+        out.append(top)
+    return out
 
 
 async def build_zip_latest(
@@ -524,19 +557,12 @@ async def build_zip_latest(
     ticker = ticker.strip().upper()
     async with _client(email) as client:
         cik, subs = await _submissions(client, ticker)
-        rows = await _older_rows(client, subs, _rows(subs["filings"]["recent"]), form_groups, count)
+        rows = _rows(subs["filings"]["recent"])
 
         picked: list[dict] = []
         found: list[int] = []
         seen: set[str] = set()
-        for group in form_groups:
-            matches = [r for r in rows if r["form"] in group]
-            six_k = [r for r in matches if r["form"] == "6-K"]
-            if six_k and len(six_k) == len(matches):
-                top = _pick_latest_6k(six_k, count)
-            else:
-                matches.sort(key=lambda r: r["reportDate"] or r["filingDate"], reverse=True)
-                top = matches[:count]
+        for top in await _latest_of_groups(client, subs, rows, form_groups, count):
             found.append(len(top))
             for row in top:
                 if row["accessionNumber"] not in seen:

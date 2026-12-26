@@ -200,6 +200,42 @@ def test_older_pages_are_read_only_until_there_are_enough(monkeypatch):
     assert not any(u.endswith("p3.json") for u in seen)
 
 
+def test_paging_for_the_annual_report_leaves_the_6k_choice_alone(monkeypatch):
+    """改交 20-F / 6-K 的公司：为第二份年报翻出来的旧 10-Q，不能让季报改成按日期挑公告。"""
+    recent = [_row("6-K", "2026-12-10", "2026-12-10", 1, 20_000), _row("6-K", "2026-11-12", "2026-11-12", 2, 3_000_000),
+              _row("6-K", "2026-09-20", "2026-09-20", 3, 20_000), _row("6-K", "2026-08-12", "2026-08-12", 4, 3_000_000),
+              _row("20-F", "2025-12-31", "2026-03-20", 5)]
+    old = [_row("10-Q", "2024-09-30", "2024-11-08", 6), _row("10-K", "2024-12-31", "2025-02-20", 7)]
+    page = {"name": "p1.json", "filingFrom": "", "filingTo": "2025-06-30", "filingCount": 2}
+    _serve(monkeypatch, _subs(recent, [page]), {"p1.json": _subs(old)["filings"]["recent"]})
+    names, counts = _latest([edgar.QUARTER_FORMS, edgar.ANNUAL_FORMS], 2)
+    assert counts["found"] == [2, 2]
+    assert sorted(names[:-1]) == ["ABC_10-K_2024-12-31.htm", "ABC_20-F_2025-12-31.htm",
+                                  "ABC_6-K_2026-08-12.htm", "ABC_6-K_2026-11-12.htm"]
+    # 只要季报、又不够时：旧 10-Q 和挑出来的业绩一起排，公告不算
+    _serve(monkeypatch, _subs(recent[:3], [page]), {"p1.json": _subs(old)["filings"]["recent"]})
+    names, _ = _latest([edgar.QUARTER_FORMS], 2)
+    assert sorted(names[:-1]) == ["ABC_10-Q_2024-09-30.htm", "ABC_6-K_2026-11-12.htm"]
+
+
+def test_notices_do_not_count_as_quarterly_reports_when_paging(monkeypatch):
+    """票据发得多的外国银行：最近清单只装一个季度，里面几份 6-K 都是这一季的。"""
+    recent = [_row("6-K", f"2026-11-{d}", f"2026-11-{d}", d, 3_000_000 if d == 12 else 20_000) for d in (20, 12, 10)]
+    page = {"name": "p1.json", "filingFrom": "", "filingTo": "2026-10-31", "filingCount": 1}
+    old = _subs([_row("6-K", "2026-08-12", "2026-08-12", 4, 3_000_000)])["filings"]["recent"]
+    _serve(monkeypatch, _subs(recent, [page]), {"p1.json": old})
+    names, counts = _latest([edgar.QUARTER_FORMS], 2)
+    assert counts["found"] == [2] and names[:2] == ["ABC_6-K_2026-08-12.htm", "ABC_6-K_2026-11-12.htm"]
+
+
+def test_an_old_transition_report_is_not_the_latest(monkeypatch):
+    rows = [_row("10-K", "2025-12-31", "2026-02-13"), _row("10-KT", "2016-12-31", "2017-02-20", 2)]
+    _serve(monkeypatch, _subs(rows))
+    assert list(asyncio.run(edgar.company_info("ABC", ""))["latest"]) == ["10-K"]
+    _serve(monkeypatch, _subs([_row("10-KT", "2026-06-30", "2026-08-20", 3)] + rows))
+    assert set(asyncio.run(edgar.company_info("ABC", ""))["latest"]) == {"10-K", "10-KT"}
+
+
 def test_download_tells_the_page_when_there_are_fewer_than_asked(monkeypatch):
     monkeypatch.setattr(edgar, "contact_email", lambda: "t@example.com")
     _serve(monkeypatch, _subs([_row("10-K", "2025-12-31", "2026-02-13"), _row("10-Q", "2026-03-31", "2026-05-01", 2),

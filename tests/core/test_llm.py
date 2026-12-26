@@ -160,7 +160,14 @@ def test_parse_json_text_peels_wrappers(text):
 
 
 def test_think_tag_inside_a_valid_answer_is_kept():
-    assert llm.parse_json_text('{"answer": "写着 </think> 几个字"}') == {"answer": "写着 </think> 几个字"}
+    answer = '{"answer": "写着 </think> 几个字"}'
+    for text in (answer, f"```json\n{answer}\n```", f"好的：\n{answer}"):
+        assert llm.parse_json_text(text) == {"answer": "写着 </think> 几个字"}
+
+
+def test_a_draft_in_the_thinking_is_not_the_answer():
+    with pytest.raises(llm.LLMError):
+        llm.parse_json_text('草稿 {"answer": "draft"}</think>抱歉，我做不到')
 
 
 @pytest.mark.parametrize("text", ["", "抱歉，我做不到", "[1, 2]", '{"answer": ', "{oops}"])

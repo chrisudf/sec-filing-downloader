@@ -205,6 +205,14 @@ _THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.S | re.I)
 _THINK_END_RE = re.compile(r"</think(?:ing)?>", re.I)
 
 
+def _loads(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
 def parse_json_text(text: str) -> dict:
     """模型回的一段文字 -> JSON 对象。开源模型常在前面带一段 <think>，或者把 JSON 包在
     代码块里、前后加两句话：都剥掉，取最外层那对花括号。读不出一个对象就抛 LLMError。"""
@@ -212,10 +220,13 @@ def parse_json_text(text: str) -> dict:
     try:
         data = json.loads(body)
     except ValueError:
-        # 有的服务只留下 </think>、不带开头：前面的思考里也有花括号，会取错。整段读不通才去掉，
-        # 正常的 JSON 里也可能写着这几个字
-        body = _THINK_END_RE.split(body)[-1]
         start, end = body.find("{"), body.rfind("}")
+        tail = _THINK_END_RE.split(body)[-1]
+        if tail != body and not (start < len(body) - len(tail) <= end and _loads(body[start:end + 1])):
+            # 有的服务只留下 </think>、不带开头：前面的思考里也有花括号，会取错，去掉。
+            # 正经的 JSON 里也可能写着这几个字，所以先看整段读不读得通
+            body = tail
+            start, end = body.find("{"), body.rfind("}")
         if start < 0 or end <= start:
             raise LLMError("模型的回答里没有 JSON") from None
         try:

@@ -131,6 +131,26 @@ def test_ticker_table_is_downloaded_once_when_many_ask(monkeypatch):
         assert sum("OLD" in m for m in got) == (11 if start["map"] else 0)
 
 
+def test_waiting_requests_share_one_failure(monkeypatch):
+    """刚启动、SEC 又不通：排队的请求不能一个接一个各等一次超时。"""
+    calls = []
+
+    async def down(req):
+        calls.append(req)
+        await asyncio.sleep(0.05)
+        raise httpx.ConnectTimeout("x")
+
+    async def many():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(down)) as c:
+            got = await asyncio.gather(*(edgar._ticker_map(c) for _ in range(10)), return_exceptions=True)
+            assert all(isinstance(e, edgar.EdgarError) for e in got) and len(calls) == 1
+            with pytest.raises(edgar.EdgarError):      # 之后来的照常再试
+                await edgar._ticker_map(c)
+            assert len(calls) == 2
+    monkeypatch.setattr(edgar, "_ticker_cache", {"map": None, "ts": 0.0})
+    asyncio.run(many())
+
+
 def test_slow_sec_does_not_restart_the_name_download(monkeypatch):
     """手机端只等几秒，等不到就先不显示名字；下载接着跑，下一次请求就有了。"""
     from app.mobile import context
