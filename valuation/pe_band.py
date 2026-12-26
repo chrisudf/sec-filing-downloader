@@ -487,6 +487,7 @@ def spin_factor(end, row, spins, breaks=(), span=91):
 # 1 ADS = N 股普通股：按 10-Q 申报、在美国以 ADS 交易的公司。20-F 的公司不走这里（foreign_band.ADR_RATIO）。
 # 封面上有这个字段，但不是每份都标（ONC 只有 2018-08 那一次），所以常见的先写在这里
 ADS_RATIO = {"ONC": 13, "ZLAB": 10}
+ADS_COVER_DAYS = 730    # 封面上的换股比只认这么多天内申报的：改成直接挂普通股以后，新的封面不会再写它
 
 
 def ads_ratio(ticker, dei=None):
@@ -494,8 +495,9 @@ def ads_ratio(ticker, dei=None):
     known = ADS_RATIO.get(ticker.upper())
     if known:
         return known
+    since = (date.today() - timedelta(days=ADS_COVER_DAYS)).isoformat()
     rows = [r for u in ((dei or {}).get("EntityListingDepositoryReceiptRatio") or {})
-            .get("units", {}).values() for r in u if r.get("val")]
+            .get("units", {}).values() for r in u if r.get("val") and (r.get("filed") or "") >= since]
     return float(max(rows, key=lambda r: r.get("filed") or "")["val"]) if rows else 1.0
 
 
@@ -1507,6 +1509,24 @@ COVER_LAG, COVER_BACK = 75, 100     # 封面股数的日期：季末之后 75 �
 COVER_JUMP = 0.05
 
 
+SHARES_NEAR = 550       # 天
+
+
+def _drop_misscaled(*pools):
+    """原地删掉量级标错的股数：和前后 SHARES_NEAR 天里各来源股数的中位差 100 倍以上的。
+    HBAN 2015-03 封面写成 8,090 亿股（实际 8 亿），CRM 有一期封面是 134 股。-> 删掉的 [(期, 值)]。"""
+    pts = [(date.fromisoformat(k).toordinal(), v["val"]) for rows in pools for k, v in rows.items() if v["val"] > 0]
+    out = []
+    for rows in pools:
+        for k in list(rows):
+            n, x = date.fromisoformat(k).toordinal(), rows[k]["val"]
+            mid = statistics.median_low(v for d, v in pts if abs(d - n) <= SHARES_NEAR) if x > 0 else 0
+            if x <= 0 or not 0.01 < x / mid < 100:
+                out.append((k, x))
+                del rows[k]
+    return sorted(out)
+
+
 def _shares_for(e, spot, cover, avg):
     """季末 e 配哪个股数 -> (行, 哪一种) 或 (None, None)。纯函数。
 
@@ -1561,10 +1581,18 @@ def compute_ptbv_band(ticker, email, years=5, inputs=None):
     spot, cover = ({k: v for k, v in pick(src, tags, "instant", {"shares"}).items() if v["val"] > 0}
                    for src, tags in ((facts, SHOUT_TAGS), (inputs.get("dei") or {}, SHOUT_DEI)))
     w_a, w_q = (pick(facts, SH_TAGS, kind, {"shares"}) for kind in ("annual", "quarterly"))
+    # 整段都按千股、百万股填的：和 compute_band 一样，先用同期 净利÷稀释EPS 校正
+    ni_a, ni_q, _ = net_income_rows(facts)
+    for rows, ni, kind in ((w_a, ni_a, "annual"), (w_q, ni_q, "quarterly")):
+        fix_share_scale(rows, ni, pick(facts, EPS_TAGS, kind, {"USD/shares"}))
     split_notes = normalize_splits(cover or spot or w_q, splits)
     for rows in ((spot, w_q, w_a) if cover else (w_q, w_a) if spot else (w_a,)):
         normalize_splits(rows, splits)
     avg = derive_q4_avg(w_q, w_a)
+    bad = _drop_misscaled(spot, cover, avg)
+    if bad:
+        split_notes.append(f"股数量纲: {len(bad)} 期和前后各期差 100 倍以上，不用（"
+                           + "、".join(f"{k} {x:.3g} 股" for k, x in bad[-3:]) + "）")
     if len(eq) < 4 or len(spot) + len(cover) + len(avg) < 4:
         raise RuntimeError(f"{ticker} XBRL 不足（权益 {len(eq)} 期/股数 "
                            f"{max(len(spot), len(cover), len(avg))} 期），P/TBV 带需要季度级时点序列")

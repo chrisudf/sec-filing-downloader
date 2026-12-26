@@ -224,10 +224,13 @@ def holdings(etf: str, out_dir: Path | None = None, get=_get, seed_dir: Path | N
         tmp.write_text(json.dumps(h), encoding="utf-8")
         os.replace(tmp, cache)
         return {**h, "stale": False}
-    for f, label in ((cache, "缓存"), ((seed_dir or SEED_DIR) / f"{etf}.json", "仓库种子")):
+    seed = (seed_dir or SEED_DIR) / f"{etf}.json"
+    for f, label in ((cache, "缓存"), (seed, "仓库种子")):
         if f.exists():
             print(f"{etf} 持仓下载都失败，沿用 {f.name}", file=sys.stderr)
             old = json.loads(f.read_text(encoding="utf-8"))
+            if "w" not in old and seed.exists():        # 2026-12-26 以前的缓存没有权重：用种子里的
+                old["w"] = json.loads(seed.read_text(encoding="utf-8")).get("w")
             return {**old, "src": old.get("src") or label, "stale": True}
     raise RuntimeError(f"{etf} 持仓取不到：{'；'.join(errs)}")
 
@@ -280,15 +283,20 @@ def parse_summary(js: dict) -> dict:
 PAUSE = 0.3          # 每个请求之后歇一下：600 只、3 个并发约 2–3 分钟，别把同一 IP 的 pe_rank / scanner 拖进限流
 
 
-BRAKE_FAILS = 12     # 连着这么多次请求都失败（中间一次没成）就停手
+BRAKE_FAILS = 12     # 中间一次没成、连着这么多次被限流，或者这么多只不同的票都失败，就停手
 FETCH_BUDGET = 600   # 整批成分股最多取这么多秒，正常 2–4 分钟
+
+
+def _throttled(err: str) -> bool:
+    return "Too Many" in err or "429" in err
 
 
 class Brake:
     """一批成分股共用的刹车：连着失败太多次、或总时间用完，就不再取了；正在退避的也马上醒过来。"""
 
     def __init__(self, budget: float = FETCH_BUDGET, fails: int = BRAKE_FAILS):
-        self._end, self._max, self._fails = time.monotonic() + budget, fails, 0
+        self._end, self._max = time.monotonic() + budget, fails
+        self._limited, self._bad = 0, set()     # 上一次成功之后：被限流几次、有哪些票失败过
         self._lock, self._stop, self.why = threading.Lock(), threading.Event(), None
 
     def _pull(self, why: str) -> None:
@@ -301,10 +309,17 @@ class Brake:
             self._pull("超过总时限")
         return self._stop.is_set()
 
-    def report(self, err: str | None) -> None:
+    def report(self, t: str, err: str | None) -> None:
+        """t 这次请求的结果。限流按次数算；别的错按「几只不同的票」算：退市、改名的票每次都失败，和服务器
+        出错分不出来（yfinance 都回空），三个线程同时在重试这种票时，按次数会误停整批。"""
         with self._lock:
-            self._fails = self._fails + 1 if err else 0
-            hit = self._fails >= self._max
+            if err is None:
+                self._limited, self._bad = 0, set()
+            elif _throttled(err):
+                self._limited += 1
+            else:
+                self._bad.add(t)
+            hit = max(self._limited, len(self._bad)) >= self._max
         if hit:
             self._pull(f"连着 {self._max} 次失败（{err}）")
 
@@ -326,13 +341,13 @@ def fetch_one(t: str, brake: Brake | None = None) -> tuple[str, dict]:
                 out = parse_summary(yf.Ticker(t)._quote._fetch(modules=MODULES))
             except (AttributeError, TypeError):
                 out = _fetch_two_calls(t)
-            brake.report(None)
+            brake.report(t, None)
             time.sleep(PAUSE)
             return t, out
         except Exception as ex:                              # noqa: BLE001
             err = str(ex).splitlines()[0][:120] if str(ex) else type(ex).__name__
-            brake.report(err)
-            brake.wait((20 if "Too Many" in err or "429" in err else 2) * (attempt + 1))
+            brake.report(t, err)
+            brake.wait((20 if _throttled(err) else 2) * (attempt + 1))
     return t, {"err": err}
 
 
@@ -452,11 +467,9 @@ def _lost(units: dict, data: dict) -> list[str]:
 
 
 def gone_share(h: dict, data: dict) -> float:
-    """没取到数的成分股占多少市值：按持仓文件里的权重；老的缓存没有权重，按只数。纯函数。"""
-    lost, w = _lost(h["units"], data), h.get("w")
-    if w:
-        return sum(w.get(t, 0) for t in lost)
-    return len(lost) / len(h["units"]) if h["units"] else 0.0
+    """没取到数的成分股占多少市值：按持仓里的权重；权重里没有的（刚调进来的）按平均一只算。纯函数。"""
+    lost, w = _lost(h["units"], data), h.get("w") or {}
+    return min(1.0, sum(w.get(t, 1 / len(h["units"])) for t in lost))
 
 
 def _caps(units: dict, data: dict, gone: float) -> tuple[dict, float]:

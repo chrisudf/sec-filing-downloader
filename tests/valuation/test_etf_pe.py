@@ -153,6 +153,20 @@ def test_seed_files_ship_with_repo():
     for e in ep.SUPPORTED:
         h = json.loads((ep.SEED_DIR / f"{e}.json").read_text(encoding="utf-8"))
         assert h["asof"] and len(h["units"]) >= 100
+        assert set(h["w"]) == set(h["units"]) and sum(h["w"].values()) == pytest.approx(1, abs=1e-3)
+
+
+def test_offline_holdings_still_know_the_weight_of_a_big_name(tmp_path):
+    """持仓下载不到时用种子，或者老的缓存（没有权重）：少了 NVDA 一样要看得出缺了一大块。"""
+    def boom(url):
+        raise RuntimeError("406")
+    for cached in (None, ["AAPL", "NVDA", "MSFT"]):
+        if cached:
+            (tmp_path / "etf_holdings_QQQ.json").write_text(json.dumps({"asof": "2026-12-20", "units": dict.fromkeys(cached, 1)}))
+        h = ep.holdings("QQQ", tmp_path, get=boom)
+        assert h["stale"]
+        got = {t: {"price": 1.0} for t in h["units"] if t != "NVDA"}
+        assert ep.gone_share(h, got) > 1 - ep.MIN_COVER
 
 
 # ---- 日历年折算 ----
@@ -280,6 +294,7 @@ def test_gone_share_uses_weights_then_counts():
     data = {"B": {"price": 1}, "C": {"price": 1}, "D": {"err": "x"}}
     assert ep.gone_share(h, data) == pytest.approx(0.8)
     assert ep.gone_share({"units": h["units"]}, data) == 0.5
+    assert ep.gone_share({**h, "w": {"B": 0.6, "C": 0.2, "D": 0.2}}, data) == pytest.approx(0.45)   # A 刚调进来，权重里没有
     assert ep.gone_share({"units": {}}, {}) == 0
 
 
@@ -290,7 +305,7 @@ def test_brake_stops_a_throttled_batch():
         if brake.on():
             return t, {"err": brake.why}
         asked.append(t)
-        brake.report("Too Many Requests")
+        brake.report(t, "Too Many Requests")
         return t, {"err": "Too Many Requests"}
     names = [f"T{i}" for i in range(500)]
     got = ep.fetch_all(names, fetch, ep.Brake(fails=12))
@@ -299,8 +314,22 @@ def test_brake_stops_a_throttled_batch():
     assert ep.Brake(budget=0).on() and not ep.Brake().on()
     b = ep.Brake(fails=2)
     for err in ("x", None, "x", None, "x"):               # 中间成了一次就重新数
-        b.report(err)
+        b.report("A", err)
+        b.report("B", None)
     assert not b.on()
+
+
+def test_a_few_dead_tickers_do_not_stop_the_batch(monkeypatch):
+    """三只改了名的成分股挨在一起，三个线程各重试 4 次，中间一次没成：不能把其余几百只也停掉。
+    真是服务器出错（每只都失败）照样停。"""
+    b = ep.Brake(fails=12)
+    for _ in range(4):
+        for t in ("DEAD1", "DEAD2", "DEAD3"):
+            b.report(t, "quoteSummary 没有结果")
+    assert not b.on()
+    for i in range(12):
+        b.report(f"T{i}", "quoteSummary 没有结果")
+    assert b.on() and "没有结果" in b.why
 
 
 def test_backup_route_failure_costs_one_stock_not_the_index(monkeypatch):

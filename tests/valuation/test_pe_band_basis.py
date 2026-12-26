@@ -153,9 +153,12 @@ def test_ads_price_is_divided_by_per_ads_earnings():
     assert min(pes) == max(pes) == pytest.approx(25)
     assert any("1 ADS = 13 股" in n for n in b["split_notes"])
     assert _pe(base, "OTHER")[1][-1] == pytest.approx(325)
-    dei = {"EntityListingDepositoryReceiptRatio": {"units": {"pure": [
-        {"end": "2018-08-01", "val": 5, "filed": "2018-08-02"}, {"end": "2020-08-01", "val": 13, "filed": "2020-08-02"}]}}}
-    assert _pe({**base, "dei": dei}, "OTHER")[1][-1] == pytest.approx(25)       # 封面上有就用最新那次的
+    day = lambda n: (date.today() - timedelta(days=n)).isoformat()             # noqa: E731
+    dei = lambda *rows: {"EntityListingDepositoryReceiptRatio": {"units": {"pure": [       # noqa: E731
+        {"end": day(n), "val": v, "filed": day(n)} for n, v in rows]}}}
+    assert _pe({**base, "dei": dei((500, 5), (100, 13))}, "OTHER")[1][-1] == pytest.approx(25)     # 封面上有就用最新那次的
+    # 三年前的封面标过、后来不标了：可能已经改成直接挂普通股，不折
+    assert _pe({**base, "dei": dei((1100, 13))}, "OTHER")[1][-1] == pytest.approx(325)
     assert base["facts"]["WeightedAverageNumberOfDilutedSharesOutstanding"]["units"]["shares"][0]["val"] == 1300.0
 
 
@@ -242,6 +245,23 @@ def test_zero_or_missing_counts_fall_back_to_weighted_shares():
     assert Q[-1].isoformat() in note and Q[0].isoformat() not in note       # 只说带子用得到的那几期
     with pytest.raises(RuntimeError, match="XBRL 不足"):
         _tbv(_bank([1000.0] * 28, spot=[None] * 26 + [100.0] * 2))
+
+
+def test_misscaled_share_counts_are_not_used():
+    """HBAN 2015-03 的封面写成 8,090 亿股，实际 8 亿；CRM 有一期封面是 134 股。"""
+    cover = [100.0] * 28
+    cover[-3], cover[-6] = 100_000.0, 0.1
+    b = _tbv(_bank([1000.0] * 28, cover=cover, weighted=[100.0] * 28))
+    assert b["min"] == b["max"] == pytest.approx(10) and not b["near_zero_days"]
+    assert any("2 期和前后各期差 100 倍以上" in n for n in b["split_notes"])
+
+
+def test_weighted_shares_filed_in_thousands_are_rescaled():
+    """整段加权股数按千股填、又没有别的股数：用同期 净利÷稀释EPS 校正，和 PE 带一样。"""
+    inp = _bank([1e9] * 28, weighted=[1e5] * 28)
+    inp["facts"]["NetIncomeLoss"] = {"units": {"USD": _rows([1e8] * 28, total=True)}}
+    inp["facts"]["EarningsPerShareDiluted"] = {"units": {"USD/shares": _rows([1.0] * 28, total=True)}}
+    assert _tbv(inp)["current"]["tbv_ps"] == pytest.approx(10)
 
 
 def test_equity_of_the_parent_is_not_mixed_with_noncontrolling_interest():
