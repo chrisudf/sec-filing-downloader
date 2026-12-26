@@ -3,7 +3,7 @@
 import pytest
 
 from tests.valuation.test_valuation_guards import _NS
-from valuation.fetch_facts import assemble_series
+from valuation.fetch_facts import _drop_unsure_interest, assemble_series
 
 ceiling, net_interest, crosscheck = (_NS[k] for k in (
     "net_cash_ceiling_check", "net_interest_check", "other_income_crosscheck"))
@@ -107,3 +107,22 @@ def test_interest_and_dividends_wins_over_investment_income():
     """V 两个都标：721 含投资损益，573 才是利息加股息。"""
     facts = {"InvestmentIncomeNet": _tag({QS[3]: 721}), "InvestmentIncomeInterestAndDividend": _tag({QS[3]: 573})}
     assert assemble_series(facts, "interest_income")[1] == {QS[3]: 573}
+
+
+@pytest.mark.parametrize("ii, ie, on, pre, op, kept", [
+    (745, 644, 681, 21_037, 21_000, False),            # V FY2023：其他非经营里已经有利息
+    (590, 3_005, 518, 52_255, 54_742, False),          # AVGO FY2026：同上
+    (3_301, 3_051, 4_722, 165_934, 155_237, True),     # MSFT FY2026：单独一行
+    (4_337, 736, 1_667, 158_826, 129_039, True),       # GOOG FY2025
+    (2_825, 2_931, -228, 119_103, 119_437, True),      # AAPL FY2022：加上利息才对得上
+    (300, None, None, 1_000, 700, True),
+    (731, None, 772, 16_063, 15_804, False),           # V FY2021：没有利息支出，核不了
+    (10, 5, 2, 1_000, None, False), (10, 5, 2, None, 900, False)])
+def test_fallback_interest_is_dropped_when_already_counted(ii, ie, on, pre, op, kept):
+    k = "2026-09-30"
+    out = {n + "_annual": {k: v} for n, v in (("interest_income", ii), ("interest_expense_nonop", ie),
+                                              ("other_nonop", on), ("pretax_income", pre), ("op_income", op))}
+    _drop_unsure_interest(out, {"annual": {k: ii}, "quarterly": {}})
+    assert out["interest_income_annual"] == {k: ii}                      # 主标签的数一律不动
+    _drop_unsure_interest(out, {"annual": {}, "quarterly": {}})
+    assert bool(out["interest_income_annual"]) is kept
