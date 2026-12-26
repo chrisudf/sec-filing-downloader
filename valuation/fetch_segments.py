@@ -469,6 +469,7 @@ def _tol(total: float) -> float:
 GENERIC_RE = re.compile(r"^(Products?|Services?|ServiceOther|ProductsAndServices.*)(Member)?$")
 MAX_CHILDREN = 7          # 一个合计行最多由几个子项加成
 MAX_REPEATED = 3          # 「其中」项和另一套切法，最多一起去掉几个
+MAX_STEPS = 300_000       # 一根轴上找加总关系最多走几步（约 0.3 秒）；几十个产品的药企会超，超了就不再找
 
 
 def _rounding(values) -> float:
@@ -477,17 +478,19 @@ def _rounding(values) -> float:
     return next((u for u in (1e6, 1e5, 1e3) if vals and all(v % u == 0 for v in vals)), 1.0)
 
 
-def _subsets(target: float, items: list, tol: float, lo: int, hi: int):
-    """items [(名, 正数)] 里 lo–hi 个相加等于 target 的组合，逐个给出。"""
+def _subsets(target: float, items: list, tol: float, lo: int, hi: int, budget: list):
+    """items [(名, 正数)] 里 lo–hi 个相加等于 target 的组合，逐个给出。budget[0] 是还能走几步。"""
     items = sorted((x for x in items if 0 < x[1] <= target + tol), key=lambda x: -x[1])
-    rest = [0.0] * (len(items) + 1)
-    for i in range(len(items) - 1, -1, -1):
-        rest[i] = rest[i + 1] + items[i][1]
+    upto = [0.0]                    # 前 i 项之和；从大到小排，紧接着的几项就是剩下里最大的
+    for _, v in items:
+        upto.append(upto[-1] + v)
 
     def walk(i, left, picked):
+        budget[0] -= 1
         if len(picked) >= lo and abs(left) <= tol:
             yield tuple(picked)
-        if i >= len(items) or len(picked) >= hi or left < -tol or rest[i] < left - tol:
+        most = upto[min(len(items), i + hi - len(picked))] - upto[i]
+        if budget[0] <= 0 or i >= len(items) or len(picked) >= hi or left < -tol or most < left - tol:
             return
         name, v = items[i]
         if v <= left + tol:
@@ -501,15 +504,15 @@ def _held(n: int, ok: int) -> bool:
     return ok >= 2 and ok >= 0.8 * n
 
 
-def _find_parents(periods: list[dict]) -> dict:
+def _find_parents(periods: list[dict], budget: list) -> dict:
     """{合计行: [子项组, …]}：一个成员在多期里都正好等于另外几个成员之和，它就是合计行
     （HOOD 的交易收入 = 期权 + 加密 + 股票 + 事件合约 + 其他；GOOG 的广告 = 搜索 + YouTube + 联盟）。
     子项会换（NVDA 数据中心先按计算/网络拆，后按超大客户/其他拆），所以一个合计行可以有几组。"""
     parents: dict = {}
-    for p in {n for m in periods for n in m}:
+    for p in dict.fromkeys(n for m in periods for n in m):
         left = [m for m in periods if m.get(p, 0) > 0]      # 还没有哪组子项能解释的期
         while True:
-            hit = _split_of(p, left)
+            hit = _split_of(p, left, budget)
             if hit is None:
                 break
             combo, explained = hit
@@ -518,14 +521,15 @@ def _find_parents(periods: list[dict]) -> dict:
     return parents
 
 
-def _split_of(p: str, periods: list[dict]) -> tuple | None:
+def _split_of(p: str, periods: list[dict], budget: list) -> tuple | None:
     """(子项组, 它在哪几期正好加成 p)；拿每种成员组合的最近一期去找，再拿别的期验。"""
+    unit = [(m, _rounding(m.values())) for m in periods]
     for ref in reversed({frozenset(m): m for m in periods}.values()):
         others = [(n, v) for n, v in ref.items() if n != p]
-        for combo in _subsets(ref[p], others, _rounding(ref.values()) * 4, 2, MAX_CHILDREN):
-            seen = [m for m in periods if all(c in m for c in combo)]
-            ok = [m for m in seen if abs(sum(m[c] for c in combo) - m[p])
-                  <= _rounding(m.values()) * (1 + len(combo) / 2)]
+        for combo in _subsets(ref[p], others, _rounding(ref.values()) * 4, 2, MAX_CHILDREN, budget):
+            budget[0] -= len(unit)
+            seen = [(m, u) for m, u in unit if all(c in m for c in combo)]
+            ok = [m for m, u in seen if abs(sum(m[c] for c in combo) - m[p]) <= u * (1 + len(combo) / 2)]
             if _held(len(seen), len(ok)):
                 return combo, ok
     return None
@@ -547,7 +551,7 @@ def _without_parents(members: dict, parents: dict) -> dict:
     return out
 
 
-def _find_repeated(cells: list[tuple[dict, float]]) -> list[tuple]:
+def _find_repeated(cells: list[tuple[dict, float]], budget: list) -> list[tuple]:
     """多期里都正好等于「成员和 − 总额」的那几个成员：不是合计行，但和别的成员说的是同一笔钱。
     两种：「其中」项（META 的美国含在美加里）；另一套切法（AMZN 的产品/服务两项，和七条业务线
     各自加起来都是总额）。总额取整和合计行同一量级才算，靠 0.5% 凑出来的不算。"""
@@ -555,7 +559,7 @@ def _find_repeated(cells: list[tuple[dict, float]]) -> list[tuple]:
     left = [(m, t) for m, t in cells
             if sum(m.values()) - t > _rounding([*m.values(), t]) * (1 + len(m) / 2)]
     while True:
-        hit = _repeat_of(left)
+        hit = _repeat_of(left, budget)
         if hit is None:
             return found
         combo, explained = hit
@@ -563,19 +567,19 @@ def _find_repeated(cells: list[tuple[dict, float]]) -> list[tuple]:
         left = [c for c in left if not any(c is x for x in explained)]
 
 
-def _repeat_of(cells: list) -> tuple | None:
+def _repeat_of(cells: list, budget: list) -> tuple | None:
+    slack = [(c, sum(c[0].values()) - c[1], _rounding([*c[0].values(), c[1]]) * (1 + len(c[0]) / 2))
+             for c in cells]            # (这一期, 多出来多少, 取整误差)
     for ref, total in reversed({frozenset(c[0]): c for c in cells}.values()):
         excess = sum(ref.values()) - total
         combos = [c for c in _subsets(excess, list(ref.items()),
-                                      _rounding([*ref.values(), total]) * 4, 1, MAX_REPEATED)
+                                      _rounding([*ref.values(), total]) * 4, 1, MAX_REPEATED, budget)
                   if len(c) < len(ref)]
         # 两套切法都行时去掉「产品 / 服务」这种笼统的
         combos.sort(key=lambda c: (-sum(bool(GENERIC_RE.match(n)) for n in c), len(c)))
         for combo in combos:
-            seen = [c for c in cells if all(n in c[0] for n in combo)]
-            ok = [c for c in seen
-                  if abs(sum(c[0].values()) - c[1] - sum(c[0][n] for n in combo))
-                  <= _rounding([*c[0].values(), c[1]]) * (1 + len(c[0]) / 2)]
+            seen = [x for x in slack if all(n in x[0][0] for n in combo)]
+            ok = [c for c, over, tol in seen if abs(over - sum(c[0][n] for n in combo)) <= tol]
             if _held(len(seen), len(ok)):
                 return combo, ok
     return None
@@ -585,10 +589,10 @@ def _overlap_rules(cells) -> tuple[dict, list, set]:
     """一根轴上哪些是合计行、哪些是重复项：[(members, total)] 所有期一起认，每期同一个结论。
     逐期各自凑数会把「期权」当成多出来的删掉、留下合计行（HOOD 2026 年的三季）。"""
     cells = list(cells)
-    parents = _find_parents([m for m, _ in cells])
+    parents = _find_parents([m for m, _ in cells], [MAX_STEPS])
     cells = [(_without_parents(m, parents), t) for m, t in cells]
     seen = Counter(n for m, _ in cells for n in m)
-    return parents, _find_repeated([c for c in cells if c[1] is not None]), \
+    return parents, _find_repeated([c for c in cells if c[1] is not None], [MAX_STEPS]), \
         {n for n, k in seen.items() if 2 * k > len(cells)}
 
 
@@ -796,7 +800,8 @@ def _derive_q4(axes: dict, versions: dict, totals: dict, aliases: dict, rules: d
         def pick(span, filed):
             """和 filed 那天同口径的一版 -> (members, total, reconciled)；有对得上总额的优先。"""
             best = None
-            for f, members in _same_era(versions[(axis_key, *span)], filed, breaks):
+            # 改过财年的公司，前三季里可能有一季本身是推导的，没有申报可取
+            for f, members in _same_era(versions.get((axis_key, *span), []), filed, breaks):
                 total = next((t for d, t in totals.get(span, []) if d == f), None)
                 cell = (*_slim(_rename(members, amap), total, rules[axis_key]),)
                 cand = (cell[0], total, cell[1])

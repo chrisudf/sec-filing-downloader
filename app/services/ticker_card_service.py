@@ -301,10 +301,10 @@ def holdings_block(ticker: str, ibkr_dir: str | None = None) -> dict | None:
                 if _sym(o.get("underlying")) == ticker:
                     k = (o["expiry"], float(o["strike"]), o["right"])
                     opts[k] = opts.get(k, 0.0) + float(o["quantity"])
-            days.append(_statement_date(d)
-                        or datetime.fromtimestamp(os.path.getmtime(f)).date().isoformat())
-        old, new = min(days), max(days)
-        lag = (date.fromisoformat(new) - date.fromisoformat(old)).days
+            days.append(_statement_date(d))
+        # 有一户说不出日期，合计就没有日期可写
+        old, new = (min(days), max(days)) if all(days) else (None, None)
+        lag = (date.fromisoformat(new) - date.fromisoformat(old)).days if old else 0
         # 到期日转换也在 try 里: 生成器若留到外面 sorted 才求值, 一个坏日期就是 500
         options = sorted(
             [{"expiry": datetime.strptime(e, "%d%b%y").date().isoformat(), "strike": k,

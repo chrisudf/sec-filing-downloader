@@ -913,7 +913,7 @@ function renderTickerCard(d) {
       parts.push(tEl("span", `${o.qty < 0 ? "卖" : "买"} ${o.expiry} ${o.strike}${o.right} ×${Math.abs(o.qty)}`, "tev"));
     }
     if (!parts.length) parts.push("没有持仓");
-    box.appendChild(tRow("持仓", parts, `两户合计，报表日期 ${hd.asof}`
+    box.appendChild(tRow("持仓", parts, `两户合计，报表日期 ${hd.asof || "未知"}`
       + (hd.newer ? `（较旧的一户；另一户到 ${hd.newer}）` : "")));
   } else {
     box.appendChild(tRow("持仓", ["没有（未配置持仓快照目录 IBKR_DIR）"]));

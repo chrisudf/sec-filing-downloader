@@ -188,6 +188,33 @@ def test_q4_uses_one_grouping_for_all_four_numbers():
     assert _q4(*old, *regrouped, ("2025-07-30", *FY, {"Prod": 410, "PC": 823})) == {"Prod": 115, "PC": 213}
 
 
+def test_q4_after_a_fiscal_year_change():
+    """改财年后有两个重叠的十二个月：后一个的「前三季」里有一季是刚推出来的，没有申报可取。"""
+    q = {"A": 60, "B": 40}
+    filings = [("2023-08-01", s, e, q) for s, e in (
+        ("2022-01-01", "2022-03-31"), ("2022-04-01", "2022-06-30"), ("2022-07-01", "2022-09-30"),
+        ("2023-01-01", "2023-03-31"), ("2023-04-01", "2023-06-30"))]
+    versions, totals = _versions(*filings, ("2023-02-01", "2022-01-01", "2022-12-31", {"A": 250, "B": 160}),
+                                 ("2023-11-20", "2022-10-01", "2023-09-30", {"A": 255, "B": 165}))
+    axes, rules = _build_axes(_pick_cells(versions, {}), totals)
+    _derive_q4(axes, versions, totals, {}, rules)
+    assert axes["segment"]["quarterly"]["2022-12-31"]["members"] == {"A": 70 * M, "B": 40 * M}
+    assert "2023-09-30" not in axes["segment"]["quarterly"]
+
+
+def test_many_product_lines_do_not_hang():
+    """药企的产品线有四五十项，找加总关系的组合数是指数级的：走够步数就停，不能算上几分钟。"""
+    import random
+    rnd = random.Random(1)
+    base = [rnd.lognormvariate(5, 1.2) for _ in range(45)]
+    cells = [({f"P{i}": round(b * rnd.uniform(.9, 1.1)) * M for i, b in enumerate(base)}, 0) for _ in range(12)]
+    cells = [({**m, "Total": sum(m.values())}, sum(m.values())) for m, _ in cells]
+    t = time.perf_counter()
+    rules = _overlap_rules(cells)
+    assert time.perf_counter() - t < 5
+    assert all(_slim(m, total, rules)[1] for m, total in cells)       # 合计行照样去掉
+
+
 def test_two_regroupings_a_year_apart_are_two():
     """IBM 2019：5 月那份改了去年同期的分法，下一年 5 月又把它自己报的数改掉。隔了 366 天，
     但被改的数就是换口径那天报的，只能是又换了一次。"""
@@ -230,6 +257,8 @@ def test_tol_floor():
 import io
 import json
 import zipfile
+
+import time
 
 import pytest
 

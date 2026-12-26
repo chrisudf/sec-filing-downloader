@@ -147,6 +147,13 @@ def test_holdings_date_is_the_older_account(tmp_path):
     assert (h["asof"], h["newer"], h["shares"]) == ("2026-12-03", "2026-12-23", 10)
 
 
+def test_holdings_without_a_statement_date(tmp_path):
+    """说不出日期就是说不出：文件是刚从服务器拉的，它的时间会让人以为持仓是今天的。"""
+    folder = _accounts(tmp_path, U1={"statement": {"Period": "2026-12-01 → 2026-12-18"}}, U2={})
+    h = tc.holdings_block("BRK-B", folder)
+    assert (h["asof"], h["newer"], h["shares"]) == (None, None, 10)
+
+
 def test_holdings_a_weekend_apart_are_not_flagged(tmp_path):
     folder = _accounts(tmp_path, U1={"statement": {"Period": "2026-12-01 → 2026-12-18"}},
                        U2={"statement": {"Period": "2026-12-21 → 2026-12-21"}})
