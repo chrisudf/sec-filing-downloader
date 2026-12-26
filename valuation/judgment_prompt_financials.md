@@ -29,7 +29,7 @@
    高 ROTE 对应的 P/TBV 溢价在下行期会双杀
 5. **数据新鲜度**：银行/券商/fintech 的业绩先走 8-K（新闻稿在 EX-99.1），10-Q 往往晚
    2-6 周才交——这个窗口里 FACTS 的 XBRL/TTM **不含刚公布的那个季度**。若元数据出现
-   PENDING_10Q 提示（或提示 FACTS 的 TTM 落后于最新财报），你必须按 SECTIONS 里的新闻稿滚动更新
+   PENDING_10Q 提示（或提示 FACTS 的 TTM 落后于最新财报），你必须按 SECTIONS 里的新闻稿（利润表的营收行在 channel="income"）滚动更新
    TTM 总净收入，输出 `ttm_revenue_override` 与 `ttm_revenue_note`（缺失会被拒绝重试）：
    - 公式：**新 TTM = 旧 TTM（FACTS 里的） − 去年同季 + 本季**，note 里写清三个数字各自出处
    - 口径必须与 FACTS 的总净收入一致：**净利息收入（已扣利息支出）+ 非息收入**；

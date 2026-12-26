@@ -612,7 +612,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
         newer = f"，最新财报已到 {periodic_end}" if periodic_end > (rev_end or "") else "，数据已严重滞后"
         caliber += (f"\n⚠ FACTS 的 TTM 只到 {rev_end}{newer}：你必须按财报原文把 {rev_term} 滚到最新一期，"
                     "输出 ttm_revenue_override（$M）与 ttm_revenue_note"
-                    "（公式=旧 TTM − 去年同期累计 + 今年累计，写明每个数的出处"
+                    "（公式=旧 TTM − 去年同期累计 + 今年累计，营收数看 channel=\"income\" 的摘录，写明每个数的出处"
                     + (f"；原文是 {facts['currency']}，按上面的汇率折成美元" if facts.get("currency", "USD") != "USD" else "")
                     + "），并把所有 g 锚定在该基准上——缺失会被拒绝重试。")
     undated = max((r.get("filingDate") or "" for r in filed
@@ -753,7 +753,8 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
                            band=facts.get("pe_band"),
                            hist_fcf_margin=hist_fcfm,
                            seg_facts=seg_facts)      # 分部对照闸（0023）
-        check_scale(j, shares=(shares, mcap / price / 1e6), ttm_rev=rev0_m)
+        check_scale(j, shares=(shares, mcap / price / 1e6), ttm_rev=rev0_m,
+                    fx=facts.get("fx_to_usd") or 1.0)
         # FACTS 的 TTM 不是最近十二个月时，没有原文重锚会让全部情景锚在旧营收上。
         # 条件和上面往 prompt 里写要求的是同一个 rebase：不许出现「没要求却拒收」
         if rebase and not j.get("ttm_revenue_override"):

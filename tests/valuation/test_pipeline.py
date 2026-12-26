@@ -116,7 +116,7 @@ def test_wrong_units_are_sent_back(run):
     """外币没折美元（差 32 倍）、股数写成十亿：以前照样出报告，还存成下次的基准。"""
     ok = dict(ttm_revenue_override=1300.0, ttm_revenue_note="x")
     job, prompts = run([_answer(ttm_revenue_override=1300.0 * 32, ttm_revenue_note="x"), _answer(**ok)], [ANNUAL, Q3])
-    assert job["status"] == "done" and "差 3 倍以上" in prompts[1]
+    assert job["status"] == "done" and "外币要先折成美元" in prompts[1]
 
 
 def test_6k_without_a_period_does_not_move_the_window(run):

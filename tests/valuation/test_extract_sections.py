@@ -24,7 +24,8 @@ _NEEDED = {"KEYWORDS", "KEYWORDS_RISK", "KEYWORDS_SUBSEQ", "CTX_BEFORE", "CTX_AF
            "FACT_MIN", "OTHER_INFO_MAX", "_SENT_MIN", "OTHER_INFO_MIN", "_OTHER_INFO_HEAD",
            "_OTHER_INFO_END", "_OTHER_INFO_SPAN", "_INSIDER_PLAN", "_INSIDER_PLAN_LOOSE",
            "_DEAL", "SEGMENT_MAX", "SEGMENT_TABLES", "_SEG_PROFIT", "_SEG_NOT_PROFIT",
-           "LEASE_HITS", "_LEASE_FUTURE", "_LEASE_AMOUNT", "FRESH_MIN", "_SUBSEQ_DATED"}
+           "LEASE_HITS", "_LEASE_FUTURE", "_LEASE_AMOUNT", "FRESH_MIN", "_SUBSEQ_DATED",
+           "INCOME_HITS", "_REV_ROW", "_AMOUNT", "_CUMULATIVE"}
 _SEGS = []
 for _n in _TREE.body:
     if isinstance(_n, ast.Assign) and any(
@@ -35,7 +36,7 @@ for _n in _TREE.body:
         _SEGS.append(ast.get_source_segment(_SRC, _n))
     elif isinstance(_n, ast.FunctionDef) and _n.name in (
             "collect_hits", "html_to_text", "other_information", "_is_insider_plan",
-            "segment_tables", "future_leases", "_find", "_fresh"):
+            "segment_tables", "future_leases", "_find", "_fresh", "income_rows"):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
 _NS = {"re": re, "BeautifulSoup": BeautifulSoup}
 exec("\n".join(_SEGS), _NS)
@@ -364,6 +365,33 @@ def test_segment_tables_respect_the_cap():
 def test_html_to_text_same_with_prebuilt_soup():
     html = _HEAD + "<p>正文</p></body></html>"
     assert _NS["html_to_text"](None, BeautifulSoup(html, "lxml")) == _NS["html_to_text"](html)
+
+
+# ---------- income 通道：6-K / 新闻稿利润表里的营收行 ----------
+@pytest.mark.parametrize("row", [
+    "NET REVENUE (Notes 20, 31 and 37) $ 1,494,243,284 100 $ 989,918,318 100 $ 3,898,726,974 100 $ 2,762,963,851 100",
+    "Operating revenues 4, 6(21), 7 $ 74,239,117 $ 59,127,040 $ 204,009,681 $ 175,743,654",
+    "Net system sales 5,553.8 8,373.2 16,890.3 21,217.3", "Revenues 146.1 \u200b 980.8 \u200b 302.1 \u200b 1,962.1"])
+def test_revenue_row_is_kept_with_its_header(row):
+    """真实写法：台积电、联电、ASML（整份没有 <table>）、Nebius。"""
+    head = "For the nine months ended September 30, 2026 2025 (In Thousands) "
+    got = _NS["income_rows"]("a " * 2000 + head + row + " Cost of revenue 1 " + "b " * 2000)
+    assert len(got) == 1 and head in got[0] and row in got[0]
+
+
+@pytest.mark.parametrize("text", [
+    "revenue increased 41.2% year-over-year and 16.2% from the previous quarter to $46.72 billion",
+    "Cost of revenue 1,234 2,345 3,456 4,567", "Deferred revenue 1,302.0 7,963.7 1,445.5",
+    "Sales 32.8 % 44.4 % 34.3 % 39.6 %", "Revenue 2026 2025 2026 2025"])
+def test_sentences_costs_and_percentages_are_not_revenue_rows(text):
+    assert _NS["income_rows"]("a " * 500 + text + " b" * 500) == []
+
+
+def test_cumulative_revenue_comes_first():
+    q = "Three months ended September 30 Total revenue 10,270 9,076 9,500 " + "x " * 800
+    ytd = "Nine months ended September 30 Total revenue 29,703 27,116 28,000 " + "y " * 800
+    got = _NS["income_rows"](q * 3 + ytd)
+    assert len(got) == _NS["INCOME_HITS"] and "29,703" in got[0]
 
 
 # ---------- lease 通道：尚未开始的租约 ----------

@@ -204,6 +204,34 @@ def future_leases(text):
     return [s for _, _, s in out]
 
 
+# income 通道（2026-12-26）：外国公司的 6-K 多数不带 XBRL，TTM 要由模型按原文前滚，可按关键词截的摘录
+# 里往往一个营收数都没有（台积电 2026-11 的合并财报 13.5 万字，11 段全没有）。认「营收」后面紧跟一串
+# 金额的那一行，连表头一起取；不靠 <table>，ASML、特斯拉的报表是定位排版的文字，一张表都没有。
+# 先取带累计数（前六/九个月）的，前滚要用。只给 6-K 和 8-K 新闻稿用，也不占 per_file。
+INCOME_HITS, INCOME_CTX = 2, 700
+_REV_ROW = re.compile(
+    r"(?<![A-Za-z])(?<!of )(?<!deferred )(?<!unearned )(?:total\s+)?(?:(?:net|operating|consolidated)\s+)*"
+    r"(?:revenues?|sales|turnover)\b(?:\s*\((?:notes?[^)]{0,40}|[a-z]{1,8})\))?([^A-Za-z]{8,200})", re.I)
+_AMOUNT = re.compile(r"(?<![\d,.])(?!20\d\d\b)(?:\d[\d,.]*[,.]\d+|\d{3,})(?![\d,.]*\s*%)")
+_CUMULATIVE = re.compile(
+    r"\b(?:six|nine|twelve)[\s-]+months?|half[\s-]*year|first\s+(?:half|nine|six)|\b[69]M\b|"
+    r"year[\s-]to[\s-]date|\bYTD\b|Q1\s*[–-]\s*Q[23]|January\s+1\b", re.I)
+
+
+def income_rows(text):
+    """利润表里营收那一行和它前后的文字，最多 INCOME_HITS 段。一行至少三个金额，免得收进正文里的句子。"""
+    found = []
+    for m in _REV_ROW.finditer(text):
+        if len(_AMOUNT.findall(m.group(1))) >= 3:
+            a, b = max(0, m.start() - INCOME_CTX), min(len(text), m.start() + INCOME_CTX)
+            found.append((not _CUMULATIVE.search(text[a:m.start()]), a, b))
+    out = []
+    for _, a, b in sorted(found):
+        if len(out) < INCOME_HITS and all(b <= x or a >= y for x, y in out):
+            out.append((a, b))
+    return [text[a:b] for a, b in out]
+
+
 def _find(text, kw, ctx_after):
     """关键词前 MAX_HITS 次出现的位置。期后事项的两个词先挑带金额的：标题在目录和审计说明里也会出现。"""
     found = [m.span() for m in re.finditer(re.escape(kw), text, re.IGNORECASE)
@@ -338,9 +366,11 @@ for path in files:
                 for t in segments]
     leases = future_leases(text)
     hits += [{"keyword": "Leases not yet commenced", "channel": "lease", "text": t} for t in leases]
-    file_total += sum(map(len, segments)) + sum(map(len, leases))
-    total += file_total
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    income = income_rows(text) if re.search(r"_[68]-K_", name) else []
+    hits += [{"keyword": "Revenue rows", "channel": "income", "text": t} for t in income]
+    file_total += sum(map(len, segments + leases + income))
+    total += file_total
     out[name] = hits
     texts[name] = text
 

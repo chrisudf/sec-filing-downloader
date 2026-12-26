@@ -36,6 +36,21 @@ def test_rolled_revenue_must_be_in_dollars(ov, ok):
         check_scale(d, **NVR)
 
 
+def test_revenue_that_really_grew_fourfold_passes():
+    """Nebius：FY2025 529.8M − 去年前三季 302.1M + 今年前三季 1,962.1M = 2,189.8M。"""
+    check_scale({"fwd_shares": 300.0, "ttm_revenue_override": 2_189.8}, shares=(280.0,), ttm_rev=529.8)
+
+
+@pytest.mark.parametrize("fx, ov, ok", [(0.14, 7_500.0, False), (0.031, 32_000.0, False), (0.0065, 160_000.0, False),
+                                        (0.14, 1_300.0, True), (1.17, 4_000.0, True)])
+def test_unconverted_currency_is_still_caught(fx, ov, ok):
+    d = {"fwd_shares": 300.0, "ttm_revenue_override": ov}
+    if ok:
+        return check_scale(d, shares=(280.0,), ttm_rev=1_000.0, fx=fx)
+    with pytest.raises(ValueError, match="折成美元"):
+        check_scale(d, shares=(280.0,), ttm_rev=1_000.0, fx=fx)
+
+
 def test_nan_and_infinity_are_not_numbers():
     assert [_isnum(x) for x in (1, 0.5, -3, float("nan"), float("inf"), -float("inf"), True, None, "1")] == \
         [True] * 3 + [False] * 6

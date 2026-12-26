@@ -87,17 +87,20 @@ def _isnum(x):
     """
     return isinstance(x, (int, float)) and not isinstance(x, bool) and abs(x) < float("inf")
 
-def check_scale(d: dict, *, shares: tuple, ttm_rev: float) -> None:
+def check_scale(d: dict, *, shares: tuple, ttm_rev: float, fx: float = 1.0) -> None:
     """单位写错（写成十亿、写成元、外币没折美元）时数字本身合法，目标价却会差几倍到几百倍。
 
-    shares：当前稀释股数、市值 ÷ 现价（百万股），接近任何一个就行——刚上市的公司两者能差几倍。"""
+    shares：当前稀释股数、市值 ÷ 现价（百万股），接近任何一个就行——刚上市的公司两者能差几倍。
+    fx：1 单位申报货币折多少美元。营收涨到 3 倍以上可以是真的（Nebius 2026 年前三季滚出来是 FY2025 的
+    4.1 倍），所以只有「没折美元」解释得通，或者差到 20 倍以上（单位错），才算写错。"""
     fwd, refs = d["fwd_shares"], [x for x in shares if x and x > 0]
     if refs and not any(0.5 <= fwd / x <= 2 for x in refs):
         raise ValueError(f"fwd_shares={fwd:,.6g} 与当前股数 {refs[0]:,.6g} 差 2 倍以上：单位是百万股，"
                          "ADR 按元数据注明的口径")
     ov = d.get("ttm_revenue_override")
-    if ov and ttm_rev > 0 and not 1 / 3 <= ov / ttm_rev <= 3:
-        raise ValueError(f"ttm_revenue_override={ov:,.6g} 与 FACTS 的 TTM 营收 {ttm_rev:,.6g} 差 3 倍以上："
+    ratio = ov / ttm_rev if ov and ttm_rev > 0 else 1
+    if not 1 / 3 <= ratio <= 20 or ratio > 3 and 1 / 3 <= ratio * fx <= 3:
+        raise ValueError(f"ttm_revenue_override={ov:,.6g} 是 FACTS 的 TTM 营收 {ttm_rev:,.6g} 的 {ratio:.3g} 倍："
                          "单位是百万美元，外币要先折成美元")
 
 TG_MIN, TG_MAX = -0.02, 0.05      # 两份 prompt 写的是同一组数

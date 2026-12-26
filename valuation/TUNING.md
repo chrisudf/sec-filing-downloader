@@ -46,7 +46,7 @@
 | `fwd_shares 必须为正数` | > 0 | `_validate_judgment` | 不该调 |
 | `tg 越界` | [-0.02, 0.05]（`TG_MIN` / `TG_MAX`，两份 prompt 写的是同一组数） | `_check_wacc_tg` | 永续增速长期快过名义 GDP 没有意义；衰退型公司可以给负的 |
 | `fwd_shares=… 与当前股数差 2 倍以上` | 和 XBRL 稀释股数、市值 ÷ 现价都差 2 倍以上才拒 | `check_scale` | 多半是单位写错（写成十亿、写成股）。真要一年内翻倍的增发，先核对 XBRL 股数是不是过期 |
-| `ttm_revenue_override=… 差 3 倍以上` | FACTS 的 TTM 营收的 1/3 到 3 倍 | `check_scale` | 多半是外币没折美元。营收一年涨到 3 倍以上的公司会误伤，那时再放宽 |
+| `ttm_revenue_override=… 是 FACTS 的 TTM 营收的 … 倍` | 不到 1/3、超过 20 倍，或超过 3 倍且正好像外币没折美元 | `check_scale` | 用美元申报、营收真涨到几倍的能过；用人民币这类货币申报又一年涨 3 倍以上的仍会误伤 |
 | `… 必须是一段文字` | 所有 `*_note`、rationale、notes 和事件说明 | `_check_text` | 不该调：写成对象或数组的，做 Excel 时才崩，模型的钱已经花了 |
 
 **豁免通道**：在单个情景里设 `"permanent_impairment": true` + `"impairment_note": "<财报原文出处>"`，
