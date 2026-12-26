@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 import httpx
 
+from app.core import tls
 from app.core.common import bounded_lock
 from app.mobile import quotes as mobile_quotes
 
@@ -129,7 +130,8 @@ async def get_chart(ticker: str, range_: str = DEFAULT_RANGE, fetch=None) -> dic
         hit = _cache.get(key)
         if hit and time.time() < hit[0]:
             return _shape(ticker, range_, hit[1])
-        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True,
+                                     verify=tls.context()) as client:
             value = await fetch(client, ticker, range_)
         _store(key, value)
     return _shape(ticker, range_, value)

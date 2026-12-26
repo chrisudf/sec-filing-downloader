@@ -698,3 +698,95 @@ def test_insider_key_change_does_not_replay_old_buys(phone):
     assert _tick(expo) == 0
     _aaa(sdir, _day("2026-12-08"), _insider(B1, ("55", "2026-12-04", "2026-12-07")))   # 又是 2 笔 2 人
     assert _tick(expo) == 1
+
+
+def _pass(sdir, generated, main, extra, meta=None):
+    import json
+    (sdir / "reports" / "latest-close.json").write_text(json.dumps({
+        "mode": "close", "generated_et": generated, "regime": {}, "results": main, "extra_results": extra,
+        **({"extra_meta": meta} if meta else {})}), encoding="utf-8")
+
+
+def _r(sym, state, close, prev="UPTREND", **extra):
+    return _res(sym, state, close, prev=prev, earnings=None, extra=True, **extra)
+
+
+def test_own_tickers_wait_for_the_second_pass(phone):
+    """scanner 一次扫描写两遍，第一遍里用户自己加的票还是上一份的：主名单马上推，加的票等第二遍。"""
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAA", "NEW"]}, headers=h)
+    main = [_res("AAA", "UPTREND", 110.0, earnings=None)]
+    _pass(sdir, DAY1.replace("16:00", "16:10"), main, [_r("NEW", "TREND", 50.0, "TREND")], {"n": 1})
+    assert _tick(expo) == 0 and store.get_push_state(1)["snapshot"]["NEW"]["state"] == "TREND"
+
+    main = [_res("AAA", "LEFT_ZONE", 95.0, earnings=None)]
+    _pass(sdir, DAY2, main, [_r("NEW", "TREND", 50.0, "TREND")])
+    assert _tick(expo) == 1 and expo.sent[-1]["body"] == "趋势上方 → 价值区内(左侧)"
+    assert store.get_push_state(1)["snapshot"]["NEW"]["state"] == "TREND"           # 第一遍不动它
+    assert _tick(expo) == 0
+    _pass(sdir, DAY2, main, [_r("NEW", "PULLBACK", 45.0, "TREND", **FILING)], {"n": 1})
+    assert _tick(expo) == 1                                                         # 只补加的票，AAA 不再推
+    assert expo.sent[-1]["title"] == "尾盘扫描：2 件新事"
+    assert set(expo.sent[-1]["body"].split("\n")) == {"NEW 收盘跌破 20 日线，右侧状态结束", "NEW 8-K：重述"}
+    assert _tick(expo) == 0
+
+
+def test_day_without_quotes_is_not_a_state_change(phone):
+    _, _, sdir, expo = phone
+    _quiet(sdir, DAY2, _row("AAA", "NO_DATA", None, prev=None), _row("BBB", "NO_DATA", None, prev=None))
+    assert _tick(expo) == 0
+    assert store.get_push_state(1)["snapshot"]["AAA"] == {"state": "UPTREND", "where": "above"}
+    _quiet(sdir, DAY3, _row("AAA", "UPTREND", 85.0), _row("BBB", "TREND", 60.0, prev="TREND"))
+    assert _tick(expo) == 1 and expo.sent[-1]["body"] == "跌破价值区下沿"             # 缺的那天不耽误它
+
+
+def test_newly_added_ticker_does_not_replay_old_filings(phone):
+    client, h, sdir, expo = phone
+    old = {"8k": {"events": [{**FILING["8k"]["events"][0], "filed": "2026-11-27"}]}}
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAA", "CCC"]}, headers=h)
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 110.0), _row("CCC", "UPTREND", 20.0, **old, **INSIDER))
+    assert _tick(expo) == 0
+    new = {"8k": {"events": old["8k"]["events"] + [
+        {**old["8k"]["events"][0], "filed": "2026-12-01", "url": "https://www.sec.gov/z.htm"}]}}
+    _quiet(sdir, DAY3, _row("AAA", "UPTREND", 110.0), _row("CCC", "UPTREND", 20.0, **new, **INSIDER))
+    assert _tick(expo) == 1 and expo.sent[-1]["title"] == "CCC"                      # 之后的新申报照推
+    # 移出名单：记号一起删，以后再加回来还是先记一次
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAA"]}, headers=h)
+    _quiet(sdir, DAY3.replace("16:00", "17:00"), _row("AAA", "UPTREND", 110.0), _row("CCC", "UPTREND", 20.0))
+    _tick(expo)
+    assert {e for e in store.get_push_state(1)["seen"] if e.startswith(push.KNOWN)} == {"ticker:AAA"}
+
+
+def test_existing_users_without_marks_still_get_filings(phone):
+    """升级前就在用的人库里没有这种记号：快照里有的票当作早就记过，不能漏推一天。"""
+    _, _, sdir, expo = phone
+    with store.connect() as con:
+        con.execute("DELETE FROM push_seen WHERE event_id LIKE 'ticker:%'")
+    late = {"8k": {"events": [{**FILING["8k"]["events"][0], "filed": "2026-11-27"}]}}
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 110.0, **late))
+    assert _tick(expo) == 1 and expo.sent[-1]["body"] == "8-K：重述"
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("closed")])
+def test_no_answer_is_retried_once_then_booked(phone, exc):
+    """请求发出去了、没等到回应：Expo 可能已经收下，最多再发一次，不能每分钟发一遍。"""
+    _, _, sdir, expo = phone
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 110.0, **FILING))
+    expo.exc = exc
+    for _ in range(5):
+        _tick(expo)
+    assert len(expo.calls) == 2 and push._unsure == {}
+    assert store.get_push_state(1)["cursor"] == f"close:{DAY2}"
+
+
+def test_zone_from_before_a_split_is_not_compared(phone):
+    client, h, sdir, expo = phone
+    client.put("/api/m/me/zones/AAA", json={"lo": 90, "hi": 100}, headers=h)
+    with store.connect() as con:
+        con.execute("UPDATE zones SET updated = '2026-11-01'")
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 11.0, zone_invalid="拆股 10:1 @ 2026-11-30"))
+    assert _tick(expo) == 0                              # 不推「跌破价值区下沿」
+    row = client.get("/api/m/me/watchlist", headers=h).json()["rows"][0]
+    assert row["zone"]["split"] == "拆股 10:1 @ 2026-11-30"
+    (i,) = [i for i in client.get("/api/m/feed", headers=h).json()["items"] if i["kind"] == "floor"]
+    assert i["title"] == "价值区是拆股前填的（拆股 10:1 @ 2026-11-30），请重新设"

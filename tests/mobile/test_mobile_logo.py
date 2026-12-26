@@ -126,12 +126,31 @@ def test_upstream_says_no_is_remembered(cache, monkeypatch):
     up = Upstream(monkeypatch, None)
     assert get("ZZZ") is None
     assert get("ZZZ") is None
-    assert len(up.urls) == 1 and (cache / "ZZZ.miss").exists()
-    # 记到期了再问一次
-    old = time.time() - ml.MISS_TTL - 10
-    os.utime(cache / "ZZZ.miss", (old, old))
+    assert len(up.urls) == 1 and list(cache.glob("*.miss")) == []       # 不落盘：乱写的代码留不下文件
+    assert ml._retry_at["ZZZ"] - time.time() > ml.MISS_TTL - 60
+    ml._retry_at["ZZZ"] = time.time() - 1                               # 记到期了再问一次
     assert get("ZZZ") is None
     assert len(up.urls) == 2
+
+
+def test_old_miss_files_are_swept_once(cache, monkeypatch):
+    cache.mkdir()
+    (cache / "OLD.miss").write_bytes(b"")
+    monkeypatch.setattr(ml, "_swept", False)
+    Upstream(monkeypatch, _mark((0, 0, 0)))
+    get("AAA")
+    assert [p.name for p in cache.iterdir()] == ["AAA.png"]
+
+
+def test_one_source_cannot_use_up_the_shared_budget(cache, monkeypatch):
+    """一个来源乱写代码：只用完它自己的份，别人没缓存过的图标照样取得到。"""
+    up = Upstream(monkeypatch, None)
+    monkeypatch.setattr(ml, "FETCH_IP", ("logo_fetch_ip", 3, 60.0))
+    for t in ("QA", "QB", "QC", "QD", "QE"):
+        asyncio.run(ml.get(t, "1.1.1.1"))
+    assert len(up.urls) == 3
+    up.reply = _mark((0, 0, 0))
+    assert asyncio.run(ml.get("NVDA", "2.2.2.2")) is not None
 
 
 def test_not_an_image_counts_as_no(cache, monkeypatch):

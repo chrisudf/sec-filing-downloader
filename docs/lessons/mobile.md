@@ -157,3 +157,42 @@ Expo 发到安卓的是**数据消息**，要 app 自己（expo-notifications）
 **教训**：给滚动窗口里的东西编号，用里面每一件的身份，不要用汇总数。去重账本的保留期要从「最后一次见到」算起。
 
 已固化为：tests/mobile/test_mobile_push.py、tests/mobile/test_mobile_feed_history.py。
+
+---
+
+## 2026-12-26 · 自己加的票当天的事晚一天才推，动态页里没有
+
+**现象**：全仓库审查时发现。用户加的、默认名单以外的票当天跌破 20 日线、交了 8-K，动态页没有，推送第二天才来。
+
+**机制**：scanner 一次扫描把 `latest-close.json` 写两遍，`generated_et` 相同。第一遍里用户加的票照抄上一份，几分钟后
+第二遍才是这次算的。这边拿 `generated_et` 当「这份处理过没有」的依据，看到第一遍就记成处理完了，第二遍被跳过。
+
+**为什么没早发现**：主名单的票第一遍就是新的，看主名单一切正常。两遍写盘只写在 scanner 的注释里，契约文档没有；
+这边的测试都是写一遍。
+
+**改了什么**：历史快照同名但内容变了就换掉。推送第一遍只处理主名单，第二遍（有 `extra_meta`）游标多个 `+extra`，
+再处理其余的。两遍写盘写进 docs/contracts.md。
+
+**教训**：拿时间戳当文件的身份，要先确认对方不会用同一个时间戳写两次。跨仓库的文件怎么写（写几遍、哪一遍是全的），
+和字段一样要写进契约。
+
+已固化为：tests/mobile/test_mobile_push.py `test_own_tickers_wait_for_the_second_pass`、
+tests/mobile/test_mobile_feed_history.py `test_second_pass_of_a_scan_replaces_the_first`。
+
+---
+
+## 2026-12-26 · 「没有数据」被当成一个值拿去比
+
+**现象**：同一次审查，三处是同一个毛病。一只票某天没取到日线，推「右侧持仓 → 数据不足」，第二天再推反过来的一条，
+中间真跌破价值区下沿反而不推。取价失败一次，刚取到的好价被空值盖掉一分钟。没查过的申报在个股页显示成「没有」。
+
+**机制**：缺数据的那一份照样写进快照、缓存或界面，后面的比较和显示分不出「没有」和「不知道」。
+
+**改了什么**：没取到的沿用上一份（快照一直留到下次取到，报价最多 5 分钟）；申报和内部人的空值分成没查、查失败、
+外国发行人、真没有，前三种都写出原因。
+
+**教训**：要拿两次的结果作比较，取不到的那次就不能存进去。界面上的「没有」只能在确实查过之后才写。
+
+已固化为：tests/mobile/test_mobile_push.py `test_day_without_quotes_is_not_a_state_change`、
+tests/mobile/test_mobile_quotes.py `test_one_failed_fetch_keeps_the_last_good_price`、
+tests/mobile/test_mobile_extras.py `test_card_says_why_filings_are_empty`。

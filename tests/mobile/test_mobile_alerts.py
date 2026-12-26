@@ -560,3 +560,81 @@ def test_loop_only_starts_with_both_switches(monkeypatch):
     assert alerts.interval() == 30.0                               # 最小 30 秒
     monkeypatch.setenv("MOBILE_ALERTS_INTERVAL", "x")
     assert alerts.interval() == 60.0
+
+
+SPLIT = {"day": "2026-12-01", "ratio": 10.0}
+
+
+class SplitQuotes(Quotes):
+    split = None
+
+    async def __call__(self, tickers):
+        out = await super().__call__(tickers)
+        return {t: {**q, "split": self.split} if q and self.split else q for t, q in out.items()}
+
+
+def _backdate(day="2026-11-01"):
+    ts = datetime.fromisoformat(day).timestamp()
+    with store.connect() as con:
+        con.execute("UPDATE price_alerts SET created = ?", (ts,))
+        con.execute("UPDATE zones SET updated = ?", (day,))
+
+
+def test_split_asks_to_reset_instead_of_firing(live):
+    client, h, _ = live
+    client.put("/api/m/me/zones/AAA", json={"lo": 90, "hi": 120}, headers=h)
+    _add(client, h, "AAA", "below", 80)
+    _backdate()
+    q, expo = SplitQuotes(AAA=160, BBB=60), FakeExpo()
+    assert _tick(q, expo) == 0
+    q.prices["AAA"], q.split = 16.1, SPLIT
+    assert _tick(q, expo) == 1
+    assert expo.sent[-1]["body"].split("\n") == [
+        "12-01 1 拆 10，你设的 80.00 是拆股前的价，请重设",
+        "12-01 1 拆 10，你填的价值区 90–120 是拆股前的，请重设"]
+    assert _tick(q, expo) == 0                                              # 只说一次
+    # 拆股后重设的照常比
+    (a,) = client.get("/api/m/me/alerts", headers=h).json()["alerts"]
+    client.post(f"/api/m/me/alerts/{a['id']}/rearm", headers=h)
+    client.put("/api/m/me/zones/AAA", json={"lo": 9, "hi": 12}, headers=h)
+    assert _tick(q, expo) == 1 and "盘中跌到 16.10，到了你设的 80.00" in expo.sent[-1]["body"]
+    q.prices["AAA"] = 11
+    assert _tick(q, expo) == 1 and "盘中进入价值区" in expo.sent[-1]["body"]
+    # 过了一周报价不再带拆股：旧区间也不会突然报「跌破」
+    client.put("/api/m/me/zones/AAA", json={"lo": 90, "hi": 120}, headers=h)
+    _backdate()
+    _tick(q, expo)
+    q.split, n = None, len(expo.sent)
+    assert _tick(q, expo) == 0 and len(expo.sent) == n
+
+
+def test_default_zone_before_a_split_stays_quiet(live):
+    q, expo = SplitQuotes(AAA=105, BBB=60), FakeExpo()                      # AAA 默认区间 90–100
+    _tick(q, expo)
+    q.prices["AAA"], q.split = 10.5, SPLIT
+    assert _tick(q, expo) == 0 and store.get_zone_live(1)["AAA"]["pos"] == "split"
+
+
+def test_price_jump_is_reported_with_a_warning(user):
+    """拆股当天开盘前 Yahoo 还没登记：照常推，加一句先核对。"""
+    client, h, _ = user
+    _add(client, h, "AAA", "below", 80)
+    q, expo = Quotes(AAA=160), FakeExpo()
+    _tick(q, expo)
+    q.prices["AAA"] = 16
+    assert _tick(q, expo) == 1 and expo.sent[-1]["body"].endswith(alerts.JUMP_NOTE)
+    assert alerts.jumped(50, 100) and alerts.jumped(200, None, 100) and not alerts.jumped(60, 100, None)
+
+
+def test_reopening_zone_live_starts_from_now(live):
+    client, h, _ = live
+    q, expo = Quotes(AAA=105, BBB=60), FakeExpo()
+    _tick(q, expo)
+    client.put("/api/m/me/notify", json={"zone_live": False}, headers=h)
+    q.prices["AAA"] = 95
+    _tick(q, expo)
+    client.put("/api/m/me/notify", json={"zone_live": True}, headers=h)
+    assert _tick(q, expo) == 0                                              # 早就在区里了，不是刚进来
+    client.put("/api/m/me/notify", json={"zone_live": True}, headers=h)     # 本来就开着：不重记
+    q.prices["AAA"] = 85
+    assert _tick(q, expo) == 1

@@ -20,7 +20,11 @@ MOBILE_ALERTS=1 才起（发送、回执都复用 mobile_push，那边没开就�
      以下报「跌破价值区下沿」。同一只票同一个方向纽约时间一天最多一次（在边上来回穿不会连着响）。
      第一次看到这只票、或者价值区改过（用户自己改、默认区间改）只记位置不报。
      尾盘扫描的「进入价值区」照常另推一条（那是收盘确认，类别 state）。
-  6. 发：要发的先写进 alert_outbox，再按用户合成一条发出去。一个用户这一轮只有一只票的事，
+  6. 拆股 / 合股：设的价和价值区不会自动换算（分拆上市也会被当成拆股，换错了更糟）。报价里带着
+     拆股、而提醒是在那之前设的，就不拿新价去比，推一条「请重设」（提醒记成已触发；自己填的区间
+     每次拆股只说一次，默认区间不出声，等 scanner 作废它）。拆股当天开盘前 Yahoo 还没登记时看不出来，
+     这时靠跳变认：比上一轮的价或昨收高出 / 低出近一倍的照常推，后面加一句先核对。
+  7. 发：要发的先写进 alert_outbox，再按用户合成一条发出去。一个用户这一轮只有一只票的事，
      点开是那只票（/ticker/XXX）；好几只票，点开是动态页（/feed）—— app 只认这两种跳转。
      静音时段里不发，留在 outbox 里，静音一结束的那一轮合成一条补推（价格提醒照样已经记成
      触发了：价格是那时候到的，不是静音结束时）。推送服务暂时不通也留着下一轮再发。
@@ -38,7 +42,7 @@ from app.mobile import push as mobile_push
 from app.mobile import quotes as mobile_quotes
 from app.mobile import store
 from app.mobile import stream as mobile_stream
-from app.mobile.context import Ctx, Shared
+from app.mobile.context import Ctx, Shared, before_split
 
 log = logging.getLogger("mobile_alerts")
 
@@ -92,6 +96,20 @@ def alert_text(alert: dict, price: float, session: str) -> str:
     return f"{SESSION_LABEL.get(session, '')}{verb} {_money(price)}，到了你设的 {_money(alert['price'])}"
 
 
+JUMP = 1.8                  # 和上一轮的价（或昨收）差出这么多倍，就提醒一句可能是拆股
+
+
+def jumped(price: float, *refs: float | None) -> bool:
+    return any(r and max(price / r, r / price) >= JUMP for r in refs)
+
+
+JUMP_NOTE = "（和上次看到的价差得很多，先核对是不是拆股或合股）"
+
+
+def split_text(split: dict) -> str:
+    return f"{split['day'][5:]} {mobile_quotes.split_label(split)}"
+
+
 def zone_step(was: dict | None, zone: dict, price: float, session: str, day: str
               ) -> tuple[dict, str | None]:
     """一只票这一轮的 zone_live：返回 (要记下的新一行, 要报的一句话或 None)。
@@ -111,6 +129,15 @@ def zone_step(was: dict | None, zone: dict, price: float, session: str, day: str
         row["below_day"] = day
         return row, f"{label}跌破价值区下沿：现价 {_money(price)}，下沿 {zone['lo']:g}"
     return row, None
+
+
+def zone_split(was: dict | None, zone: dict, split: dict) -> tuple[dict, str | None]:
+    """价值区是拆股前定的：不比位置，记成 "split"。自己填的说一次请重设，默认区间不出声。"""
+    row = {"pos": "split", "lo": zone["lo"], "hi": zone["hi"],
+           "in_day": (was or {}).get("in_day"), "below_day": (was or {}).get("below_day")}
+    if zone.get("source") != "user" or (was or {}).get("pos") == "split":
+        return row, None
+    return row, f"{split_text(split)}，你填的价值区 {zone['lo']:g}–{zone['hi']:g} 是拆股前的，请重设"
 
 
 def digest(rows: list[dict]) -> dict:
@@ -153,17 +180,32 @@ def _collect() -> tuple[list[dict], list[tuple[dict, dict[str, dict]]], list[str
     return alerts, watchers, wanted
 
 
+_last: dict[str, float] = {}        # 代码 -> 上一轮看到的现价，只用来认跳变
+
+
 def _evaluate(alerts, watchers, quotes: dict, now: datetime) -> int:
     """拿报价比一遍：触发的价格提醒记成已触发、zone_live 的位置记下来，要报的写进 outbox。
     返回新写进 outbox 的条数。"""
     ts = now.timestamp()
     day = now.astimezone(mobile_stream.NY).date().isoformat()
     live = {t: p for t, q in quotes.items() if (p := live_price(q, ts))}
+    splits = {t: q["split"] for t, q in quotes.items() if q and q.get("split")}
+    odd = {t for t, (price, _s) in live.items()
+           if t not in splits and jumped(price, _last.get(t), (quotes[t] or {}).get("prev_close"))}
+    for t in [t for t in _last if t not in quotes]:
+        del _last[t]
+    _last.update({t: price for t, (price, _s) in live.items()})
     n = 0
     for a in alerts:
-        hit = live.get(a["ticker"])
-        # 记成已触发和写进 outbox 是一个事务
-        if hit and alert_hit(a, hit[0]) and store.trigger_alert(a["id"], ts, alert_text(a, *hit)):
+        hit, split = live.get(a["ticker"]), splits.get(a["ticker"])
+        set_day = datetime.fromtimestamp(a["created"], mobile_stream.NY).date().isoformat()
+        if split and set_day < split["day"]:
+            text = f"{split_text(split)}，你设的 {_money(a['price'])} 是拆股前的价，请重设"
+        elif hit and alert_hit(a, hit[0]):
+            text = alert_text(a, *hit) + (JUMP_NOTE if a["ticker"] in odd else "")
+        else:
+            continue
+        if store.trigger_alert(a["id"], ts, text):      # 记成已触发和写进 outbox 是一个事务
             n += 1
     for user, zones in watchers:
         try:
@@ -172,7 +214,12 @@ def _evaluate(alerts, watchers, quotes: dict, now: datetime) -> int:
             for t, zone in zones.items():
                 if t not in live:
                     continue
-                rows[t], text = zone_step(was.get(t), zone, live[t][0], live[t][1], day)
+                if t in splits and before_split(zone, splits[t]["day"]):
+                    rows[t], text = zone_split(was.get(t), zone, splits[t])
+                else:
+                    rows[t], text = zone_step(was.get(t), zone, live[t][0], live[t][1], day)
+                    if text and t in odd:
+                        text += JUMP_NOTE
                 if text:
                     texts.append((t, text))
             store.save_zone_live(user["id"], rows, texts, ts)      # 位置和 outbox 一个事务
@@ -215,7 +262,7 @@ async def _flush(now: datetime, post, fcm_post) -> int:
                 log.warning("盘中提醒推给用户 %s: %s", uid, err)
             if result["tickets"]:
                 await asyncio.to_thread(store.add_tickets, result["tickets"], ts)
-            if result["retry"]:
+            if mobile_push.again(result, ("alert", uid, *ids)):
                 # 推送服务暂时不通：留着下一轮再发；已经直发到的记下，下一轮跳过
                 done = set(result["direct"])
                 _direct_sent[uid] = (tuple(ids), already | {mobile_push._reg(d) for d in todo

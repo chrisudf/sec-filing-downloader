@@ -324,8 +324,9 @@ LOGO_MAX_AGE = 7 * 86400
 async def m_logo(ticker: str, request: Request):
     """标的图标，128×128 PNG。**不用登录**：网页上的图片标签带不了 token，图标也不是谁的数据。
     按来源 IP 限流；去上游取图另有全局上限（见 mobile_logo）。没有图标回 404，app 显示字母方块。"""
-    throttle(mobile_limit.LOGO, mobile_limit.client_ip(request))
-    data = await mobile_logo.get(validate_ticker(ticker))
+    who = mobile_limit.client_ip(request)
+    throttle(mobile_limit.LOGO, who)
+    data = await mobile_logo.get(validate_ticker(ticker), who)
     if data is None:
         raise edgar.EdgarError(404, "没有图标")
     return Response(data, media_type=mobile_logo.media_type(data),

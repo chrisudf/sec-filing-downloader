@@ -889,11 +889,13 @@ function renderTickerCard(d) {
       }
       evs.push(line);
     }
-    if (!evs.length) evs.push("近 7 天没有要列的 8-K / 增发");
+    if (!evs.length) evs.push(s.events_note || "近 7 天没有要列的 8-K / 增发");
     box.appendChild(tRow("SEC 申报", evs, `近 7 天 · ${when}`));
     if (s.insider) {
       const i = s.insider;
-      box.appendChild(tRow("内部人", [`近 ${i.window_days} 天公开市场买入 ${i.n_buyers} 人 ${i.n} 笔 ≈ ${fmtUSD(i.value)}，均价 ${tNum(i.avg_price, 2)}${i.cluster ? " · 多人买入" : ""}`], when));
+      box.appendChild(tRow("内部人", [`近 ${i.window_days} 天公开市场买入 ${i.n_buyers} 人 ${i.n} 笔 ≈ ${fmtMoney(i.value)}，均价 ${tNum(i.avg_price, 2)}${i.cluster ? " · 多人买入" : ""}`], when));
+    } else if (s.insider_error) {
+      box.appendChild(tRow("内部人", [`取数失败：${s.insider_error}`], when));
     }
     if (s.vp) box.appendChild(tRow("筹码峰", [renderVP(s.vp)], "成交集中在哪（日线估算）；回测无支撑/阻力效果，别拿来选行权价"));
     if ((s.notes || []).length) box.appendChild(tRow("提示", s.notes.slice(0, 3).map((n) => tEl("span", n, "tev"))));

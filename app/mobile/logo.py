@@ -26,6 +26,7 @@ from urllib.parse import quote
 
 import httpx
 
+from app.core import tls
 from app.core.common import bounded_lock
 from app.mobile import limit as mobile_limit
 from app.mobile import store
@@ -41,12 +42,17 @@ MISS_TTL = 3 * 86400.0          # 上游明确没有的，3 天内不再问
 RETRY_AFTER = 300.0             # 上游超时 / 出错的，5 分钟内不再问（不落盘）
 MAX_BYTES = 1_000_000
 TIMEOUT = 6.0
-# 所有人加起来，每分钟最多去上游取这么多次：接口不用登录，别让人拿它当跳板刷上游
+# 去上游取的次数：所有人加起来每分钟最多 120 次，同一个来源最多 60 次（一屏名单的量）。
+# 接口不用登录，别让人拿它当跳板刷上游，也别让一个人占满大家的额度
 FETCH = ("logo_fetch", 120, 60.0)
+FETCH_IP = ("logo_fetch_ip", 60, 60.0)
 RETRY_MAX = 2000
 
 _locks: dict[str, asyncio.Lock] = {}
+# 代码 -> 什么时候再问上游（没有的 3 天后，超时 / 出错的 5 分钟后）。只在内存里：
+# 落盘的话，乱写的代码每个都会留下一个文件
 _retry_at: dict[str, float] = {}
+_swept = False
 
 
 class Transient(Exception):
@@ -123,7 +129,8 @@ def normalize(raw: bytes) -> bytes | None:
 async def _download(url: str) -> bytes | None:
     """取到返回字节；上游明确说没有返回 None；说不清的抛 Transient。"""
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True,
+                                     verify=tls.context()) as client:
             r = await client.get(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"})
     except httpx.HTTPError as e:
         raise Transient(str(e)) from e
@@ -150,45 +157,60 @@ def _read(path: Path) -> bytes | None:
         return None
 
 
-async def get(ticker: str) -> bytes | None:
-    """ticker 已经校验过。返回图片字节，或 None（没有 / 关掉了 / 暂时取不到）。"""
+def _hold(name: str, ttl: float) -> None:
+    now = time.time()
+    if len(_retry_at) >= RETRY_MAX:                         # 只留还没到期的，别让它无限长
+        for k in [k for k, v in _retry_at.items() if v <= now]:
+            del _retry_at[k]
+        if len(_retry_at) >= RETRY_MAX:
+            _retry_at.clear()
+    _retry_at[name] = now + ttl
+
+
+def _sweep(d: Path) -> None:
+    """删掉以前「没有图标」落盘的空文件（2026-12 起记在内存里）。每个进程只做一次。"""
+    global _swept
+    if not _swept:
+        _swept = True
+        for p in d.glob("*.miss"):
+            p.unlink(missing_ok=True)
+
+
+async def get(ticker: str, who: str = "") -> bytes | None:
+    """ticker 已经校验过，who 是来源 IP。返回图片字节，或 None（没有 / 关掉了 / 暂时取不到）。"""
     url = upstream()
     if not url:
         return None
     name = _name(ticker)
     d = cache_dir()
-    hit, miss = d / f"{name}.png", d / f"{name}.miss"
+    hit = d / f"{name}.png"
     now = time.time()
     if _fresh(hit, HIT_TTL, now):
         return _read(hit)
     stale = _read(hit)                                      # 过期的旧图：取不到新的时先用着
-    if _fresh(miss, MISS_TTL, now) or _retry_at.get(name, 0) > now:
+    if _retry_at.get(name, 0) > now:
         return stale
     async with bounded_lock(_locks, name):
         if _fresh(hit, HIT_TTL, time.time()):               # 等锁的时候别人已经取好了
             return _read(hit)
-        if mobile_limit.limiter.allow(FETCH, "all"):
+        if _retry_at.get(name, 0) > time.time():            # 或者已经问过，上游没有
+            return stale
+        if mobile_limit.limiter.allow(FETCH_IP, who) or mobile_limit.limiter.allow(FETCH, "all"):
             return stale
         try:
             raw = await _download(url.replace("{ticker}", quote(ticker, safe="")))
         except Transient:
-            if len(_retry_at) >= RETRY_MAX:          # 只留还没到期的：接口不用登录，别让它无限长
-                now = time.time()
-                for k in [k for k, v in _retry_at.items() if v <= now]:
-                    del _retry_at[k]
-                if len(_retry_at) >= RETRY_MAX:
-                    _retry_at.clear()
-            _retry_at[name] = time.time() + RETRY_AFTER
+            _hold(name, RETRY_AFTER)
             return stale
         data = normalize(raw) if raw else None
         d.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(_sweep, d)
         if data is None:
-            miss.write_bytes(b"")
+            _hold(name, MISS_TTL)
             return stale
         tmp = d / f"{name}.tmp"
         tmp.write_bytes(data)
         tmp.replace(hit)                                    # 原子替换：读的人不会读到半张图
-        miss.unlink(missing_ok=True)
         _retry_at.pop(name, None)
         return data
 

@@ -19,6 +19,12 @@
 
 第一次（用户刚登记设备、还没有 cursor）只记账不推：否则一开通知就把现状当新闻全推一遍。
 用户关掉的类别照样记账，之后再打开不会补推旧事。
+刚加进名单的票也是第一次先记账：状态、内部人买入、扫描那天以前交的申报都只记不推。
+这次没取到行情的票（或者整只不在扫描里）沿用上一次的快照行，不当成「状态变成数据不足」。
+
+一次扫描 scanner 写两遍：第一遍只有主名单是新的，用户自己加的票还是上一份的；几分钟后第二遍带着
+extra_meta，才换成这次算的。第一遍只处理主名单，第二遍（游标多个 +extra）补上其余的；主名单在
+第一遍已经记过账，第二遍比不出新东西，不会再推。
 
 静音时段（用户自己设的一段本地时间，可以跨午夜）：这段时间里有事要推就先不处理这份扫描
 —— 不发也不记账，每一轮重新看一眼，静音一结束照常发。中间又来了新扫描也没关系：
@@ -46,6 +52,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from app.core import tls
 from app.mobile import fcm
 from app.mobile import store
 from app.mobile.context import (Ctx, Shared, feed_items, insider_count_key, insider_keys,
@@ -116,7 +123,26 @@ def in_quiet(quiet: dict | None, now: datetime) -> bool:
 def scan_key(scan: dict | None) -> str | None:
     if not scan or not scan.get("generated_et"):
         return None
-    return f"{scan.get('mode')}:{scan['generated_et']}"
+    return f"{scan.get('mode')}:{scan['generated_et']}" + ("+extra" if "extra_meta" in scan else "")
+
+
+def _held(scan: dict) -> set[str]:
+    """第一遍写盘里还没算的票：不在主名单、只在 extra_results 里的。第二遍（有 extra_meta）是空的。"""
+    if "extra_meta" in scan:
+        return set()
+
+    def symbols(key):
+        return {r.get("symbol") for r in scan.get(key) or []}
+    return symbols("extra_results") - symbols("results")
+
+
+KNOWN = "ticker:"       # seen 里的一种记号：这只票的申报和内部人已经记过一次现状
+
+
+def _known(st: dict) -> set[str]:
+    marks = {e[len(KNOWN):] for e in st["seen"] if e.startswith(KNOWN)}
+    # 一个记号都没有 = 加这个记号（2026-12）之前就在用的人：快照里有的都算记过
+    return marks or set(st["snapshot"])
 
 
 # --------------------------------------------------------------------------
@@ -126,8 +152,9 @@ def scan_key(scan: dict | None) -> str | None:
 def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
     """这份扫描对这个用户要做什么。None = 这份已经处理过（或还没有扫描）。
 
-    返回 {"cursor", "events", "snapshot", "seen"}：events 是要推的（已按偏好过滤、要紧的在前），
-    snapshot 是要整份换上的新快照（开盘扫描为 None = 不动），seen 是要记成「报过」的 id。"""
+    返回 {"cursor", "events", "snapshot", "seen", "forget"}：events 是要推的（已按偏好过滤、要紧的
+    在前），snapshot 是要整份换上的新快照（开盘扫描为 None = 不动），seen 是要记成「报过」的 id，
+    forget 是要从「报过」里删掉的 id（移出名单的票的记号）。"""
     key = scan_key(ctx.scan)
     if key is None or st["cursor"] == key:
         return None
@@ -138,9 +165,13 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
     except ValueError:
         return None
     label = tc.STATE_LABEL.get
+    held, known_tickers = _held(ctx.scan), _known(st)
 
     events: list[dict] = []
-    seen: set[str] = set()
+    # 申报没取到的那次不算记过现状：下一次取到时里面还是旧事
+    ready = {t for t in ctx.tickers if t in ctx.results and t not in held
+             and not (ctx.results[t].get("8k") or {}).get("error")}
+    seen: set[str] = {KNOWN + t for t in ready | known_tickers if t in ctx.tickers}
     stopped: set[str] = set()
 
     def push(category, ticker, title, tier):
@@ -149,6 +180,9 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
 
     for i in feed_items(ctx):
         kind, known = i["kind"], i["id"] in st["seen"]
+        if i["ticker"] in held:
+            continue
+        fresh_ticker = i["ticker"] not in known_tickers
         if kind == "stop":
             stopped.add(i["ticker"])
             seen.add(i["id"])
@@ -156,7 +190,8 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
                 push("state", i["ticker"], "收盘跌破 20 日线，右侧状态结束", "urgent")
         elif kind == "filing":
             seen.add(i["id"])
-            if not known and i["tier"] in ("urgent", "important"):
+            old = fresh_ticker and (i["date"] or "") < today.isoformat()
+            if not known and not old and i["tier"] in ("urgent", "important"):
                 push("filing", i["ticker"], i["title"], i["tier"])
         elif kind == "insider":
             keys = insider_keys(ctx, i["ticker"])
@@ -164,7 +199,7 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
             # 一笔都没用新编号记过、但旧编号报过：升级后的第一轮，只记不推
             upgraded = (not any(k in st["seen"] for k in keys)
                         and insider_count_key(ctx, i["ticker"]) in st["seen"])
-            if not upgraded and any(k not in st["seen"] for k in keys):
+            if not upgraded and not fresh_ticker and any(k not in st["seen"] for k in keys):
                 push("insider", i["ticker"], i["title"], i["tier"])
         elif kind in ("earnings", "exdiv"):
             try:
@@ -178,9 +213,15 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
 
     snapshot = None
     if closing:
-        snapshot = {t: snapshot_row(ctx.row(t)) for t in ctx.tickers if t in ctx.results}
-        for t, now in snapshot.items():
+        snapshot = {}
+        for t in ctx.tickers:
             was = st["snapshot"].get(t)
+            now = snapshot_row(ctx.row(t)) if t in ctx.results and t not in held else None
+            if now is None:             # 这次没有它的数：留着上一次的，下次还能接着比
+                if was:
+                    snapshot[t] = was
+                continue
+            snapshot[t] = now
             if not was:                 # 新加进名单的票：只记，不报
                 continue
             changed = bool(was["state"] and now["state"] and was["state"] != now["state"])
@@ -195,7 +236,8 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
                 push("state", t, "进入价值区", "important")
 
     events.sort(key=lambda e: TIER_ORDER.get(e["tier"], 3))
-    return {"cursor": key, "events": events, "snapshot": snapshot, "seen": seen}
+    return {"cursor": key, "events": events, "snapshot": snapshot, "seen": seen,
+            "forget": {KNOWN + t for t in known_tickers if t not in ctx.tickers}}
 
 
 def digest(events: list[dict], scan: dict) -> dict:
@@ -226,7 +268,7 @@ async def _post_json(url: str, payload) -> tuple[int, dict]:
     token = os.environ.get("EXPO_ACCESS_TOKEN", "").strip()
     if token:                            # 只有在 Expo 后台开了 enhanced push security 才需要
         headers["authorization"] = f"Bearer {token}"
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with httpx.AsyncClient(timeout=15, verify=tls.context()) as client:
         r = await client.post(url, json=payload, headers=headers)
     try:
         return r.status_code, r.json()
@@ -242,20 +284,48 @@ async def _post_receipts(ids: list[str]) -> tuple[int, dict]:
     return await _post_json(RECEIPTS_URL, {"ids": ids})
 
 
+# 这几种是连接就没建起来，消息肯定没送出去；别的网络错误都可能是「收下了但没回话」
+NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
+UNSURE_TRIES = 2            # 可能送到了的，加上第一次一共最多发这么多次
+_unsure: dict[tuple, int] = {}      # 哪一份通知 -> 已经「可能送到」几次。只在内存里
+
+
+def again(result: dict, key: tuple) -> bool:
+    """这份通知下一轮要不要整份重发。没送到的一直重试；可能送到了的最多再发一次 ——
+    推送服务回得慢时，不设上限就是每分钟给同一台手机发一遍。"""
+    if result["retry"]:
+        return True
+    if result.get("unsure"):
+        n = _unsure.pop(key, 0) + 1
+        if n < UNSURE_TRIES:
+            if len(_unsure) >= 1000:        # 有的份后来没再来（用户删了设备）：别一直攒着
+                _unsure.clear()
+            _unsure[key] = n
+            return True
+        return False
+    _unsure.pop(key, None)
+    return False
+
+
 async def send(messages: list[dict], post=_post) -> dict:
-    """发一批。返回 {"retry": 整批稍后重试吗, "dead": [失效的 token], "errors": [说明],
-    "tickets": [(回执 id, token)]}。
+    """发一批。返回 {"retry": 整批稍后重试吗, "unsure": 可能已经送到了吗, "dead": [失效的 token],
+    "errors": [说明], "tickets": [(回执 id, token)]}。
 
     retry 只在「这次根本没送到 Expo」时为 True（网络不通 / 429 / 5xx）；Expo 明确拒绝的
-    （别的 4xx）和单条失败不重试 —— 重试只会再失败一遍。"""
-    out = {"retry": False, "dead": [], "errors": [], "tickets": []}
+    （别的 4xx）和单条失败不重试 —— 重试只会再失败一遍。请求发出去了、没等到回应的（读超时、
+    连接中途断开）标成 unsure：Expo 可能已经收下，要不要再发由 again() 定。"""
+    out = {"retry": False, "unsure": False, "dead": [], "errors": [], "tickets": []}
     for start in range(0, len(messages), BATCH):
         chunk = messages[start:start + BATCH]
         try:
             status, body = await post(chunk)
-        except (httpx.HTTPError, OSError) as e:
+        except NOT_SENT as e:
             out["retry"] = True
             out["errors"].append(f"连不上推送服务: {type(e).__name__}")
+            continue
+        except (httpx.HTTPError, OSError) as e:
+            out["unsure"] = True
+            out["errors"].append(f"推送服务没回应，可能已经收下: {type(e).__name__}")
             continue
         if status == 429 or status >= 500:
             out["retry"] = True
@@ -317,7 +387,8 @@ async def deliver(msg: dict, devices: list[dict], post=_post, fcm_post=None) -> 
     # 几行的，只经最新登记的那行退（get_devices 按 updated 升序），不然一台手机收几条
     stale = {d["token"] for f, rows in groups.items() if f not in r["ok"] for d in rows[:-1]}
     rest = [d for d in devices if d["token"] not in done and d["token"] not in stale]
-    out = await send([{"to": d["token"], **msg} for d in rest], post) if rest else         {"retry": False, "dead": [], "errors": [], "tickets": []}
+    out = await send([{"to": d["token"], **msg} for d in rest], post) if rest else \
+        {"retry": False, "unsure": False, "dead": [], "errors": [], "tickets": []}
     out["direct"] = sorted(done)
     return out
 
@@ -333,7 +404,8 @@ def _reg(d: dict) -> tuple[str, str | None]:
 
 
 def _commit(user: dict, p: dict) -> None:
-    store.save_push_state(user["id"], cursor=p["cursor"], snapshot=p["snapshot"], seen=p["seen"])
+    store.save_push_state(user["id"], cursor=p["cursor"], snapshot=p["snapshot"], seen=p["seen"],
+                          forget=p["forget"])
 
 
 async def tick(post=_post, now: datetime | None = None, fcm_post=None) -> int:
@@ -359,7 +431,7 @@ async def tick(post=_post, now: datetime | None = None, fcm_post=None) -> int:
                     log.warning("推送给 %s: %s", user["name"], err)
                 if result["tickets"]:
                     await asyncio.to_thread(store.add_tickets, result["tickets"], now.timestamp())
-                if result["retry"]:
+                if again(result, ("scan", user["id"], p["cursor"])):
                     # 不记账，下一轮整份重来；已经直发到的记下，下一轮跳过
                     done = set(result["direct"])
                     _direct_sent[user["id"]] = (p["cursor"],

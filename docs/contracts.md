@@ -51,7 +51,16 @@
 | `manual` | 是不是手动扫描，原样带给 app 显示 |
 | `results` | 主名单每只票一行 |
 | `extra_results` | 手机用户自己加的票（见第 3 节），一行的结构和 `results` 相同但更轻：没有价值区、期权 |
+| `extra_meta` | 有这个键 = 这一份的 `extra_results` 是这次扫描算的（见下面「写两遍」）。只看有没有，不看内容 |
 | `regime` | 大盘：`vix`、`vix3m`、`ratio`、`stage` |
+
+**同一次扫描写两遍**：发邮件之前写第一遍，`results` 是新的，`extra_results` 照抄上一份（没有 `extra_meta`）；
+邮件之后算完用户加的票，用同一个 `generated_et` 再写一遍，带上 `extra_meta`。中间隔几分钟，两遍都会被这边
+看到。所以：动态历史同名的内容变了就换掉；推送第一遍只处理主名单，游标在第二遍多一个 `+extra`，那时才处理
+加出来的票。scanner 要是改成只写一遍，保留 `extra_meta` 就行。
+
+**8k / insider 的空值**：`null` = 没查（ETF、指数，或者用户加的票排在 `extras.EVENTS_TOP` = 40 名以后）；
+`{"error"}` = 查了没成功；`8k.foreign` = 外国发行人，交的是 6-K。个股卡片按这三种分别说明，不能都写成「没有」。
 
 **每行用到的字段**：`ticker` / `symbol`、`state`、`prev_state`、`state_since`、`state_label`、`zone`、
 `zone_dist_pct`、`below_floor`、`near_zone_pct`、`earnings`、`exdiv`、`insider`、`8k`，以及
