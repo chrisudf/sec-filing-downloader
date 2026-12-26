@@ -215,7 +215,7 @@ function renderTtm(d) {
     ["TTM FCF", bank ? null
       : { value: fcf, note: fcf != null
             ? ["OCF−资本开支", finLeaseNote(t.finance_lease, fcf)].filter(Boolean).join("；")
-            : null }, fmtUSD],
+            : fcfGap(t) }, fmtUSD],
     ["TTM EPS", adj && t.eps_diluted && t.eps_diluted.value != null
       ? { ...t.eps_diluted, note: epsNote(t.eps_diluted) } : t.eps_diluted,
      (v) => "$" + v.toFixed(2)],
@@ -242,6 +242,13 @@ function renderTtm(d) {
     if (item.value != null) shown++;
   }
   box.style.display = shown ? "grid" : "none";
+}
+
+// FCF 算不出来时说清楚缺的是哪一半、为什么
+function fcfGap(t) {
+  return [["经营现金流", t.cfo], ["资本开支", t.capex]]
+    .filter(([, e]) => e && e.value == null && e.error)
+    .map(([name, e]) => `${name}${e.error}`).join("；") || null;
 }
 
 // ---- 图 1：损益摘要（上金额 / 下利润率，共用时间轴）----

@@ -107,6 +107,8 @@ def trim_financials(d: dict) -> dict:
     notes = []
     if d.get("warning"):
         notes.append(d["warning"])
+    notes += financials_service.ttm_notes(
+        {k: v for k, v in ttm.items() if not bank or k not in ("cfo", "capex")})
     fx = d.get("fx")
     if fx:
         notes.append(f"原始申报币种 {fx.get('currency')}，按 {fx.get('asof') or '取数时'} 的汇率"

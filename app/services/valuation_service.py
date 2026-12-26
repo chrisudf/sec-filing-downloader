@@ -374,6 +374,12 @@ def _persist_prev_config(ticker: str, cfg: dict, reds: list, latest_report) -> N
     os.replace(_tmp, PREV_DIR / f"{ticker}.json")
 
 
+def _gap_reasons(ttm: dict, missing) -> str:
+    """缺的几项 TTM 各自为什么缺（口径不一致、停报…），取数那步已经写在 error 里，原样带给用户。"""
+    why = [f"{k}：{e}" for k in missing if (e := (ttm.get(k) or {}).get("error"))]
+    return "。" + "；".join(why) if why else ""
+
+
 async def _pipeline(job: dict, ticker: str, email: str) -> None:
     wd = Path(job["dir"])
     today = date.today().isoformat()
@@ -409,7 +415,7 @@ async def _pipeline(job: dict, ticker: str, email: str) -> None:
     if missing or not shares_series:
         raise RuntimeError(
             f"XBRL 数据不完整（缺 TTM: {', '.join(missing) or '—'}"
-            f"{'；缺稀释股本' if not shares_series else ''}），无法估值")
+            f"{'；缺稀释股本' if not shares_series else ''}），无法估值{_gap_reasons(ttm, missing)}")
 
     job["step"] = "price"
     def _price():

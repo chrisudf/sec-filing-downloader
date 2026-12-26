@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from valuation.xbrl_basis import consecutive
+
 ROOT = Path(__file__).resolve().parents[2]
 _SRC = (ROOT / "valuation" / "engine.py").read_text(encoding="utf-8")
 _TREE = ast.parse(_SRC)
@@ -18,7 +20,7 @@ _NAMES = ("_isnum", "amort_ttm_musd", "sotp_addback_diag", "leg_multiple_crossch
 _SEGS = [ast.get_source_segment(_SRC, n) for n in _TREE.body
          if isinstance(n, ast.FunctionDef) and n.name in _NAMES]
 assert len(_SEGS) == len(_NAMES)
-_NS = {"date": date}
+_NS = {"date": date, "consecutive": consecutive}
 exec("\n\n".join(_SEGS), _NS)
 amort_ttm_musd = _NS["amort_ttm_musd"]
 sotp_addback_diag = _NS["sotp_addback_diag"]
@@ -37,6 +39,12 @@ def test_amort_ttm_four_consecutive_quarters():
     v, note = amort_ttm_musd({"amortization_quarterly": IBM_Q})
     assert v == pytest.approx(699 + 710 + 719 + 816)
     assert note.startswith("TTM")
+
+
+def test_amort_ttm_accepts_a_sixteen_week_quarter():
+    q = {"2026-01-31": 20e6, "2026-05-23": 30e6, "2026-08-15": 21e6, "2026-11-07": 22e6}   # KR
+    v, note = amort_ttm_musd({"amortization_quarterly": q})
+    assert v == pytest.approx(93) and note.startswith("TTM")
 
 
 def test_amort_ttm_falls_back_to_fy_on_gap():

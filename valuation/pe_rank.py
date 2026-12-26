@@ -98,10 +98,8 @@ METRICS = (("gaap", "eps", "pe_trailing"), ("op", "opeps", "peop_trailing"),
 # 不等于「历史级别的便宜」。只做提示，不改任何数
 HG_GROWTH, HG_RANK = 0.40, 10
 ET = ZoneInfo("America/New_York")
-# GAAP TTM 窗口的一次性成分（gaap_onetime）。税前利润两个 tag 与 fetch_facts 同序
-PRETAX_TAGS = [
-    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
-    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"]
+# GAAP TTM 窗口的一次性成分（gaap_onetime）
+PRETAX_TAGS = pb.PRETAX_TAGS
 TAX_TAGS = ["IncomeTaxExpenseBenefit"]
 ONETIME_BASE_Q = 12   # 常态 = 截至窗口末 12 季的中位：窗口 4 季全畸变也拖不动
 ONETIME_MIN_Q = 8
@@ -247,15 +245,18 @@ def apply_revisions(row, rev):
         row["notes"].append(revision_note(rev))
 
 
-def _quarterly(facts, tags):
-    return pb.derive_q4(pb.pick(facts, tags, "quarterly", {"USD"}),
-                        pb.pick(facts, tags, "annual", {"USD"}))
-
-
 def _onetime_series(facts):
-    """gaap_onetime 用到的四条季度序列，一次取好供逐窗复用。"""
-    ni, pt, tx = (_quarterly(facts, t) for t in (pb.NI_TAGS, PRETAX_TAGS, TAX_TAGS))
-    return ni, pt, tx, pb.op_income_rows(facts)[1]
+    """gaap_onetime 用到的四条季度序列，一次取好供逐窗复用。税前、税、营业利润都随剥离重述，
+    三者不在同一段口径里的季不用（HON 剥离两次，各季重述到哪一次并不一样）。"""
+    rev_br = pb.revenue_rows(facts)[2]
+    hints = {b["filed"] for b in rev_br}
+    op = pb.op_income_rows(facts)[1]
+    op_br = pb.flow_rows(facts, pb.OP_TAGS, hints=hints)[2] or rev_br
+    (_, pt, pt_br), (_, tx, tx_br) = (pb.flow_rows(facts, t, hints=hints)
+                                      for t in (PRETAX_TAGS, TAX_TAGS))
+    pt = {k: r for k, r in pt.items() if k not in op or pb.same_basis(r, pt_br, op[k], op_br)}
+    tx = {k: r for k, r in tx.items() if k not in pt or pb.same_basis(r, tx_br, pt[k], pt_br)}
+    return pb.net_income_rows(facts, hints)[1], pt, tx, op
 
 
 def _onetime_at(S, ttm_end, impact):

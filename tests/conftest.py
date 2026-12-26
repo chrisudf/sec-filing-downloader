@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """全体测试的公共设置。"""
 import os
+import sqlite3
 
 # 加票时现算 PE（app/services/pe_ondemand.py）会起子进程去 SEC / Yahoo 取数：测试里一律关掉，
 # 要测它的用例自己打开并换上假的 runner（tests/services/test_pe_ondemand.py）
@@ -10,6 +11,18 @@ os.environ["MOBILE_PE_ONDEMAND"] = "0"
 os.environ["PE_RANK_ETF"] = "0"
 
 import pytest  # noqa: E402
+
+# 账号库每次提交都等磁盘写完，全套测试要提交几千次、几份并行时互相排队：测试里不等
+_connect = sqlite3.connect
+
+
+def _connect_without_sync(*args, **kwargs):
+    con = _connect(*args, **kwargs)
+    con.execute("PRAGMA synchronous=OFF")
+    return con
+
+
+sqlite3.connect = _connect_without_sync
 
 
 @pytest.fixture(autouse=True)

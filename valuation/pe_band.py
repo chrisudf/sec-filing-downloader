@@ -41,8 +41,18 @@ import httpx
 
 try:  # 包内导入（测试）；pe_rank / foreign_band 以平级模块 import 时 valuation/ 在 sys.path 上
     from valuation import filing_xbrl
+    from valuation.xbrl_basis import (basis_breaks, eras, filed_between, is_proxy, is_quarter,
+                                      gross_net_pairs, lists_all_costs, mix_error, prepare,
+                                      revenue_rules, same_basis, solved_quarters,
+                                      split_multiple, untested, without_full_year_quarters,
+                                      MIX_MAX, Q_GAP_MAX, Q_GAP_MIN, REVENUE_RULE_TAGS)
 except ImportError:  # pragma: no cover
     import filing_xbrl
+    from xbrl_basis import (basis_breaks, eras, filed_between, is_proxy, is_quarter,
+                            gross_net_pairs, lists_all_costs, mix_error, prepare,
+                            revenue_rules, same_basis, solved_quarters, split_multiple,
+                            untested, without_full_year_quarters, MIX_MAX, Q_GAP_MAX,
+                            Q_GAP_MIN, REVENUE_RULE_TAGS)
 
 # 口径 -> 序列字段名。必须是唯一定义处：compute_band 与 main 各写一份三元表达式时，
 # 加 ntm 档只改了前者，CLI 在 --basis ntm 下把 trailing 的 PE 当成 NTM 打印出来
@@ -67,14 +77,19 @@ BASIS_KEY = {"forward": "pe_forward", "trailing": "pe_trailing", "ntm": "pe_ntm"
 # near-zero 地板一致（都认为分母不代表盈利能力），且全量留痕可核对，故不额外
 # 加绝对量级门槛——真要放宽，改这里而不是调 K（K 是按畸变幅度校准的）。
 ANOM_K = 1.25
-# 滚动四季窗的相邻期末间隔（天）。上限放到 120 容纳 16 周季度（COST 第四季），见 _consecutive
-Q_GAP_MIN, Q_GAP_MAX = 80, 120
 
-NI_TAGS = ["NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent", "ProfitLoss"]
-# 营收 tag 与 fetch_facts.TAGS_STANDARD/TAGS_IFRS 的 revenue 候选一致；总营收 tag 与
-# 分项 tag 同期并存时取大（CRCL：Revenues $2,747M vs 合同收入 $110M，取小静默错 25 倍）
+NI_TAGS = ["NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent"]
+# 合并净利（含少数股东那份）只补没有归母净利的期。它在后来的季报里带得更久，和上面混在一起
+# 「取 filed 最新」会盖掉归母：CHTR 2025Q1 归母 1,217M、合并 1,409M，RKT 2024 年差几十倍
+NI_FILL = ["ProfitLoss"]
+# 营收候选与 fetch_facts 两份 SPEC 逐字一致（同一测试钉住），否则 P/S 的分母和估值用的营收
+# 不是一回事：SOFI 曾只取到手续费收入，P/S 高了七倍。总营收 tag 与分项 tag 同期并存时取大
+# （CRCL：Revenues $2,747M vs 合同收入 $110M，取小静默错 25 倍）
 REV_TAGS = ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
-            "SalesRevenueNet", "Revenue", "RevenueFromContractsWithCustomers"]
+            "SalesRevenueNet", "RevenueFromContractWithCustomerIncludingAssessedTax",
+            "RegulatedAndUnregulatedOperatingRevenue",
+            "Revenue", "RevenueFromContractsWithCustomers"]
+REV_NET = ["RevenuesNetOfInterestExpense"]      # 金融公司扣掉利息支出后的净收入，有它以它为准
 # TBV 组件 tag 与 fetch_facts.TAGS_FINANCIALS 一致（严格同源：engine 的
 # tbv = equity − goodwill − intangibles 用的正是这套 tag 的时点值）
 EQ_TAGS = ["StockholdersEquity",
@@ -92,6 +107,11 @@ OP_TAGS = ["OperatingIncomeLoss"]
 COGS_TAGS = ["CostOfGoodsAndServicesSold", "CostOfRevenue", "CostOfGoodsSold"]
 RND_TAGS = ["ResearchAndDevelopmentExpense"]
 SGA_TAGS = ["SellingGeneralAndAdministrativeExpense"]
+# 核对有没有漏掉大项费用用（xbrl_basis.lists_all_costs），同样与 SPEC 逐字一致
+COSTS_TAGS = ["CostsAndExpenses"]
+PRETAX_TAGS = [
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"]
 # 展示用常数税率：分母 = 营业利润 × (1 − OP_TAX) ÷ 股数，只为让倍数读起来像 PE。
 # 同一常数同时用于带子与引擎的前瞻分母时，它在目标价里**严格约掉**（带子倍数 ∝
 # 1/(1−t)、前瞻盈利 ∝ (1−t)）——不影响任何结论，所以不按发行人税率取。
@@ -142,8 +162,8 @@ def pick(facts, tags, kind, units, prefer_max=False):
     两者必须分开：同一期会在后续财报里作为比较期反复出现，若拿最新 filed 当可知日，
     2024 年的季度会被标成 2026 年才可知，整条 PE 序列退化成「远古 EPS 除当期价格」。
     委托书（DEF 14A 等）的行不取：它不是财报，SCHW 的薪酬-业绩表净利整体错一千倍
-    （判据与 fetch_facts._is_proxy 同）。年度行本来也被下面的 fp=="FY" 挡住（委托书
-    的 fp 是 null），这里显式写出来，不靠那个巧合。
+    （见 xbrl_basis.is_proxy）。年度行本来也被下面的 fp=="FY" 挡住（委托书的 fp 是 null），
+    这里显式写出来，不靠那个巧合。
     """
     rows = {}
     for tag in tags:
@@ -154,7 +174,7 @@ def pick(facts, tags, kind, units, prefer_max=False):
                 continue
             for f in entries:
                 _form = f.get("form") or ""
-                if "14A" in _form or "14C" in _form:
+                if is_proxy(_form):
                     continue
                 end, start = f.get("end"), f.get("start")
                 if kind == "instant":
@@ -177,7 +197,7 @@ def pick(facts, tags, kind, units, prefer_max=False):
                         _fp = f.get("fp", "FY")
                         if _fp != "FY" and not (_fp == "Q4" and _form.startswith("10-K")):
                             continue
-                    if kind == "quarterly" and not 80 <= days <= 100:
+                    if kind == "quarterly" and not is_quarter(start, end):
                         continue
                 filed, val = f.get("filed", ""), float(f["val"])
                 r = rows.get(end)
@@ -204,6 +224,73 @@ def derive_q4(quarterly, annual):
     return dict(sorted(quarterly.items()))
 
 
+def _group_rows(facts, tags, prefer_max, breaks):
+    """一组同义标签 -> (annual, quarterly)，行与 pick 同形。规则见 flow_rows。"""
+    kw = {"units": {"USD"}, "prefer_max": prefer_max}
+    annual, quarterly = pick(facts, tags, "annual", **kw), pick(facts, tags, "quarterly", **kw)
+    for lo, hi in eras(breaks):
+        part = filed_between(facts, tags, lo, hi) if breaks else facts
+        a, q = pick(part, tags, "annual", **kw), pick(part, tags, "quarterly", **kw)
+        solved = solved_quarters(part, tags, ("USD",), prefer_max=prefer_max)
+        for k, r in solved.items():
+            if k not in a:
+                q.setdefault(k, r)
+        plain = derive_q4(dict(q), a)
+        # 「年度 − 前三季」和同一标签的「年度 − 前九个月」对不上时用后者（见 fetch_facts._build_item）
+        apart = {k for k in solved.keys() & a.keys() & plain.keys() - q.keys()
+                 if abs(solved[k]["val"] - plain[k]["val"]) > 0.01 * abs(a[k]["val"])}
+        for k, r in {**solved, **{k: r for k, r in plain.items() if k not in apart}}.items():
+            if k not in quarterly and not (prefer_max and r["val"] <= 0):
+                known = annual.get(k, r)["first_filed"]
+                quarterly[k] = {**r, "first_filed": min(known, r["first_filed"])}
+    return annual, quarterly
+
+
+def flow_rows(facts, tags, prefer_max=False, hints=None, fill=(), override=()):
+    """金额类科目 -> (annual, quarterly, breaks)，前两个的行与 pick 同形。
+
+    没有单独报的季度由同一个标签的累计数补，第四季由年度减前三季补，两种相减都只在同一段口径里
+    做（见 xbrl_basis）：JNJ 2021 财年的营收在剥离 Kenvue 后重述成 787 亿，前三季没有重述，
+    混着减第四季只剩 98 亿，实际 248 亿。值取算得出来的最新口径，可知日仍是最早公布的那天。
+    fill 只补 tags 没有的期，override 盖住同期的 tags；三组各算各的，相减不跨组。可知日取
+    几组里最早的：PNC 的归母净利标签是后来的年报才补标的，这个数当季的季报里已经有了。
+    hints 是营收换口径的申报日（见 basis_breaks），营收自己不传。"""
+    facts = without_full_year_quarters(facts, [*tags, *fill, *override])
+    proof = [t for t in (*tags, *override) if t in facts] or fill
+    breaks = basis_breaks(facts, proof, lambda u: u == "USD", hints)
+    annual, quarterly = {}, {}
+    for group in (fill, tags, override):
+        if any(t in facts for t in group):
+            for out, new in zip((annual, quarterly),
+                                _group_rows(facts, group, prefer_max, breaks)):
+                for k, r in new.items():
+                    known = min(r["first_filed"], out.get(k, r)["first_filed"])
+                    out[k] = {**r, "first_filed": known}
+    return dict(sorted(annual.items())), dict(sorted(quarterly.items())), breaks
+
+
+def revenue_rows(facts):
+    """营收的 (annual, quarterly, breaks)，和 fetch_facts 的营收序列同一套规则（revenue_rules）。"""
+    facts = without_full_year_quarters(facts, REV_TAGS + REV_NET)
+    out = flow_rows(facts, REV_TAGS, prefer_max=True, override=REV_NET)
+    cache: dict = {}
+
+    def one(tag, kind):
+        if tag not in cache:
+            cache[tag] = _group_rows(facts, [tag], False, []) if tag in facts else ({}, {})
+        return cache[tag][kind == "quarterly"]
+
+    kinds = ("annual", "quarterly")
+    pairs, bank = gross_net_pairs(one, kinds), "NoninterestIncome" in facts
+    for rows, kind in zip(out, kinds):
+        revenue_rules(one, rows, kind, set(one(REV_NET[0], kind)), pairs, bank)
+    return out
+
+
+def net_income_rows(facts, hints=()):
+    return flow_rows(facts, NI_TAGS, hints=hints, fill=NI_FILL)
+
+
 def op_income_rows(facts):
     """营业利润的 (annual, quarterly) 行（与 pick 同形），税后展示口径 ×(1−OP_TAX)。
 
@@ -212,32 +299,56 @@ def op_income_rows(facts):
     5 年窗口只剩 488 天、滞后 576 天，2025 年的重定价整段不在分布里；AMZN/GOOGL
     的 Anthropic 重估同理。这些项目都在营业线以下，换分母就免疫。
     推导规则与 fetch_facts._derive_op_income_series 相同：只补最后申报期之后的期，
-    三个组件同期全在才算；推导期的可知日 = 各组件可知日的最晚者（全部公布才算得出）。
+    三个组件同期全在、同一段口径才算，漏了大项费用的公司（CVX）整个不推；推导期的可知日 =
+    各组件可知日的最晚者（全部公布才算得出）。
     """
-    def _series(tags, prefer_max=False):
-        a = pick(facts, tags, "annual", {"USD"}, prefer_max=prefer_max)
-        return a, derive_q4(pick(facts, tags, "quarterly", {"USD"},
-                                 prefer_max=prefer_max), a)
-    op_a, op_q = _series(OP_TAGS)
-    rev_a, rev_q = _series(REV_TAGS, prefer_max=True)
-    comps = [_series(t) for t in (COGS_TAGS, RND_TAGS, SGA_TAGS)]
+    rev_a, rev_q, rev_br = revenue_rows(facts)
+    hints = {b["filed"] for b in rev_br}
+    op_a, op_q, _ = flow_rows(facts, OP_TAGS, hints=hints)
+    comps = [(*flow_rows(facts, t, hints=hints), untested(facts, t, lambda u: u == "USD", hints))
+             for t in (COGS_TAGS, RND_TAGS, SGA_TAGS)]
 
-    def _fill(op, rev, parts):
-        last = max(op, default="")
-        for k, r in rev.items():
-            if k <= last or any(k not in p for p in parts):
+    def _costs(i):
+        """{期: 三项之和}，i 是 0 年度 / 1 季度"""
+        rev = (rev_a, rev_q)[i]
+        return {k: sum(c[i][k]["val"] for c in comps) for k, r in rev.items()
+                if all(k in c[i] and same_basis(r, rev_br, c[i][k], c[2], c[3]) for c in comps)}
+
+    pool = []
+    for i, kind in enumerate(("annual", "quarterly")):
+        total, pretax = (pick(facts, t, kind, {"USD"}) for t in (COSTS_TAGS, PRETAX_TAGS))
+        pool += [((rev_a, rev_q)[i][k]["val"], c,
+                  *(r[k]["val"] if k in r else None for r in (total, pretax)))
+                 for k, c in _costs(i).items()]
+    usable = lists_all_costs(pool)
+
+    def _fill(op, i):
+        rev, last = (rev_a, rev_q)[i], max(op, default="")
+        for k, c in _costs(i).items() if usable else ():
+            if k <= last:
                 continue
-            op[k] = {"val": r["val"] - sum(p[k]["val"] for p in parts),
-                     "filed": max([r["filed"]] + [p[k]["filed"] for p in parts]),
-                     "first_filed": max([r["first_filed"]]
-                                        + [p[k]["first_filed"] for p in parts])}
+            parts = [rev[k]] + [x[i][k] for x in comps]
+            op[k] = {"val": rev[k]["val"] - c, "filed": max(p["filed"] for p in parts),
+                     "first_filed": max(p["first_filed"] for p in parts)}
         return dict(sorted(op.items()))
-    op_a = _fill(op_a, rev_a, [c[0] for c in comps])
-    op_q = _fill(op_q, rev_q, [c[1] for c in comps])
 
     def _tax(rows):
         return {k: dict(v, val=v["val"] * (1 - OP_TAX)) for k, v in rows.items()}
-    return _tax(op_a), _tax(op_q)
+    return _tax(_fill(op_a, 0)), _tax(_fill(op_q, 1))
+
+
+def rows_by_era(facts, metric, breaks) -> list:
+    """营收换过口径的公司，每段口径单独算一遍季度行 -> [{期末: 行}, …]，旧的在前。没换过是 []。
+
+    算历史倍数要用当时的口径：JNJ 2022 年的股价里有 Kenvue，分母也该含 Kenvue；用剥离后
+    重述的营收去除，P/S 会高出两成。"""
+    if not breaks:
+        return []
+    tags = (REV_TAGS + REV_NET + list(REVENUE_RULE_TAGS) + OP_TAGS + COGS_TAGS + RND_TAGS
+            + SGA_TAGS + COSTS_TAGS + PRETAX_TAGS)
+    parts = [filed_between(facts, dict.fromkeys(tags), lo, hi)
+             for lo, hi in reversed(eras(breaks))]
+    return [(op_income_rows if metric == "opeps" else revenue_rows)(f)[1] for f in parts]
 
 
 def derive_q4_avg(quarterly, annual):
@@ -349,11 +460,22 @@ def backfill_shares_from_eps(sh, ni, eps_rows):
         val = nv["val"] / ev["val"]
         if val <= 0:
             continue
-        sh[k] = {"val": val, "filed": ev["filed"],
+        sh[k] = {"val": val, "filed": ev["filed"], "implied": True,
                  "first_filed": max(nv.get("first_filed") or "",
                                     ev.get("first_filed") or "")}
         added += 1
     return added
+
+
+def align_implied_shares(sh, splits):
+    """净利÷EPS 反推的股数，和一年内最近一期申报的股数正好差一个拆股比例时换过来（原地）。
+    在 normalize_splits 之后跑：那边按申报日换算，管不了申报日骗人的 EPS（见 split_multiple）。"""
+    pool = [(date.fromisoformat(k), k) for k, v in sh.items() if not v.get("implied")]
+    for k, v in sh.items():
+        near = _nearest(pool, k) if v.get("implied") and pool else None
+        if near and abs((date.fromisoformat(near) - date.fromisoformat(k)).days) <= 366:
+            later = [r for d, r in sorted(splits.items()) if d.isoformat() > k]
+            v["val"] /= split_multiple(v["val"] / sh[near]["val"], later)
 
 
 def share_scale_exp(val, implied, tol=1.5):
@@ -475,10 +597,7 @@ def _consecutive(ends) -> bool:
     那一扇，年报出来后仍滞后一个季度、且 fresh 照样判真（2026-11-27 加 COST 时撞上）。
     120 仍远小于缺一季的间隔（≥160 天），连续性校验的本意不变。
 
-    pick() 的季度**时长**过滤仍是 80-100 天，对 COST 不碍事：第四季没有 10-Q，
-    是 derive_q4 用「年报 − 前三季」补出来的，不经那道过滤（tests/valuation/test_q_gap.py
-    从原始 facts 走 compute_band 钉住）。16 周季度直接申报在 10-Q 里的发行人
-    （KR/ACI/JACK 的第一季）仍会在 pick 被丢，见 docs/todo/valuation.md。"""
+    16 周季度直接申报在 10-Q 里的发行人（KR/ACI 的第一季）由 pick 的 is_quarter 收下。"""
     return all(Q_GAP_MIN <= (b - a).days <= Q_GAP_MAX for a, b in zip(ends, ends[1:]))
 
 
@@ -640,7 +759,8 @@ def _window_verdict(items, anom_k, omap, covered, op=None, trace=None, ni_all=No
     return False, None, seasonal_q
 
 
-def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None, op_q=None, rev_q=None):
+def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None, op_q=None, rev_q=None,
+                  breaks=(), era_q=()):
     """滚动四季 TTM EPS，附「最早可知日」= 四个季度里最晚的 filed 日。
 
     附一次性畸变标记（anomalous）：单季净利偏离同窗中位季 > ANOM_K 倍即整窗标记。
@@ -654,6 +774,9 @@ def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None, op_q=None,
     2026-12-10 起；此前单年阶跃照剔）。没有 op_q 时行为不变。
     omap/covered 可由调用方传入复用（compute_band 的 FY 层豁免用同一套表），
     None 则自建；两者必须来自同一 ni_q。
+    breaks/era_q（营收换口径的分界和 rows_by_era 的结果）给了时，四季从同一段口径里取，
+    最早凑齐的那段优先；哪段都凑不齐、混着算又差 5% 以上的窗口不出（HON 2026-10 剥离后，
+    近四季三旧一新，每股营收会高出六成）。
     """
     pts, qs = [], sorted(ni_q.items())
     if anom_k and omap is None:
@@ -664,6 +787,15 @@ def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None, op_q=None,
         window = qs[i - 3:i + 1]
         if not _consecutive([date.fromisoformat(k) for k, _ in window]):
             continue
+        if breaks:
+            same = next((q for q in era_q if all(k in q for k, _ in window)), None)
+            if same:
+                window = [(k, {**same[k], "first_filed": min(same[k]["first_filed"],
+                                                             v["first_filed"])}) for k, v in window]
+            else:
+                err = mix_error([v for _, v in window], sum(v["val"] for _, v in window), breaks)
+                if err is None or err > MIX_MAX:
+                    continue
         sh = [sh_q.get(k) for k, _ in window]
         if not all(sh):
             continue
@@ -752,6 +884,7 @@ def load_inputs(ticker, email, years=5):
     facts = allf.get("us-gaap") or allf.get("ifrs-full")
     if not facts:
         raise NoSecData(f"{ticker}（CIK {cik}）没有 us-gaap/ifrs-full 数据")
+    raw_facts, facts = facts, prepare(facts)
     import yfinance as yf
     tk = yf.Ticker(hyphenated(ticker))
     hist = tk.history(period=f"{years + 1}y", auto_adjust=False)
@@ -764,7 +897,7 @@ def load_inputs(ticker, email, years=5):
     # 按键存在判 taxonomy 会标成 us-gaap——外国发行人被分类成「历史太短」
     # 另一套 taxonomy（两套都有数时）：SONY/TM 在 FY2021 由 US GAAP 换 IFRS，facts 取了
     # us-gaap 就只到 2020/2021。pe_band 自己不用；foreign_band 拼年度 EPS 时要两套都看
-    alt = allf.get("ifrs-full") if facts is allf.get("us-gaap") else allf.get("us-gaap")
+    alt = allf.get("ifrs-full") if raw_facts is allf.get("us-gaap") else allf.get("us-gaap")
     return {"cik": cik, "facts": facts, "facts_alt": alt or {}, "dei": allf.get("dei") or {},
             "hist": hist, "splits": splits, "years": years,
             "taxonomy": "us-gaap" if allf.get("us-gaap") else "ifrs-full",
@@ -862,18 +995,22 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
         raise RuntimeError("inputs 的价格窗口比请求的 years 短，请重新 load_inputs")
     facts, hist, splits = inputs["facts"], inputs["hist"], inputs["splits"]
     cik = inputs["cik"]
-    NUM_TAGS, P, NUM_WORD = {"eps": (NI_TAGS, "pe", "净利"),
+    NUM_TAGS, P, NUM_WORD = {"eps": (NI_TAGS + NI_FILL, "pe", "净利"),
                              "rps": (REV_TAGS, "ps", "营收"),
                              "opeps": (REV_TAGS, "peop", "营业利润")}[metric]
     # 一次性畸变守卫按利润类分母生效（净利 / 营业利润），营收不做（见下方注释）
     ANOM_ON = metric in ("eps", "opeps")
 
+    rev_a, rev_q, rev_br = revenue_rows(facts)
     if metric == "opeps":
         ni_a, ni_q = op_income_rows(facts)
+        if not ni_q and inputs.get("taxonomy") != "ifrs-full" and len(rev_q) >= 8:
+            raise RuntimeError(f"{ticker} 没有申报营业利润，也推不出来（成本、研发、销管三项不齐，"
+                               "或者还有大项费用没列在里面）")
+    elif metric == "rps":
+        ni_a, ni_q = rev_a, rev_q
     else:
-        ni_a = pick(facts, NUM_TAGS, "annual", {"USD"}, prefer_max=(metric == "rps"))
-        ni_q = derive_q4(pick(facts, NUM_TAGS, "quarterly", {"USD"},
-                              prefer_max=(metric == "rps")), ni_a)
+        ni_a, ni_q, _ = net_income_rows(facts, {b["filed"] for b in rev_br})
     if len(ni_q) < 4:
         raise RuntimeError(insufficient_q_msg(
             ticker, f"{NUM_WORD} {len(ni_q)} 期", inputs.get("taxonomy"),
@@ -893,8 +1030,7 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
     if metric == "eps":
         ni4sh_a, ni4sh_q = ni_a, ni_q
     else:
-        ni4sh_a = pick(facts, NI_TAGS, "annual", {"USD"})
-        ni4sh_q = derive_q4(pick(facts, NI_TAGS, "quarterly", {"USD"}), dict(ni4sh_a))
+        ni4sh_a, ni4sh_q, _ = net_income_rows(facts, {b["filed"] for b in rev_br})
     # 量纲校正在兜底之前：只改申报值，兜底补进来的隐含股数天然是对的量纲
     scl_q = fix_share_scale(sh_q, ni4sh_q, eps_q)
     scl_a = fix_share_scale(sh_a, ni4sh_a, eps_a)
@@ -905,6 +1041,7 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
     # 再对垃圾整段乘系数——两步各错一次
     split_notes = normalize_splits(sh_q, splits)
     normalize_splits(sh_a, splits)
+    align_implied_shares(sh_q, splits)
     if scl_q or scl_a:
         _scl = sorted(scl_q + scl_a)
         _exps = "/".join(f"10^{e}" for e in sorted({e for _, e in _scl}))
@@ -955,14 +1092,16 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
     if metric == "eps":
         try:
             _op_q = op_income_rows(facts)[1] or None
-            _rev_q = derive_q4(pick(facts, REV_TAGS, "quarterly", {"USD"}, prefer_max=True),
-                               pick(facts, REV_TAGS, "annual", {"USD"}, prefer_max=True)) or None
+            _rev_q = rev_q or None
         except Exception:      # 营业利润/营收取不齐（金融股等）：不豁免，行为同以前
             _op_q = _rev_q = None
         if not _rev_q:
             _op_q = None       # 没有营收就判不了爬升，不豁免
+    # 净利不随剥离重述（终止经营也算在净利里），按口径取数只给营收和营业利润
+    _br = rev_br if metric != "eps" else []
     pts = build_ttm_eps(ni_q, sh_q, anom_k=(ANOM_K if ANOM_ON else None),
-                        omap=_omap, covered=_cov, op_q=_op_q, rev_q=_rev_q)
+                        omap=_omap, covered=_cov, op_q=_op_q, rev_q=_rev_q,
+                        breaks=_br, era_q=rows_by_era(facts, metric, _br))
     if not pts:
         raise RuntimeError(f"{ticker} 无法构造连续四季 TTM EPS")
 

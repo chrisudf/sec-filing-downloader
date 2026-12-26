@@ -396,3 +396,28 @@ def test_no_derived_legend_without_derived_periods():
     # 推导期全在展示窗口之外（很早的年份）也不出图例
     txt = _compact_facts(_facts(op_income_derived={"annual": ["2010-12-31"]}))
     assert "* = 营业利润为推导值" not in txt
+
+
+# ---- (d) TTM 缺数和口径 ----
+
+def test_missing_ttm_is_not_printed_as_zero():
+    """以前缺的印成 0：判断层分不出是没数还是真的零。"""
+    txt = _compact_facts(_facts(ttm={
+        "revenue": {"value": None, "error": "口径不一致：2026-10-22 的申报重述了以前各期"},
+        "net_income": {"value": 500e6, "note": "= FY(2025-12-31)", "caveat": True},
+        "cfo": {"value": 0.0}, "capex": {"value": 100e6, "note": "FY + 累计"}}))
+    assert "'revenue': '缺'" in txt and "'cfo': 0.0" in txt
+    assert "revenue TTM 缺：口径不一致" in txt and "net_income TTM 口径：= FY(2025-12-31)" in txt
+    assert "FY + 累计" not in txt                                    # 平常的算法说明不占篇幅
+
+
+def test_quarters_on_different_bases_are_marked():
+    f = _facts(mixed_basis={"quarterly": {"op_income": ["2025-06-30"]}, "annual": {}})
+    f["revenue_basis"] = {"breaks": [{"filed": "2026-02-17", "ratio": 0.9, "major": True}],
+                          "quarterly": {k: int(k > "2024-12-31") for k in f["revenue_quarterly"]},
+                          "annual": {}}
+    txt = _compact_facts(f)
+    assert "2025-06-30: 250 / 50† / 40" in txt and "† = " in txt
+    assert "2026-02-17 的申报按新口径" in txt and "2024-09-30、2024-12-31 还是原来的口径" in txt
+    plain = _compact_facts(_facts())
+    assert "†" not in plain and "营收口径" not in plain

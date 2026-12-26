@@ -346,7 +346,7 @@ def test_fix_wired_before_q4_eps_guard():
     """接线哨兵：量纲校正必须在 Q4 EPS 守卫之前（守卫拿年度股数算隐含 EPS）。"""
     import inspect
     src = inspect.getsource(ff.build_facts)
-    assert 0 < src.index("_fix_share_scale(out)") < src.index("_guard_derived_q4_eps(out)")
+    assert 0 < src.index("_fix_share_scale(out)") < src.index("_guard_derived_q4_eps(out, ")
 
 
 # ---------------------------------------------------------------- 无锚残留：拒绝出带

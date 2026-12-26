@@ -116,6 +116,17 @@ def test_ttm_missing_values_stay_none():
     assert ms.trim_financials({**WEB, "ttm": None})["ttm"]["fcf"] is None
 
 
+def test_ttm_gaps_and_caveats_become_notes():
+    """手机的大数字旁边没有注记的位置：没出数、口径有话要说的，写进页面下面的说明。"""
+    ttm = {"revenue": {"value": None, "error": "口径不一致：2026-10-22 的申报重述了以前各期"},
+           "net_income": {"value": 110.0}, "cfo": {"value": None, "error": "口径滞后：最新期 2023-03-31"}}
+    notes = ms.trim_financials({**WEB, "ttm": ttm})["notes"]
+    assert notes == ["最近十二个月的营收没有给数——口径不一致：2026-10-22 的申报重述了以前各期",
+                     "最近十二个月的经营现金流没有给数——口径滞后：最新期 2023-03-31"]
+    bank = ms.trim_financials({**WEB, "bank_format": True, "ttm": ttm})["notes"]
+    assert len(bank) == 2 and "经营现金流含贷款发放" in bank[1]           # 银行本来就不给现金流
+
+
 def test_segments_is_trimmed(stub):
     client, h, calls = stub
     d = client.get("/api/m/segments/ABC", headers=h).json()
