@@ -560,3 +560,58 @@ def test_managers_file_ids_and_ciks_are_unique():
     assert len({m["id"] for m in managers}) == len(managers)
     assert len({int(m["cik"]) for m in managers}) == len(managers)
     assert all(m["name"] and m["firm"] for m in managers)
+
+
+@pytest.mark.parametrize("num, den, factor", [
+    (1253, 1000, 1.0),       # GE 2024-04-02 分拆：Yahoo 记在 splits 里，股数没变
+    (1281, 1000, 1.0),
+    (10, 1, 10.0), (1, 200, 0.005), (3, 2, 1.5), (21, 20, 1.05), (1500, 1000, 1.5), ("4.0", "1.0", 4.0),
+    (1, 0, 1.0)])
+def test_spin_offs_are_not_splits(num, den, factor):
+    p = {"chart": {"result": [{"events": {"splits": {"1": {"numerator": num, "denominator": den}}}}]}}
+    assert f13.parse_splits(p) == pytest.approx(factor)
+
+
+def _figi(names, calls):
+    async def post(client, jobs):
+        ids = [j["idValue"] for j in jobs]
+        calls.append(ids)
+        return [{"data": [{"ticker": names[i], "securityType2": "Common Stock"}]} if names.get(i)
+                else {"warning": "No identifier found."} for i in ids]
+    return post
+
+
+async def _nosleep(_s):
+    pass
+
+
+def test_old_cusip_mappings_are_checked_again(tmp_path, monkeypatch):
+    """公司改了代码、CUSIP 没变：三个月后要跟上，否则新代码的卡片一直写「没有持有」。"""
+    monkeypatch.setattr(f13, "FIGI_REFRESH_PER_RUN", 2)
+    cache, calls, day = tmp_path / "m.json", [], 86400
+    names = {"A1": "OLD", "B1": "BBB", "C1": "CCC"}
+
+    def run(now):
+        calls.clear()
+        return asyncio.run(f13.map_cusips(set(names), cache, post=_figi(names, calls), sleep=_nosleep,
+                                          now=now))
+    run(1e9)
+    names.update(A1="NEW", B1=None)
+    assert run(1e9 + 89 * day)["A1"] == "OLD" and calls == []
+    got = run(1e9 + 91 * day)
+    assert got == {"A1": "NEW", "B1": "BBB", "C1": "CCC"}         # 重查没结果的用旧代码
+    assert calls == [["A1", "B1"]]                                 # 一次只补查一小批
+    run(1e9 + 92 * day)
+    assert calls == [["C1"]]                                       # 剩下的下次再查
+
+
+def test_refresh_trouble_keeps_the_old_mapping(tmp_path):
+    cache = tmp_path / "m.json"
+    asyncio.run(f13.map_cusips({"A1"}, cache, post=_figi({"A1": "AAA"}, []), sleep=_nosleep, now=1e9))
+
+    async def limited(client, jobs):
+        return None
+    out = asyncio.run(f13.map_cusips({"A1"}, cache, post=limited, sleep=_nosleep, now=1e9 + 9e7))
+    assert out == {"A1": "AAA"}
+    with pytest.raises(RuntimeError, match="限流"):                # 新的查不成还是要报
+        asyncio.run(f13.map_cusips({"A1", "Z9"}, cache, post=limited, sleep=_nosleep, now=1e9 + 9e7))

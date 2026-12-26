@@ -68,6 +68,7 @@ def earn(env, tmp_path, monkeypatch):  # noqa: F811
         d.clear()
     me._unsupported.clear()
     me._tasks.clear()
+    me._running.clear()
     me._sem[0] = None
     me._snapshot_day[0] = ""
     me._roster_cache[:] = [0.0, [], {}]
@@ -121,14 +122,17 @@ def fake_edgar(monkeypatch, html=HTML, exhibit="q3fy27pr.htm", submissions=None)
             return Resp()
     Client.urls = []
 
-    async def press_release(client, cik, acc, primary):
-        return exhibit
+    async def release(client, cik, accession, primary, *, waits=None):
+        if exhibit is None:
+            return None
+        url = edgar.DOC_URL.format(cik=cik, acc=accession.replace("-", ""), doc=exhibit)
+        return url, exhibit, (await client.get(url)).content
 
     async def subs_for(client, ticker):
         return 1, submissions
 
     monkeypatch.setattr(edgar, "_client", lambda email: Client())
-    monkeypatch.setattr(edgar, "_8k_press_release", press_release)
+    monkeypatch.setattr(edgar, "_8k_release", release)
     if submissions is not None:
         monkeypatch.setattr(edgar, "_submissions", subs_for)
     return Client
@@ -264,9 +268,10 @@ def test_poll_ticker_starts_processing(earn, monkeypatch):
     # 开着补录、第一次见到一家公司：拿出来补的那份再新也不推
     monkeypatch.setenv("MOBILE_EARNINGS_BACKFILL", "1")
     done.clear()
+    state["rows"] = [row("0000000002-26-000007", accepted="2026-11-17T21:20:51.000Z")]
     found = asyncio.run(_poll_new("BBB", accepted + 30))
-    assert [f["accession"] for f in found] == ["0000000001-26-000099"]
-    assert done == [("BBB", 1, "TRIPLE A CORP", "0000000001-26-000099", False)]
+    assert [f["accession"] for f in found] == ["0000000002-26-000007"]
+    assert done == [("BBB", 1, "TRIPLE A CORP", "0000000002-26-000007", False)]
 
 
 async def _poll_new(ticker, now):
@@ -472,16 +477,238 @@ def test_index_rereads_only_when_files_change(earn, monkeypatch):
     assert [r["ticker"] for r in me.index()] == ["BBB", "AAA"] and len(reads) == 2   # 新的在前
 
 
-def test_recover_stuck_marks_interrupted_records(earn):
-    old = {**filing(), "ticker": "AAA", "cik": 1, "company": "N", "status": "processing",
-           "detected_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}
-    recent = {**filing("0000000001-26-000099"), "ticker": "AAA", "cik": 1, "company": "N",
-              "status": "processing", "detected_at": datetime.now(timezone.utc).isoformat()}
-    for r in (old, recent):
-        me._write_json(me._record_file(r["accession"]), r)
-    assert me.recover_stuck() == 1
-    assert me.load_record(ACC)["status"] == "failed" and "重启" in me.load_record(ACC)["error"]
-    assert me.load_record("0000000001-26-000099")["status"] == "processing"     # 可能真的还在跑
+async def _recover(now=None):
+    n = await me.recover(now)
+    await asyncio.gather(*list(me._tasks))
+    return n
+
+
+def _interrupted(acc=ACC, *, minutes=2, restarts=0, **over):
+    """处理到一半被杀的样子：盘上那份停在 processing。"""
+    accepted = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+    rec = {**me._stub("AAA", 1, "TRIPLE A CORP", filing(acc, accepted), push=True, restarts=restarts),
+           **over}
+    me._write_json(me._record_file(acc), rec)
+    return rec
+
+
+def test_restart_in_the_middle_finishes_the_job_and_still_pushes(phones):
+    client, a, b, expo = phones
+    _interrupted()
+    assert asyncio.run(_recover()) == {"restarted": 1, "failed": 0, "queued": 0}
+    rec = me.load_record(ACC)
+    assert rec["status"] == "complete" and rec["restarts"] == 1
+    assert _flush(expo) == 1 and expo.sent[0]["title"] == "AAA Q3 FY2027 财报"
+    assert asyncio.run(_recover()) == {"restarted": 0, "failed": 0, "queued": 0}      # 再启动没事可做
+
+
+def test_restart_gives_up_after_one_more_try(phones):
+    """正是这份文件把容器撑爆内存的话，不能每次启动都再来一遍。"""
+    client, a, b, expo = phones
+    me.save_snapshot(snapshot(taken=(datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()))
+    _interrupted(restarts=me.MAX_RESTARTS)
+    assert asyncio.run(_recover()) == {"restarted": 0, "failed": 1, "queued": 0}
+    rec = me.load_record(ACC)
+    assert rec["status"] == "failed" and "重启" in rec["error"]
+    assert _flush(expo) == 1 and "预期营收 $55.00B" in expo.sent[0]["body"]      # 至少让人知道业绩出了
+
+
+def test_restart_does_not_push_old_filings_or_backfills(phones):
+    client, a, b, expo = phones
+    _interrupted(minutes=7 * 60)
+    _interrupted("0000000001-26-000099", push=False)
+    assert asyncio.run(_recover())["restarted"] == 2
+    assert me.load_record(ACC)["status"] == "complete" and store.pending_briefs() == []
+
+
+def test_restart_between_saving_and_queueing_still_pushes(phones, monkeypatch):
+    client, a, b, expo = phones
+    real = me.enqueue
+
+    async def killed(rec):
+        raise asyncio.CancelledError
+    monkeypatch.setattr(me, "enqueue", killed)
+    now = datetime.now(timezone.utc).isoformat()
+    with pytest.raises(asyncio.CancelledError):
+        run_one(accepted=now, push=True)
+    assert me.load_record(ACC)["status"] == "complete" and store.pending_briefs() == []
+    monkeypatch.setattr(me, "enqueue", real)
+    assert asyncio.run(_recover())["queued"] == 1
+    assert _flush(expo) == 1 and asyncio.run(_recover())["queued"] == 0
+
+
+def test_recover_leaves_running_and_finished_records_alone(earn):
+    _interrupted()
+    me._running.add(ACC)
+    assert asyncio.run(_recover()) == {"restarted": 0, "failed": 0, "queued": 0}
+    me._running.clear()
+    old = _interrupted(status="complete")          # 这个功能之前的记录：没有 push 这一项
+    for k in ("push", "queued", "restarts", "tickers"):
+        old.pop(k)
+    me._write_json(me._record_file(ACC), old)
+    assert asyncio.run(_recover()) == {"restarted": 0, "failed": 0, "queued": 0}
+    old.update(status="processing")
+    old.pop("primary")                             # 缺了重来要用的东西：标成失败，不抛
+    me._write_json(me._record_file(ACC), old)
+    assert asyncio.run(_recover())["failed"] == 1
+
+
+def test_record_is_written_before_the_filing_counts_as_seen(earn, monkeypatch):
+    """死在两步中间：下次启动要么重新发现它，要么有记录可以接着做。"""
+    fake_edgar(monkeypatch, submissions=subs(row(ACC)))
+    me._write_json(me._seen_file(), {"AAA": []})
+    real = me._write_json
+
+    def write(path, data):
+        if path == me._seen_file():
+            raise RuntimeError("killed")
+        real(path, data)
+    monkeypatch.setattr(me, "_write_json", write)
+    with pytest.raises(RuntimeError):
+        asyncio.run(me.poll_ticker(None, "AAA", utc("2026-11-17T21:21:00").timestamp()))
+    rec = me.load_record(ACC)
+    assert rec["status"] == "processing" and rec["push"] is True
+
+
+# ---------------------------------------------------------------- 一家公司两个代码
+
+def _dual(monkeypatch, client, headers, names=("AAA", "AAL")):
+    """AAL 是 AAA 那家公司的另一类股：同一个 CIK，申报列表一模一样。"""
+    calls = fake_llm(monkeypatch)
+    fake_edgar(monkeypatch, submissions=subs(row(ACC)))
+    me._write_json(me._seen_file(), {n: [] for n in names})
+    return calls
+
+
+async def _poll_both(now, *names):
+    for n in names:
+        await me.poll_ticker(None, n, now)
+    await asyncio.gather(*list(me._tasks))
+
+
+NOW = utc("2026-11-17T21:21:00")
+
+
+def test_two_share_classes_share_one_brief(phones, monkeypatch):
+    client, a, b, expo = phones
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAL", "AAA"]}, headers=a)      # 两个都关注
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAL"]}, headers=b)             # 只关注 AAL
+    calls = _dual(monkeypatch, client, a)
+    asyncio.run(_poll_both(NOW.timestamp(), "AAA", "AAL"))
+    assert len(calls) == 1 and me.load_record(ACC)["tickers"] == ["AAA", "AAL"]
+    assert len(store.pending_briefs()) == 2
+    assert _flush(expo) == 2                                       # 一人一条
+    for m in expo.sent:                                            # 用各自名单里的那个代码
+        assert m["title"] == "AAL Q3 FY2027 财报" and m["data"]["url"] == "/ticker/AAL"
+    for ticker in ("AAA", "AAL"):
+        card = client.get(f"/api/m/earnings/{ticker}", headers=a).json()["brief"]
+        assert card["ticker"] == ticker and card["title"] == f"{ticker} Q3 FY2027 财报"
+    assert [i["ticker"] for i in me.feed_items(["AAL", "AAA"], NOW.timestamp())] == ["AAL"]
+
+
+def test_second_ticker_found_later_only_reaches_people_not_told_yet(phones, monkeypatch):
+    """AAL 过几分钟才轮到读：不再调模型；只看 AAL 的人补一条，已经收到的不再收。"""
+    client, a, b, expo = phones
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAA", "AAL"]}, headers=a)
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAL"]}, headers=b)
+    calls = _dual(monkeypatch, client, a)
+    asyncio.run(_poll_both(NOW.timestamp(), "AAA"))
+    assert _flush(expo) == 1 and expo.sent[0]["to"] == TOKEN_A
+    asyncio.run(_poll_both(NOW.timestamp() + 240, "AAL"))
+    assert _flush(expo) == 1 and expo.sent[-1]["to"] == TOKEN_B and len(calls) == 1
+    assert expo.sent[-1]["title"].startswith("AAL ")
+
+
+def test_a_ticker_added_later_gets_the_card_without_a_push(phones, monkeypatch):
+    client, a, b, expo = phones
+    calls = _dual(monkeypatch, client, a, names=("AAA",))
+    asyncio.run(_poll_both(NOW.timestamp(), "AAA"))
+    _flush(expo)
+    client.put("/api/m/me/watchlist", json={"tickers": ["AAL"]}, headers=b)
+    asyncio.run(_poll_both(NOW.timestamp() + 600, "AAL"))          # 第一次见 AAL：不推
+    assert store.pending_briefs() == [] and len(calls) == 1
+    assert client.get("/api/m/earnings/AAL", headers=b).json()["brief"]["status"] == "complete"
+
+
+# ---------------------------------------------------------------- 不完整的不盖掉完整的
+
+def test_failed_rerun_keeps_the_complete_brief(earn, monkeypatch):
+    fake_edgar(monkeypatch)
+    fake_llm(monkeypatch)
+    good = run_one()
+    fake_llm(monkeypatch, error=llm.LLMError("额度用完了"))
+    assert run_one()["status"] == "failed"                          # 管理员看得到这次没成
+    rec = me.load_record(ACC)
+    assert rec["status"] == "complete" and rec["body"] == good["body"]
+    assert "额度用完了" in me._admin_row(rec)["error"] and "留着原来" in me._admin_row(rec)["error"]
+    fake_llm(monkeypatch)
+    run_one()
+    assert me._admin_row(me.load_record(ACC))["error"] is None      # 重跑成功了，那句就没了
+
+
+def test_amendment_without_exhibit_does_not_replace_the_card(earn, monkeypatch):
+    fake_edgar(monkeypatch)
+    fake_llm(monkeypatch)
+    run_one()
+    fake_edgar(monkeypatch, exhibit=None)
+    amend = filing("0000000001-26-000090", "2026-11-19T21:00:00+00:00", form="8-K/A")
+    asyncio.run(me.process("AAA", 1, "C", amend, push=False))
+    assert me.latest_record("AAA")["accession"] == ACC
+    later = filing("0000000001-26-000091", "2026-12-15T21:00:00+00:00", form="8-K/A")
+    asyncio.run(me.process("AAA", 1, "C", later, push=False))
+    assert me.latest_record("AAA")["accession"] == "0000000001-26-000091"      # 隔太久的不顶
+
+
+def test_results_that_failed_are_not_hidden_behind_a_preannouncement(earn, monkeypatch):
+    fake_edgar(monkeypatch)
+    fake_llm(monkeypatch, {**ANSWER, "report_type": "preliminary_results"})
+    run_one()
+    fake_llm(monkeypatch, error=llm.LLMError("x"))
+    run_one(acc="0000000001-26-000090", accepted="2026-11-24T21:00:00+00:00")
+    assert me.latest_record("AAA")["status"] == "failed"
+
+
+def test_no_blank_push_while_a_rerun_is_going(phones):
+    client, a, b, expo = phones
+    run_one(push=True)
+    rec = me.load_record(ACC)
+    me._write_json(me._record_file(ACC), {**rec, "status": "processing", "title": None, "body": None})
+    assert _flush(expo) == 0 and len(store.pending_briefs()) == 1       # 等它出结果
+    me._write_json(me._record_file(ACC), rec)
+    assert _flush(expo) == 1 and expo.sent[0]["body"] == rec["body"]
+
+
+def test_sec_hiccup_while_fetching_is_retried(earn, monkeypatch):
+    """16:05 SEC 正忙：断一次就放弃的话，这份速看再也不会有数字。"""
+    import httpx
+    fake_llm(monkeypatch)
+    monkeypatch.setattr(me, "FETCH_WAITS", (0, 0, 0))
+    page = ('<table><tr><td>2</td><td>PR</td><td><a href="/x/pr.htm">pr.htm</a></td>'
+            "<td>EX-99.1</td><td>9</td></tr></table>")
+    state = {"n": 0, "down": 2}
+
+    def handler(req):
+        state["n"] += 1
+        if state["n"] <= state["down"]:
+            return httpx.Response(503)
+        return httpx.Response(200, text=page if str(req.url).endswith("-index.htm") else HTML)
+    monkeypatch.setattr(edgar, "_client",
+                        lambda email: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    assert run_one()["status"] == "complete"
+    # 等重试的时候不占名额：别家照常处理
+    order = []
+
+    async def nap(seconds):
+        order.append(me._sem[0]._value)
+    monkeypatch.setattr(me, "FETCH_WAITS", (1, 1, 1))
+    monkeypatch.setattr(me.asyncio, "sleep", nap)
+    state.update(n=0)
+    assert run_one("CCC", "0000000001-26-000078")["status"] == "complete"
+    assert order and set(order) == {me.MAX_PARALLEL}
+    # 一直取不到：说「没抽出来」，不说「没找到附件」
+    state.update(n=0, down=999)
+    rec = run_one("BBB", "0000000001-26-000077")
+    assert rec["status"] == "failed" and "503" in rec["error"] and "没找到" not in rec["body"]
 
 
 def test_run_latest_takes_a_snapshot_first(earn, monkeypatch):
@@ -541,13 +768,29 @@ def test_tick_polls_by_schedule(earn, monkeypatch):
 
     t0 = et(2026, 11, 17, 16, 5).timestamp()
     assert asyncio.run(me.tick(t0)) == ["AAA"]                     # BBB 出错、IDX 查无此码：都不算读到
-    assert polled == ["AAA", "BBB", "IDX"] and me._unsupported == {"IDX"}
+    assert polled == ["AAA", "BBB", "IDX"] and set(me._unsupported) == {"IDX"}
     assert me._status["hot"] == ["AAA"] and me._status["tickers"] == 3
     assert asyncio.run(me.tick(t0 + 5)) == []                      # 还没到点
     assert asyncio.run(me.tick(t0 + 10)) == ["AAA"]                # 热门：10 秒一次
     polled.clear()
     asyncio.run(me.tick(t0 + 300))
     assert polled == ["AAA", "BBB"]                                # 其余 5 分钟一次；IDX 不再问
+
+
+def test_ticker_missing_from_the_sec_table_is_asked_again_next_day(earn, monkeypatch):
+    """上市当天加的新股，SEC 代码表几天后才收录。"""
+    listed = []
+
+    def behaviour(ticker):
+        if ticker == "IDX" and not listed:
+            raise edgar.EdgarError(404, "SEC EDGAR 中未找到股票代码")
+    polled = _stub_polling(monkeypatch, behaviour)
+    t0 = et(2026, 11, 17, 12, 0).timestamp()
+    asyncio.run(me.tick(t0))
+    asyncio.run(me.tick(t0 + 3600))
+    assert polled.count("IDX") == 1
+    listed.append(1)
+    assert "IDX" in asyncio.run(me.tick(t0 + me.UNSUPPORTED_RETRY)) and not me._unsupported
 
 
 def test_tick_polls_unseen_tickers_even_when_closed(earn, monkeypatch):
@@ -728,10 +971,12 @@ def test_card_endpoint(earn, monkeypatch):
     # 内部的东西不出去：用量、被丢掉的字段、原始抽取结果
     assert not {"usage", "dropped", "extraction", "judged", "error", "cik"} & b.keys()
 
-    # 正在处理的那份不给看（半截的）
+    # 正在处理的那份不给看（半截的），先给上一份
     me._write_json(me._record_file("0000000001-26-000099"), {
         **filing("0000000001-26-000099", "2026-11-18T21:00:00+00:00"), "ticker": "AAA",
         "status": "processing"})
+    assert client.get("/api/m/earnings/AAA", headers=h).json()["brief"]["accession"] == ACC
+    me._record_file(ACC).unlink()
     assert client.get("/api/m/earnings/AAA", headers=h).json()["brief"] is None
 
 

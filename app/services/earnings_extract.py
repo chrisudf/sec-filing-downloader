@@ -21,7 +21,7 @@ import re
 
 from bs4 import BeautifulSoup, NavigableString
 
-PROMPT_VERSION = "3"
+PROMPT_VERSION = "4"
 MAX_DOC_CHARS = 400_000     # 实测 20 只票的新闻稿 1–9 万字符；超过这个数的不是新闻稿，不送模型
 MAX_QUOTE = 300
 
@@ -81,8 +81,9 @@ def html_to_text(html: bytes | str) -> str:
 
 # ---------------------------------------------------------------- 给模型的问卷
 
-_SCALES = ["units", "thousands", "millions", "billions", "percent"]
-_SCALE_MULT = {"units": 1.0, "thousands": 1e3, "millions": 1e6, "billions": 1e9, "percent": 1.0}
+_SCALES = ["units", "thousands", "millions", "billions", "trillions", "percent"]
+_SCALE_MULT = {"units": 1.0, "thousands": 1e3, "millions": 1e6, "billions": 1e9, "trillions": 1e12,
+               "percent": 1.0}
 
 _FIGURE = {
     "type": "object",
@@ -114,6 +115,10 @@ FIGURE_FIELDS = {
     "operating_income_gaap": "本期 GAAP 营业利润",
     "net_income_gaap": "本期 GAAP 净利润",
 }
+
+# 可能是负数的项：正文里会写成「net loss of $1.23」
+_PROFIT_FIELDS = {"eps_gaap", "eps_gaap_year_ago", "eps_non_gaap", "eps_non_gaap_year_ago",
+                  "operating_income_gaap", "net_income_gaap"}
 
 SCHEMA = {
     "type": "object",
@@ -163,7 +168,7 @@ SCHEMA = {
                                              "表头写 in millions 是 millions；百分比是 percent"},
                     "unit": {"type": "string",
                              "description": "量级以外的单位，尽量短，如 辆、GWh、用户；金额和百分比留空。"
-                                            "不要在这里写 B / M / 亿 / 万 这类量级"},
+                                            "不要在这里写 T / B / M / 亿 / 万 这类量级"},
                     "quote": {"type": "string", "description": "包含这个数字的原文片段，逐字照抄"},
                 },
                 "required": ["label", "raw", "scale", "unit", "quote"],
@@ -208,7 +213,8 @@ SYSTEM_PROMPT = """你在给一个财报速看系统做数据录入：读一份�
 - 找不到、或者拿不准是不是这一项，就填 null。漏填没有代价，填错有。
 - 「本期」指这份新闻稿报告的最近一个季度（不是年初至今，不是上一季度）。「去年同期」是一年前的同一个季度。
 - EPS 一律用摊薄（diluted）口径。公司同时给 GAAP 和 non-GAAP（也叫 adjusted、调整后）时两个都填。
-- scale 看表头：表头写 in millions 就是 millions；正文里写「$115.8 billion」就是 billions。
+- 亏损是负数：抄带括号或负号的那一处（表格里的「(1.23)」）。只有正文写「net loss of $1.23」、哪里都没有带括号的写法时，填 null。
+- scale 看表头：表头写 in millions 就是 millions；正文里写「$115.8 billion」就是 billions，「$13.46 trillion」就是 trillions。
 - 超没超预期不用你判断，那是程序拿事先存好的一致预期算的。文档里公司自己说「超出指引」之类的话可以写进要点。
 - 这一季如果和去年同期不可比（比如多一周、口径变了、刚并表一家公司），一定写成一条要点，并附原文。
 
@@ -256,13 +262,14 @@ def _text(v: object) -> str:
     return str(v)
 
 
-def _has_number(digits: str, quote: str) -> bool:
-    """quote 里有没有 digits 这个完整的数。只是子串不算：7,006 不在「57,006」里，
-    2.7 也不在「2.70」里——那是另一个数（或者另一个精度）被截了一段。"""
+def _find_number(digits: str, quote: str) -> list[tuple[str, str]]:
+    """digits 作为一个完整的数在 quote 里出现的每一处：[(前面的文字, 后面的文字)]。只是子串不算：
+    7,006 不在「57,006」里，2.7 也不在「2.70」里——那是另一个数（或者另一个精度）被截了一段。"""
     text = re.sub(r"\s+", " ", quote.translate(_LOOSE)).lower()
     digits = digits.translate(_LOOSE).lower()
+    out: list[tuple[str, str]] = []
     if not digits:
-        return False
+        return out
     start = 0
     while (i := text.find(digits, start)) >= 0:
         j = i + len(digits)
@@ -271,20 +278,47 @@ def _has_number(digits: str, quote: str) -> bool:
         glued = (before.isdigit() or (before in (",", ".") and before2.isdigit())
                  or after.isdigit() or (after in (",", ".") and after2.isdigit()))
         if not glued:
-            return True
+            out.append((text[:i], text[j:]))
         start = i + 1
-    return False
+    return out
+
+
+# 「net loss of $1.23」「loss per diluted share was $0.45」：说亏损的词后面直接跟着这个数。
+# 「net income (loss) per share of $1.23」不算——那是两可的行名，数字自己带不带括号才算数
+# 中间换了主语的（losses net income was $1.23）也不算
+_LOSS_BEFORE = re.compile(r"\bloss(?:es)?(?: (?!income|earnings|profit|eps\b)[a-z-]+){0,6}? (?:of|was|were|totaled|to)"
+                          r"(?: approximately| about)? ?[$€£¥]? ?$")
+
+
+def _negative_in_quote(digits: str, quote: str, *, percent: bool, words: bool) -> bool:
+    """raw 没带负号，原文片段里这个数其实是负的：每一处都被括号包着、前面有负号，
+    或者（words）跟在 net loss of 这样的字眼后面。有一处是正常写法就不算。"""
+    hits = _find_number(digits, quote)
+    table = "|" in quote
+
+    def negative(before: str, after: str) -> bool:
+        head = re.sub(r"[$€£¥ ]+$", "", before)
+        if head.endswith("(") and re.match(r" ?%? ?\)", after):
+            # 正文里的括号常常只是补充说明：「up $1.2 billion (12%)」「record deliveries (464,000)」。
+            # 表格里的、写成 $(1.23) 的、本来就是利润类的，括号才是负号
+            return table or (not percent and (words or bool(re.search(r"[$€£¥]\($", head))))
+        # 负号紧贴着数字，前面不是另一个数：「- 464,000 辆」的横线是列表符号，「$1.10-$1.23」是区间
+        if re.search(r"(?:^|[^\d%) ] ?|[ (|] ?)-[$€£¥]?$", before) and not re.search(r"[\d%)] ?-[$€£¥]?$", before):
+            return True
+        return words and bool(_LOSS_BEFORE.search(before))
+    return bool(hits) and all(negative(b, a) for b, a in hits)
 
 
 _WORD_SCALE = {"thousand": "thousands", "million": "millions", "mn": "millions", "mm": "millions",
-               "billion": "billions", "bn": "billions"}
+               "billion": "billions", "bn": "billions",
+               "trillion": "trillions", "tn": "trillions"}
 
 
 def _stated_scale(digits: str, quote: str) -> str | None:
     """原文片段里紧跟着这个数写了单位（「$57.0 billion」「12 million」）就返回它；没写返回 None
     （表格里的数单位在表头，片段里看不到）。"""
     text = re.sub(r"\s+", " ", quote.translate(_LOOSE)).lower()
-    m = re.search(re.escape(digits.translate(_LOOSE).lower()) + r"\s*(thousand|million|billion|mn|mm|bn)\b",
+    m = re.search(re.escape(digits.translate(_LOOSE).lower()) + r"\s*(thousand|million|billion|trillion|mn|mm|bn|tn)\b",
                   text)
     return _WORD_SCALE[m.group(1)] if m else None
 
@@ -294,9 +328,13 @@ MAX_POINTS = 5
 MAX_POINT_CHARS = 120
 
 
-def check_figure(fig: object, source_loose: str, *, check_scale: bool = True
-                 ) -> tuple[dict | None, str | None]:
-    """一个数字过不过关。过关返回 (带 value 的干净副本, None)，不过关返回 (None, 原因)。"""
+WRONG_SIGN = "原文里是负数，填的没带负号"
+
+
+def check_figure(fig: object, source_loose: str, *, check_scale: bool = True,
+                 loss_words: bool = False) -> tuple[dict | None, str | None]:
+    """一个数字过不过关。过关返回 (带 value 的干净副本, None)，不过关返回 (None, 原因)。
+    loss_words：这一项是利润或每股收益，「net loss of $1.23」里的 1.23 也算负数。"""
     if fig is None:
         return None, None
     if not isinstance(fig, dict):
@@ -311,10 +349,12 @@ def check_figure(fig: object, source_loose: str, *, check_scale: bool = True
     if not quote.strip() or len(quote) > MAX_QUOTE * 2:
         return None, "没有给原文片段" if not quote.strip() else "原文片段太长"
     digits = raw.strip().replace("$", "").replace("%", "").replace(" ", "")
-    if not _has_number(digits, quote):
+    if not _find_number(digits, quote):
         return None, f"原文片段里没有 {raw}"
     if _loose(quote) not in source_loose:
         return None, "原文片段在新闻稿里找不到"
+    if num > 0 and _negative_in_quote(digits, quote, percent=scale == "percent", words=loss_words):
+        return None, WRONG_SIGN       # 亏 1.23 不能显示成赚 1.23
     stated = _stated_scale(digits, quote) if check_scale else None
     if stated and stated != scale:
         # 「$57.0 billion」填成 units 会把 570 亿写成 57 块：原文自己写了单位就必须对得上
@@ -323,24 +363,32 @@ def check_figure(fig: object, source_loose: str, *, check_scale: bool = True
             "value": num * _SCALE_MULT[scale]}, None
 
 
-_SCALE_SUFFIX = {"units": "", "thousands": "K", "millions": "M", "billions": "B", "percent": "%"}
-_MAGNITUDE_RE = re.compile(r"^[BMK]$|亿|万|千|百万|十亿|billion|million|thousand|\bbn\b|\bmn\b", re.I)
+_SCALE_SUFFIX = {"units": "", "thousands": "K", "millions": "M", "billions": "B", "trillions": "T",
+                 "percent": "%"}
+_MAGNITUDE_RE = re.compile(r"^[TBMK]$|亿|万|千|百万|十亿|trillion|billion|million|thousand|"
+                           r"\btn\b|\bbn\b|\bmn\b", re.I)
 
 # 摘要里的数：可带千分位和小数，后面可能跟 亿 / 万 / % / B / M / K / billion / million
+_SUM_UNIT = (r"个百分点|百分点|万亿|十亿|百万|亿|千|万|%|％|trillion|billion|million|thousand|bps|bn|tn|pp"
+             r"|T|B|M|K")
 _SUM_NUM_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(\d[\d,]*(?:\.\d+)?)\s*"
-    r"(个百分点|百分点|万亿|十亿|百万|亿|千|万|%|％|billion|million|thousand|bps|bn|pp|B|M|K)?"
+    rf"(?<![A-Za-z0-9.])(\d[\d,]*(?:\.\d+)?)\s*({_SUM_UNIT})?"
     r"(?![A-Za-z0-9])",     # 边界只看 ASCII：汉字在 \w 里，「增长103%」会被跳过
     re.I)
+# 「318-325 亿」：单位只写在后一个数上，前一个也是这个单位
+_SUM_RANGE_RE = re.compile(rf"(?<![A-Za-z0-9.])(\d[\d,]*(?:\.\d+)?)\s*[-~～至]\s*[$€£¥]?\s*"
+                           rf"(\d[\d,]*(?:\.\d+)?)\s*({_SUM_UNIT})(?![A-Za-z0-9])", re.I)
+# 「下降 20%」：数字前面紧挨着的是往下走的字眼
+_SUM_DOWN_RE = re.compile(r"(?:下降|减少|下滑|降低|下跌|缩减|收窄|降|跌|减)(?:了|约|大约|近|超过|至少|到|幅度|\s)*$")
 # 日期、年份、期间这些不是业绩数字，核对前先去掉
-_SUM_SKIP_RE = re.compile(r"\d{4}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}\s*月|\d{1,2}\s*日|"
+_SUM_SKIP_RE = re.compile(r"\d{4}\s*年|\d{1,2}\s*个?\s*周(?!期)|\d{1,2}\s*个\s*月|\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}\s*月|\d{1,2}\s*日|"
                           r"\d{4}\s*财年|(?:FY|Q|H)\s*\d{1,4}|\d{4}\s*(?:fiscal|FY)|第\s*\d+\s*(?:季度|周|财季)",
                           re.I)
-_SUM_MULT = {"万亿": 1e12, "十亿": 1e9, "亿": 1e8, "百万": 1e6, "万": 1e4, "千": 1e3,
+_SUM_MULT = {"万亿": 1e12, "trillion": 1e12, "tn": 1e12, "t": 1e12, "十亿": 1e9, "亿": 1e8, "百万": 1e6, "万": 1e4, "千": 1e3,
              "billion": 1e9, "bn": 1e9, "b": 1e9,
              "million": 1e6, "m": 1e6, "thousand": 1e3, "k": 1e3}
 _SRC_NUM_RE = re.compile(r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)\s*"
-                         r"(billion|million|thousand|%|basis\s+points?|bps|percentage\s+points?)?", re.I)
+                         r"(trillion|billion|million|thousand|%|basis\s+points?|bps|percentage\s+points?)?", re.I)
 
 
 def _source_values(source_text: str) -> tuple[list[float], list[float], list[float]]:
@@ -389,21 +437,27 @@ def check_summary(summary: str, source_text: str, clean: dict) -> list[str]:
     """摘要里核对不上的数字（原样的写法）；全对返回空列表。
 
     金额 / 计数：换算量级后和原文里某个数差不到 0.6%（「1158 亿」对「$115.8 billion」）。
-    百分比：和原文里某个数、或者已核对数字算出的同比差不到 0.6 个百分点（「增长 103%」对 103.2%）。
+    百分比：和原文里某个数、或者已核对数字算出的同比差不到 0.6 个百分点（「增长 103%」对 103.2%，
+    「下降 20%」对算出来的 -20.1%）。
     百分点 / pp / bps：原文写出来的，或者原文同一行两个百分比之差，差不到 0.15 个百分点。
     """
     text = _SUM_SKIP_RE.sub(" ", summary.translate(_LOOSE))
+    text = _SUM_RANGE_RE.sub(r"\1\3 - \2\3", text)
     amounts, pcts, diffs = _source_values(source_text)
-    pcts += _derived_pcts(clean)
+    derived = _derived_pcts(clean)
     bad = []
-    for num, word in _SUM_NUM_RE.findall(text):
+    for m in _SUM_NUM_RE.finditer(text):
+        num, word = m.group(1), m.group(2) or ""
         try:
             v = float(num.replace(",", ""))
         except ValueError:
             continue
         w = word.lower()
         if w in ("%", "％"):
-            ok = any(abs(v - p) <= 0.6 for p in pcts)
+            # 算出来的同比带方向：-20% 要写成「下降 20%」才对得上，写「增长 20%」不行
+            down = bool(_SUM_DOWN_RE.search(text[:m.start()]))
+            ok = (any(abs(v - p) <= 0.6 for p in pcts)
+                  or any(abs((-v if down else v) - d) <= 0.6 for d in derived))
         elif w in ("个百分点", "百分点", "pp", "bps"):
             pts = v / 100 if w == "bps" else v
             ok = any(abs(pts - p) <= 0.15 for p in pcts + diffs)
@@ -431,7 +485,7 @@ def verify(extraction: dict, source_text: str) -> tuple[dict, list[dict]]:
     kind = extraction.get("report_type")
     clean["report_type"] = kind if kind in _REPORT_TYPES else "other"
     for name, label in FIGURE_FIELDS.items():
-        fig, why = check_figure(extraction.get(name), src)
+        fig, why = check_figure(extraction.get(name), src, loss_words=name in _PROFIT_FIELDS)
         clean[name] = fig
         if why:
             dropped.append({"field": label, "reason": why})
@@ -439,14 +493,16 @@ def verify(extraction: dict, source_text: str) -> tuple[dict, list[dict]]:
     clean["guidance"] = []
     for g in items("guidance"):
         item = {k: _text(g.get(k)).strip() for k in ("metric", "label", "horizon", "period")}
-        ok = False
+        ok, wrong_sign = False, False
         for part in ("low", "high", "point"):
-            fig, why = check_figure(g.get(part), src)
+            fig, why = check_figure(g.get(part), src, loss_words=item["metric"].startswith("eps"))
             item[part] = fig
             ok = ok or fig is not None
+            wrong_sign = wrong_sign or why == WRONG_SIGN
             if why:
                 dropped.append({"field": f"指引·{item['label'] or item['metric']}", "reason": why})
-        if ok:
+        # 「每股亏损 0.20 到 0.25」只认得出前一个是负的：剩下那个的正负也不可信，整条不要
+        if ok and not wrong_sign:
             clean["guidance"].append(item)
 
     clean["highlights"] = []
@@ -580,10 +636,19 @@ def judge(clean: dict, consensus: dict | None) -> dict:
            "verdict": None,
            "yoy_pct": _pct(rev, rev_ya) if rev is not None and rev_ya else None}
     exp, exp_ya = q.get("rev_avg"), q.get("rev_year_ago")
+    # 预期来源已经换季、或者口径不同：本季不能比，它的「下一季」也不是新闻稿说的下一季
+    other_period = bool(exp_ya) and rev_ya is not None and not _close(rev_ya, exp_ya, 1)
+    # 单位填错差的是一千倍。去年同期对得上就不是单位的事；外币公司的预期可能是美元，也不能这么猜
+    wrong_unit = (bool(rev) and bool(exp) and not 1 / 300 <= abs(rev / exp) <= 300
+                  and not (exp_ya and _close(rev_ya, exp_ya, 1))
+                  and (clean.get("currency") or "USD").upper() == "USD")
     if rev is not None and exp:
-        if exp_ya and rev_ya is not None and not _close(rev_ya, exp_ya, 1):
+        if wrong_unit:
+            row.update(actual=None, yoy_pct=None)        # 数字本身就是错的，连实际数也不显示
+            out["notes"].append("营收：抽出来的数和预期差了几百倍以上，多半是单位错了，不显示")
+        elif other_period:
             out["notes"].append("营收：新闻稿的去年同期数和预期来源的对不上（期间或口径不同），不比")
-        elif not exp_ya and not 0.5 <= rev / exp <= 2:
+        elif not 0.5 <= rev / exp <= 2:
             out["notes"].append("营收：实际数和预期差得离谱，多半是单位或期间错了，不比")
         else:
             row.update(expected=exp, surprise_pct=_pct(rev, exp))
@@ -613,7 +678,7 @@ def judge(clean: dict, consensus: dict | None) -> dict:
         # 只比下一季的指引：全年指引要对全年预期，预期来源分不清是哪个财年，先不比
         if g["horizon"] == "next_quarter" and mid is not None:
             if g["metric"] == "revenue" and mid and nq.get("rev_avg"):
-                if 0.5 <= mid / nq["rev_avg"] <= 2:
+                if not other_period and 0.5 <= mid / nq["rev_avg"] <= 2:
                     item.update(expected=nq["rev_avg"], surprise_pct=_pct(mid, nq["rev_avg"]))
                     item["verdict"] = _verdict(item["surprise_pct"], GUIDE_INLINE_PCT)
             # EPS 指引只在口径已经对上时比：本期 EPS 是按哪个口径和预期对上的，指引也得是同一个

@@ -362,7 +362,7 @@ def test_revenue_not_compared_when_periods_disagree():
 def test_revenue_sanity_ratio_when_no_year_ago():
     cons = {"quarter": {"rev_avg": 111.28e9}}
     j = fx.judge(full_clean(rev=115.8e6, rev_ya=None), cons)      # 单位错了三位
-    assert j["revenue"]["verdict"] is None and any("离谱" in n for n in j["notes"])
+    assert j["revenue"]["verdict"] is None and any("单位错了" in n for n in j["notes"])
     assert fx.judge(full_clean(rev_ya=None), cons)["revenue"]["verdict"] == "beat"
 
 
@@ -634,3 +634,140 @@ def test_summary_percentage_points_and_chinese_magnitudes():
 def test_percentage_point_diffs_do_not_pair_across_lines():
     src = "Gross margin was 74.8%\nOperating margin was 65.8%"
     assert fx.check_summary("毛利率比营业利润率高 9 个百分点", src, {}) == ["9个百分点"]
+
+
+# ---------------------------------------------------------------- 正负号、万亿、换季
+
+LOSS = """ACME reported a net loss of $1.23 per diluted share, compared with earnings of $0.80 a year ago.
+Net loss was $345.6 million. Net income (loss) per share of $0.80 a year ago.
+Diluted loss per share | $(1.23) | $0.80
+Operating margin | (12)% | 8%
+Cash flow was $5.3 billion (12%) of sales. We expect adjusted EPS of $1.10-$1.23.
+We expect a loss per share of $0.20 to $0.25 next quarter. AUM rose to $13.46 trillion.
+Revenue | 57,006 | (57,006)
+– 464,000 vehicles delivered, record deliveries (464,000) in the quarter
+Adjusted EPS was -$0.45, or $(0.45) as reported. GAAP EPS of ($0.77).
+Excluding restructuring losses net income was $2.34 billion."""
+
+
+@pytest.mark.parametrize("raw, scale, quote, value", [
+    ("(1.23)", "units", "Diluted loss per share | $(1.23) | $0.80", -1.23),
+    ("0.80", "units", "Diluted loss per share | $(1.23) | $0.80", 0.8),
+    ("1.23", "units", "Diluted loss per share | $(1.23) | $0.80", None),            # 漏了括号
+    ("1.23", "units", "net loss of $1.23 per diluted share", None),                 # 正文只有字眼
+    ("0.80", "units", "net loss of $1.23 per diluted share, compared with earnings of $0.80", 0.8),
+    ("345.6", "millions", "Net loss was $345.6 million", None),
+    ("0.80", "units", "Net income (loss) per share of $0.80 a year ago", 0.8),      # 两可的行名不算
+    ("1.23", "units", "We expect adjusted EPS of $1.10-$1.23.", 1.23),              # 横线是区间
+    ("12", "percent", "Operating margin | (12)% | 8%", None),
+    ("12", "percent", "Cash flow was $5.3 billion (12%) of sales", 12.0),           # 补充说明
+    ("57,006", "millions", "Revenue | 57,006 | (57,006)", 57_006e6),                # 有一处是正的
+    ("464,000", "units", "– 464,000 vehicles delivered", 464_000),                  # 列表符号
+    ("0.45", "units", "Adjusted EPS was -$0.45", None),
+    ("0.45", "units", "or $(0.45) as reported", None),
+    ("0.77", "units", "GAAP EPS of ($0.77)", None),
+    ("2.34", "billions", "Excluding restructuring losses net income was $2.34 billion", 2.34e9),
+])
+def test_sign_must_agree_with_the_document(raw, scale, quote, value):
+    got, why = fx.check_figure(fig(raw, quote, scale), fx._loose(LOSS), loss_words=True)
+    assert (got and got["value"]) == value
+    assert (why == fx.WRONG_SIGN) == (value is None)
+
+
+def test_a_loss_is_never_reported_as_a_beat():
+    """亏 1.23、预期 -1.20：抄漏负号时不显示这个数，也不判「超预期 +202%」。"""
+    clean, dropped = fx.verify(answer(
+        eps_gaap=fig("1.23", "net loss of $1.23 per diluted share"),
+        eps_gaap_year_ago=fig("0.80", "compared with earnings of $0.80 a year ago")), LOSS)
+    judged = fx.judge(clean, {"quarter": {"eps_avg": -1.2, "eps_year_ago": 0.8}})
+    assert clean["eps_gaap"] is None and judged["eps"]["verdict"] is None
+    assert {"field": "本期 GAAP 摊薄 EPS", "reason": fx.WRONG_SIGN} in dropped
+
+
+def test_loss_guidance_range_is_dropped_whole():
+    quote = "We expect a loss per share of $0.20 to $0.25 next quarter."
+    clean, _ = fx.verify(answer(guidance=[
+        {"metric": "eps_gaap", "label": "EPS", "horizon": "next_quarter", "period": "Q4",
+         "low": fig("0.20", quote), "high": fig("0.25", quote), "point": None}]), LOSS)
+    assert clean["guidance"] == []
+
+
+def test_parentheses_in_prose_are_not_a_minus_sign_for_highlights():
+    src, quote = fx._loose(LOSS), "record deliveries (464,000) in the quarter"
+    assert fx.check_figure(fig("464,000", quote), src)[0]["value"] == 464_000
+    assert fx.check_figure(fig("0.45", "or $(0.45) as reported"), src)[1] == fx.WRONG_SIGN
+
+
+def test_highlight_words_about_losses_keep_the_number():
+    """「loss」字眼只管利润和每股收益：信贷损失准备这类数字本来就写成正数。"""
+    src = "The provision for credit losses of $3.4 billion was higher."
+    clean, _ = fx.verify(answer(highlights=[{"label": "信贷损失准备", "raw": "3.4", "scale": "billions",
+                                             "unit": "", "quote": "credit losses of $3.4 billion"}]), src)
+    assert [h["raw"] for h in clean["highlights"]] == ["3.4"]
+
+
+@pytest.mark.parametrize("scale, unit, shown", [
+    ("trillions", "", "T"), ("billions", "", None), ("units", "万亿美元", None)])
+def test_trillions(scale, unit, shown):
+    clean, dropped = fx.verify(answer(highlights=[
+        {"label": "资管规模", "raw": "13.46", "scale": scale, "unit": unit,
+         "quote": "AUM rose to $13.46 trillion"}]), LOSS)
+    assert [h["unit"] for h in clean["highlights"]] == ([shown] if shown else [])
+    assert bool(dropped) == (shown is None)
+
+
+@pytest.mark.parametrize("clean, est, shown", [
+    ({"revenue": {"value": 57.006e6}}, {"rev_avg": 55e9}, False),                    # 差一千倍：单位错了
+    ({"revenue": {"value": 57.006e6}, "revenue_year_ago": {"value": 47.5e6}},
+     {"rev_avg": 55e9, "rev_year_ago": 47.5e9}, False),                              # 两个数一起错
+    ({"revenue": {"value": 50e3}}, {"rev_avg": 5e6}, True),                          # 小公司真的只有这么点
+    ({"revenue": {"value": 0.0}}, {"rev_avg": 5e6}, True),
+    ({"revenue": {"value": 1e3}, "revenue_year_ago": {"value": 4e6}},
+     {"rev_avg": 5e6, "rev_year_ago": 4e6}, True),                                   # 去年同期对得上
+    ({"revenue": {"value": 27e12}, "currency": "JPY"}, {"rev_avg": 57e9}, True),     # 外币
+])
+def test_only_a_wrong_unit_hides_the_revenue(clean, est, shown):
+    j = fx.judge(clean, {"quarter": est})
+    assert (j["revenue"]["actual"] is not None) == shown and j["revenue"]["verdict"] is None
+
+
+@pytest.mark.parametrize("rev, year_ago", [(57.006e6, None), (147.8e9, None)])
+def test_revenue_far_from_the_estimate_is_never_compared(rev, year_ago):
+    """单位填错、抄了九个月累计：去年同期没抽到时也要挡住，不能推「不及预期 -99.9%」。"""
+    clean = {"revenue": {"value": rev}, "revenue_year_ago": year_ago and {"value": year_ago}}
+    j = fx.judge(clean, {"quarter": {"rev_avg": 55e9, "rev_year_ago": 47.5e9}})
+    assert j["revenue"]["verdict"] is None and len(j["notes"]) == 1
+    wrong_unit = rev < 1e9                       # 差一千倍：数字本身就错了，连实际数也不列
+    assert (j["revenue"]["actual"] is None) == wrong_unit
+    assert ("营收" in fx.headline("AAA", {**answer(), **clean}, j)[1]) != wrong_unit
+
+
+def test_guidance_is_not_compared_when_the_estimate_has_rolled_over():
+    """预期已经换季：本季营收知道不能比，下季指引也不能拿去和再下一季的预期比。"""
+    guide = {"metric": "revenue", "label": "营收", "horizon": "next_quarter", "period": "Q4",
+             "low": None, "high": None, "point": {"value": 65e9}}
+    clean = {"revenue": {"value": 57e9}, "revenue_year_ago": {"value": 47.5e9}, "guidance": [guide]}
+    est = {"quarter": {"rev_avg": 65.5e9, "rev_year_ago": 55e9}, "next_quarter": {"rev_avg": 68e9}}
+    assert fx.judge(clean, est)["guidance"][0]["verdict"] is None
+    est = {"quarter": {"rev_avg": 55e9, "rev_year_ago": 47.5e9}, "next_quarter": {"rev_avg": 68e9}}
+    assert fx.judge(clean, est)["guidance"][0]["verdict"] == "miss"
+
+
+DOWN = {"revenue": {"value": 80e9}, "revenue_year_ago": {"value": 100e9}}
+
+
+@pytest.mark.parametrize("summary, bad", [
+    ("下季营收指引 318–325 亿美元", []),
+    ("下季营收指引 318 至 325 亿美元", []),
+    ("下季营收指引 218–325 亿美元", ["218亿"]),                  # 两个数各自都要对得上
+    ("资管规模 13.46 万亿美元", []),
+    ("资管规模 13.46 亿美元", ["13.46亿"]),
+    ("营收下降 20%", []), ("营收同比下降了约 20%", []),
+    ("营收增长 20%", ["20%"]),                                    # 方向反了
+    ("本季 14 周，去年同期 13 周", []), ("前 9 个月营收", []),
+    ("交付 14 万辆", ["14万"]),
+])
+def test_summary_ranges_trillions_and_declines(summary, bad):
+    src = ("Outlook: revenue between $31.8 billion and $32.5 billion.\nAUM rose to $13.46 trillion.\n"
+           "Revenue | 80,000 | 100,000")
+    assert fx.check_summary(summary, src, DOWN) == bad

@@ -36,6 +36,7 @@ import os
 import statistics
 import time
 from datetime import date, datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
 import httpx
@@ -64,6 +65,9 @@ HR_FORMS = ("13F-HR", "13F-HR/A")
 FIGI_BATCH, FIGI_GAP = 10, 2.5
 FIGI_BATCH_KEYED, FIGI_GAP_KEYED = 100, 0.25
 FIGI_MISS_RETRY_DAYS = 30       # 没查到的过一个月再试（新上市的票 OpenFIGI 会补）
+# 查到的过三个月也重查一遍：公司会改代码，CUSIP 不变。每天只补查一小批，几千个不会挤在同一天
+FIGI_HIT_TTL_DAYS = 90
+FIGI_REFRESH_PER_RUN = 50
 
 # 算进来的证券类型（OpenFIGI 的 securityType2）。ETF 在它那里叫 Mutual Fund，要留着（QQQ、SOXL）；
 # 权证、优先股、可转债单位这类不是「持有这家公司股票」，不算
@@ -292,13 +296,18 @@ def figi_ticker(item: dict) -> tuple[str | None, str | None]:
 
 async def map_cusips(cusips: set[str], cache_file: Path, *, post=None, sleep=asyncio.sleep,
                      now: float | None = None) -> dict[str, str]:
-    """CUSIP -> 代码。结果（连同没查到的）存盘，下次只查新的；每批写一次，中途断了能接着跑。
+    """CUSIP -> 代码。结果（连同没查到的）存盘，下次只查新的，外加一小批查过很久的；
+    每批写一次，中途断了能接着跑。重查没结果或查不成，先用旧的。
     post(client, jobs) 可替换，测试用；回 OpenFIGI 的结果列表，429 时回 None。"""
     now = now or time.time()
     cache: dict = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.exists() else {}
     stale = now - FIGI_MISS_RETRY_DAYS * 86400
     todo = sorted(c for c in cusips
                   if c not in cache or (cache[c].get("t") is None and cache[c].get("ts", 0) < stale))
+    old = now - FIGI_HIT_TTL_DAYS * 86400
+    again = sorted((c for c in cusips if c in cache and cache[c].get("t")
+                    and cache[c].get("ts", 0) < old),
+                   key=lambda c: (cache[c].get("ts", 0), c))[:FIGI_REFRESH_PER_RUN]
     key = os.environ.get("OPENFIGI_API_KEY", "").strip()
     size, gap = (FIGI_BATCH_KEYED, FIGI_GAP_KEYED) if key else (FIGI_BATCH, FIGI_GAP)
     headers = {"Content-Type": "application/json", **({"X-OPENFIGI-APIKEY": key} if key else {})}
@@ -314,22 +323,37 @@ async def map_cusips(cusips: set[str], cache_file: Path, *, post=None, sleep=asy
     if todo:
         log.info("OpenFIGI: %d 个新 CUSIP", len(todo))
     async with httpx.AsyncClient(timeout=30.0) as client:
-        for i in range(0, len(todo), size):
-            chunk = todo[i:i + size]
-            jobs = [{"idType": "ID_CUSIP", "idValue": c, "exchCode": "US"} for c in chunk]
-            for attempt in range(4):
-                res = await post(client, jobs)
-                if res is not None:
-                    break
-                await sleep(60)              # 限流：等一分钟再试
-            else:
-                raise RuntimeError("OpenFIGI 一直限流")
-            for c, item in zip(chunk, res):
-                t, typ = figi_ticker(item)
-                cache[c] = {"t": t, "type": typ, "ts": now}
-            _write(cache_file, cache)
-            if i + size < len(todo):
+        async def look_up(batch: list[str]) -> None:
+            for i in range(0, len(batch), size):
+                chunk = batch[i:i + size]
+                jobs = [{"idType": "ID_CUSIP", "idValue": c, "exchCode": "US"} for c in chunk]
+                for _attempt in range(4):
+                    res = await post(client, jobs)
+                    if res is not None:
+                        break
+                    await sleep(60)              # 限流：等一分钟再试
+                else:
+                    raise RuntimeError("OpenFIGI 一直限流")
+                for c, item in zip(chunk, res):
+                    t, typ = figi_ticker(item)
+                    was = cache.get(c) or {}
+                    if t is None and was.get("t"):
+                        t, typ = was["t"], was.get("type")
+                    elif was.get("t") and was["t"] != t:
+                        log.info("13F：CUSIP %s 的代码从 %s 改成 %s", c, was["t"], t)
+                    cache[c] = {"t": t, "type": typ, "ts": now}
+                _write(cache_file, cache)
+                if i + size < len(batch):
+                    await sleep(gap)
+
+        await look_up(todo)
+        if again:
+            if todo:
                 await sleep(gap)
+            try:
+                await look_up(again)
+            except Exception as e:  # noqa: BLE001 —— 手上有旧代码可用，补查不成不耽误出数据
+                log.warning("13F：补查旧 CUSIP 没查成，先用旧代码：%s: %s", type(e).__name__, e)
     return {c: cache[c]["t"] for c in cusips
             if c in cache and cache[c].get("t") and cache[c].get("type") in EQUITY_TYPES}
 
@@ -462,6 +486,13 @@ def _ts(d: date) -> int:
     return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
 
 
+def _is_split(ratio: Fraction) -> bool:
+    """Yahoo 把分拆上市也记在 splits 里（GE 2024 年 1253:1000），那只是调股价用的系数，股东手里的
+    股数没有变。真的拆股、合股、送股约分后是小整数比（10:1、1:200、3:2、21:20）。"""
+    a, b = ratio.numerator, ratio.denominator
+    return a == 1 or b == 1 or max(a, b) <= 100
+
+
 def parse_splits(payload: dict | None) -> float | None:
     """Yahoo 图表接口的 events.splits -> 这段时间的累计拆股比例（2:1 拆 = 2.0，1:10 合 = 0.1）。"""
     try:
@@ -471,11 +502,11 @@ def parse_splits(payload: dict | None) -> float | None:
     factor = 1.0
     for s in ((result.get("events") or {}).get("splits") or {}).values():
         try:
-            num, den = float(s["numerator"]), float(s["denominator"])
-        except (KeyError, TypeError, ValueError):
+            num, den = Fraction(str(s["numerator"])), Fraction(str(s["denominator"]))
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
             continue
-        if num > 0 and den > 0:
-            factor *= num / den
+        if num > 0 and den > 0 and _is_split(num / den):
+            factor *= float(num / den)
     return factor
 
 

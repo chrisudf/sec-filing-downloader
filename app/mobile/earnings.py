@@ -80,7 +80,10 @@ FRESH_SECONDS = 6 * 3600     # 超过这么久才发现的（补录、重启）�
 MAX_SNAPSHOT_AGE = 14 * 86400
 SNAPSHOT_HOUR_ET = 12
 MAX_PARALLEL = 3             # 同一时刻最多几份在抽（财报季 16:05 会同时到好几家）
-STUCK_SECONDS = 15 * 60
+FETCH_WAITS = (5.0, 15.0, 45.0)   # 取新闻稿失败（SEC 忙、断线）隔这么多秒各再试一次
+MAX_RESTARTS = 1             # 处理到一半服务重启，自动重来几次。这份文件自己就能撑爆内存时不会没完没了
+KEEP_COMPLETE_DAYS = 10      # 后来的更正件没抽出数字时，这么多天内的完整速看优先
+UNSUPPORTED_RETRY = 24 * 3600     # SEC 代码表里没有的代码多久再问一次（代码表一天刷新一次）
 HEARTBEAT_SECONDS = 5 * 60   # 多久向心跳服务报一次平安
 UNHEALTHY_ROUNDS = 3         # 连续几轮一家公司都没读成，就不再报平安
 ROSTER_TTL = 300             # 名单和财报日历多久重读一次（每 10 秒一轮，不值得每轮都读库和文件）
@@ -91,8 +94,9 @@ _ACC_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 _next_poll: dict[str, float] = {}
-_unsupported: set[str] = set()     # SEC 查不到的代码（ETF 等）
+_unsupported: dict[str, float] = {}     # SEC 查不到的代码（ETF、刚上市的新股）-> 哪一刻问的
 _tasks: set[asyncio.Task] = set()
+_running: set[str] = set()         # 这个进程正在处理的 accession
 _status: dict = {}
 _snapshot_day: list[str] = [""]
 _roster_cache: list = [0.0, [], {}]
@@ -143,7 +147,7 @@ def _write_json(path: Path, data) -> None:
 def roster(shared: Shared | None = None) -> list[str]:
     """手机默认名单 + watchlist.toml + 用户们自己名单里的票（看的人多的在前），去重，
     最多 MAX_TICKERS 只。MOBILE_EARNINGS_TICKERS 可以整个覆盖。ETF / 指数不用在这里剔：
-    SEC 的代码表里没有它们，第一次读申报列表就会记成不支持。"""
+    SEC 的代码表里没有它们，读申报列表时会记成不支持，一天只问一次。"""
     override = os.environ.get("MOBILE_EARNINGS_TICKERS", "").strip()
     if override:
         seq = [t.strip().upper() for t in override.split(",") if t.strip()]
@@ -332,8 +336,8 @@ def load_record(accession: str) -> dict | None:
     return rec if isinstance(rec, dict) else None
 
 
-_INDEX_KEYS = ("accession", "ticker", "accepted_at", "detected_at", "status", "title", "body",
-               "urls")
+_INDEX_KEYS = ("accession", "ticker", "tickers", "form", "accepted_at", "detected_at", "status",
+               "title", "body", "urls")
 _index_cache: list = [None, None, []]      # [文件夹, 文件夹的修改时间, 目录]
 
 
@@ -363,9 +367,31 @@ def list_records(limit: int = 30) -> list[dict]:
     return [r for r in recs if r is not None]
 
 
+def tickers_of(rec: dict) -> list[str]:
+    """这份速看是哪几个代码的：同一家公司的几类股（GOOG / GOOGL）交的是同一份 8-K。
+    以前的记录只有 ticker。"""
+    return rec.get("tickers") or ([rec["ticker"]] if rec.get("ticker") else [])
+
+
 def latest_record(ticker: str) -> dict | None:
-    row = next((r for r in index() if r.get("ticker") == ticker), None)
-    return load_record(row["accession"]) if row else None
+    """个股页给哪一份看：最近一份处理完的。它没抽出数字、而前几天有一份完整的，就给完整的——
+    没有附件的更正件（8-K/A）不该把整张表换成一句「没找到新闻稿附件」。"""
+    rows = [r for r in index() if ticker in tickers_of(r) and r.get("status") != "processing"]
+    if not rows:
+        return None
+    top = load_record(rows[0]["accession"])
+    if rows[0].get("status") == "complete":
+        return top
+    since = datetime.fromisoformat(rows[0]["accepted_at"]) - timedelta(days=KEEP_COMPLETE_DAYS)
+    for row in rows[1:]:
+        if datetime.fromisoformat(row["accepted_at"]) < since:
+            break
+        rec = load_record(row["accession"]) if row.get("status") == "complete" else None
+        # 业绩预告、交付量公告不能顶替真正的业绩：那时该说的是「业绩已公布，数字没抽出来」
+        if rec and (rows[0].get("form") == "8-K/A"
+                    or (rec.get("extraction") or {}).get("report_type") == "quarterly_results"):
+            return rec
+    return top
 
 
 def earnings_filings(subs: dict) -> list[dict]:
@@ -393,9 +419,12 @@ def _seen_file() -> Path:
     return DIR / "seen.json"
 
 
-def new_filings(ticker: str, filings: list[dict]) -> list[dict]:
+def new_filings(ticker: str, filings: list[dict], claim=None) -> list[dict]:
     """哪些是没见过的。第一次见到一家公司：全部记成见过，不把上一季的旧财报当新的。
-    开了 MOBILE_EARNINGS_BACKFILL 时把最新一份拿出来补一遍（隔了很久的不会推送）。"""
+    开了 MOBILE_EARNINGS_BACKFILL 时把最新一份拿出来补一遍（隔了很久的不会推送）。
+
+    claim(todo)：在记成见过之前调用，先把记录文件写下。反过来的话，进程死在两步中间，
+    这份申报就既「见过」又没有记录，谁也不会再处理它。"""
     seen = _read_json(_seen_file(), {})
     if not isinstance(seen, dict):
         seen = {}
@@ -404,27 +433,66 @@ def new_filings(ticker: str, filings: list[dict]) -> list[dict]:
     else:
         known = set(seen[ticker])
         todo = [f for f in filings if f["accession"] not in known]
+    if claim:
+        claim(todo)
     seen[ticker] = sorted({*seen.get(ticker, []), *(f["accession"] for f in filings)})
     _write_json(_seen_file(), seen)
     return todo
+
+
+def _spawn(coro) -> asyncio.Task:
+    task = asyncio.get_running_loop().create_task(coro)
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return task
 
 
 async def poll_ticker(client, ticker: str, now: float | None = None) -> list[dict]:
     """读一家公司的申报列表，新的业绩 8-K 各起一个后台任务去处理。返回这次发现的。"""
     now = time.time() if now is None else now
     cik, subs = await edgar._submissions(client, ticker)
+    company = str(subs.get("name") or ticker)
     seen = _read_json(_seen_file(), {})
     # 第一次见到这家公司时拿出来的那份是补录（MOBILE_EARNINGS_BACKFILL），不管多新都不推
     first_sight = not isinstance(seen, dict) or ticker not in seen
-    todo = new_filings(ticker, earnings_filings(subs))
-    for filing in todo:
+
+    def push_ok(filing: dict) -> bool:
         age = now - datetime.fromisoformat(filing["accepted_at"]).timestamp()
-        task = asyncio.get_running_loop().create_task(
-            process(ticker, cik, str(subs.get("name") or ticker), filing,
-                    push=not first_sight and age < FRESH_SECONDS))
-        _tasks.add(task)
-        task.add_done_callback(_tasks.discard)
-    return todo
+        return not first_sight and age < FRESH_SECONDS
+
+    mine: list[dict] = []
+
+    def claim(todo: list[dict]) -> None:
+        for f in todo:
+            if load_record(f["accession"]) is None:      # 已有记录：另一个代码先到，或上次死在记账前
+                _write_json(_record_file(f["accession"]),
+                            _stub(ticker, cik, company, f, push=push_ok(f)))
+                mine.append(f)
+
+    filings = earnings_filings(subs)
+    todo = new_filings(ticker, filings, claim)
+    for f in mine:
+        _spawn(process(ticker, cik, company, f, push=push_ok(f)))
+    await _share(ticker, filings, {f["accession"] for f in todo if push_ok(f)})
+    return mine
+
+
+async def _share(ticker: str, filings: list[dict], push: set[str]) -> None:
+    """这些申报里已经有速看、但记在同一家公司另一个代码名下的，补上这个代码：不再调一次模型，
+    也不给两个都关注的人各推一条。push：哪几份对这个代码来说是刚到的，补推给只看它的人。"""
+    rows = {r["accession"]: r for r in index()}
+    for f in filings:
+        row = rows.get(f["accession"])
+        if row is None or ticker in tickers_of(row):
+            continue
+        rec = load_record(f["accession"])
+        if rec is None or ticker in tickers_of(rec):
+            continue
+        rec["tickers"] = [*tickers_of(rec), ticker]
+        _write_json(_record_file(f["accession"]), rec)
+        # 还在处理的，处理完会按那时的全部代码找收件人
+        if f["accession"] in push and rec.get("status") != "processing":
+            await _queue(rec)
 
 
 # ---------------------------------------------------------------- 处理一份
@@ -447,53 +515,65 @@ def _fallback_text(ticker: str, rec: dict, consensus: dict | None) -> tuple[str,
     return f"{ticker} 业绩已公布", " · ".join(p for p in parts if p)
 
 
-async def process(ticker: str, cik: int, company: str, filing: dict, *, push: bool) -> dict:
-    """一份 8-K 从头到尾：取新闻稿 → 抽 → 校验 → 判定 → 存盘 → 排推送。"""
+def _stub(ticker: str, cik: int, company: str, filing: dict, *, push: bool,
+          restarts: int = 0) -> dict:
+    """刚开始处理时的记录。push / queued / restarts 是给重启后接着处理用的（recover）。"""
+    acc = filing["accession"]
+    return {**filing, "ticker": ticker, "tickers": [ticker], "cik": cik, "company": company,
+            "detected_at": _now_iso(), "status": "processing", "error": None,
+            "push": push, "queued": False, "restarts": restarts,
+            "prompt_version": fx.PROMPT_VERSION,
+            "urls": {"index": edgar.INDEX_HTML_URL.format(cik=cik, acc=acc.replace("-", ""),
+                                                          acc_dashed=acc),
+                     "exhibit": None}}
+
+
+def _save(rec: dict) -> dict:
+    """处理完落盘，返回现在算数的那份。处理期间别的代码可能并了进来（_share），先合上；
+    这次没成、而盘上有一份完整的（管理员重跑碰上额度用完），留着完整的，只记一笔重跑结果。"""
+    path = _record_file(rec["accession"])
+    was = load_record(rec["accession"]) or {}
+    rec["tickers"] = list(dict.fromkeys([*tickers_of(was), *tickers_of(rec)]))
+    rec["push"] = bool(rec.get("push") or was.get("push"))
+    rec["queued"] = bool(rec.get("queued") or was.get("queued"))
+    if was.get("status") == "complete" and rec["status"] != "complete":
+        rec = {**was, **{k: rec[k] for k in ("tickers", "push", "queued")},
+               "rerun": {k: rec.get(k) for k in ("status", "error", "completed_at")}}
+    _write_json(path, rec)
+    return rec
+
+
+async def _queue(rec: dict) -> None:
+    """排推送，并在记录里记下排过了。出错不能让这份速看本身算失败。"""
+    try:
+        await enqueue(rec)
+    except Exception:  # noqa: BLE001
+        log.exception("财报速看 %s 排推送失败", rec["accession"])
+        return
+    now = load_record(rec["accession"])
+    if now is not None and not now.get("queued"):
+        _write_json(_record_file(rec["accession"]), {**now, "queued": True})
+
+
+async def process(ticker: str, cik: int, company: str, filing: dict, *, push: bool,
+                  restarts: int = 0) -> dict:
+    """一份 8-K 从头到尾：取新闻稿 → 抽 → 校验 → 判定 → 存盘 → 排推送。返回这一次的结果。"""
     if _sem[0] is None:
         _sem[0] = asyncio.Semaphore(MAX_PARALLEL)
     acc = filing["accession"]
-    nodash = acc.replace("-", "")
-    rec = {**filing, "ticker": ticker, "cik": cik, "company": company,
-           "detected_at": _now_iso(), "status": "processing", "error": None,
-           "prompt_version": fx.PROMPT_VERSION,
-           "urls": {"index": edgar.INDEX_HTML_URL.format(cik=cik, acc=nodash, acc_dashed=acc),
-                    "exhibit": None}}
-    _write_json(_record_file(acc), rec)
+    rec = _stub(ticker, cik, company, filing, push=push, restarts=restarts)
+    was = load_record(acc)
+    if was is None or was.get("status") != "complete":
+        if was:
+            rec.update(tickers=list(dict.fromkeys([*tickers_of(was), ticker])),
+                       push=push or bool(was.get("push")), queued=bool(was.get("queued")))
+        _write_json(_record_file(acc), rec)
     consensus = consensus_for(ticker, filing["accepted_at"])
-    async with _sem[0]:
-        try:
-            async with edgar._client(edgar.contact_email()) as client:
-                doc = await edgar._8k_press_release(client, cik, nodash, filing["primary"])
-                if not doc:
-                    rec["status"] = "no_exhibit"
-                else:
-                    url = edgar.DOC_URL.format(cik=cik, acc=nodash, doc=doc)
-                    rec["urls"]["exhibit"] = url
-                    resp = await client.get(url)
-                    resp.raise_for_status()
-                    text = await asyncio.to_thread(fx.html_to_text, resp.content)
-                    rec["text_chars"] = len(text)
-                    if len(text) < 500:
-                        rec["status"] = "no_text"
-                    elif len(text) > fx.MAX_DOC_CHARS:
-                        rec["status"] = "too_long"
-                    elif not llm.enabled():
-                        rec["status"] = "no_llm"
-                    else:
-                        raw, usage = await llm.fill(
-                            fx.SYSTEM_PROMPT, fx.user_prompt(ticker, company, filing["filed"], text),
-                            fx.SCHEMA, name="earnings_brief")
-                        clean, dropped = fx.verify(raw, text)
-                        judged = fx.judge(clean, consensus)
-                        if consensus and consensus.get("note"):
-                            judged["notes"].insert(0, consensus["note"])
-                        rec.update(status="complete", extraction=clean, dropped=dropped,
-                                   judged=judged, usage=usage)
-        except Exception as e:  # noqa: BLE001 —— 任何失败都落到记录里给管理页看，不能让它悄悄消失
-            # LLMError 的文字本来就是写给人看的；别的异常带上类名才知道是哪一步
-            why = str(e) if isinstance(e, llm.LLMError) else f"{type(e).__name__}: {e}"
-            rec.update(status="failed", error=why[:500])
-            log.warning("财报速看 %s %s 处理失败：%s", ticker, acc, rec["error"])
+    _running.add(acc)
+    try:
+        await _fill(rec, consensus)
+    finally:
+        _running.discard(acc)
     rec["completed_at"] = _now_iso()
     rec["consensus"] = consensus and {k: consensus.get(k) for k in
                                       ("taken_at", "source", "quarter", "next_quarter")}
@@ -501,33 +581,96 @@ async def process(ticker: str, cik: int, company: str, filing: dict, *, push: bo
         rec["title"], rec["body"] = fx.headline(ticker, rec["extraction"], rec["judged"])
     else:
         rec["title"], rec["body"] = _fallback_text(ticker, rec, consensus)
-    _write_json(_record_file(acc), rec)
+    kept = _save(rec)
     if push:
-        try:
-            await enqueue(rec)
-        except Exception:  # noqa: BLE001 —— 排推送出错不能让这份速看本身算失败
-            log.exception("财报速看 %s 排推送失败", acc)
+        await _queue(kept)
     return rec
 
 
-def recover_stuck(now: float | None = None) -> int:
-    """进程在抽取中途被杀：那份记录会永远停在 processing。启动时把它们标成失败，管理员可以重跑。"""
+async def _fill(rec: dict, consensus: dict | None) -> None:
+    """取新闻稿、让模型填表，结果写进 rec。任何失败都落到 status / error，不往外抛。"""
+    acc, ticker = rec["accession"], rec["ticker"]
+    try:
+        for wait in (*FETCH_WAITS, None):
+            try:
+                async with _sem[0]:      # 取文件也占名额：一份几 MB，二十家一起到会撑爆内存
+                    return await _extract(rec, consensus)
+            except edgar.EdgarError as e:
+                if wait is None or isinstance(e, edgar.EdgarBlocked):
+                    raise
+            await asyncio.sleep(wait)    # 等的时候让出名额，别把后面的几家也堵住
+    except Exception as e:  # noqa: BLE001 —— 任何失败都落到记录里给管理页看，不能让它悄悄消失
+        # LLMError / EdgarError 的文字本来就是写给人看的；别的异常带上类名才知道是哪一步
+        why = str(e) if isinstance(e, (llm.LLMError, edgar.EdgarError)) else f"{type(e).__name__}: {e}"
+        rec.update(status="failed", error=why[:500])
+        log.warning("财报速看 %s %s 处理失败：%s", ticker, acc, rec["error"])
+
+
+async def _extract(rec: dict, consensus: dict | None) -> None:
+    """取一次、抽一次。SEC 那边取不到抛 EdgarError（_fill 隔一会儿再来）。"""
+    async with edgar._client(edgar.contact_email()) as client:
+        got = await edgar._8k_release(client, rec["cik"], rec["accession"], rec["primary"], waits=())
+    if got is None:
+        rec["status"] = "no_exhibit"
+        return
+    rec["urls"]["exhibit"] = got[0]
+    text = await asyncio.to_thread(fx.html_to_text, got[2])
+    rec["text_chars"] = len(text)
+    if len(text) < 500:
+        rec["status"] = "no_text"
+    elif len(text) > fx.MAX_DOC_CHARS:
+        rec["status"] = "too_long"
+    elif not llm.enabled():
+        rec["status"] = "no_llm"
+    else:
+        raw, usage = await llm.fill(
+            fx.SYSTEM_PROMPT, fx.user_prompt(rec["ticker"], rec["company"], rec["filed"], text),
+            fx.SCHEMA, name="earnings_brief")
+        clean, dropped = fx.verify(raw, text)
+        judged = fx.judge(clean, consensus)
+        if consensus and consensus.get("note"):
+            judged["notes"].insert(0, consensus["note"])
+        rec.update(status="complete", extraction=clean, dropped=dropped, judged=judged, usage=usage)
+
+
+_FILING_KEYS = ("accession", "form", "items", "filed", "primary", "accepted_at")
+
+
+async def recover(now: float | None = None) -> dict[str, int]:
+    """上次停下时没做完的接着做，只在轮询启动时跑一次：这时盘上还写着 processing 的，都是
+    被重启打断的（这个进程自己的任务记在 _running 里）。
+
+      * 处理到一半的重新处理；已经重来过一次又断了的标成失败，等管理员手动跑；
+      * 存好了、还没排推送的补排。
+    到 SEC 超过 6 小时的只补卡片，不推。"""
     now = time.time() if now is None else now
-    n = 0
+    out = {"restarted": 0, "failed": 0, "queued": 0}
     for row in index():
-        rec = load_record(row["accession"]) if row.get("status") == "processing" else None
-        if rec is None or rec.get("status") != "processing":
+        fresh = now - datetime.fromisoformat(row["accepted_at"]).timestamp() < FRESH_SECONDS
+        if row["accession"] in _running or not (fresh or row.get("status") == "processing"):
             continue
-        try:
-            age = now - datetime.fromisoformat(rec["detected_at"]).timestamp()
-        except (KeyError, ValueError):
-            age = STUCK_SECONDS + 1
-        if age > STUCK_SECONDS:
+        rec = load_record(row["accession"])
+        if rec is None:
+            continue
+        push = bool(rec.get("push", True)) and fresh       # 老记录没有这一项：按该推算
+        if rec.get("status") != "processing":
+            if "push" in rec and push and not rec.get("queued"):
+                await _queue(rec)
+                out["queued"] += 1
+        elif rec.get("restarts", 0) >= MAX_RESTARTS or not all(k in rec for k in _FILING_KEYS):
             rec.update(status="failed", error="处理到一半服务重启了", completed_at=_now_iso())
-            rec["title"], rec["body"] = _fallback_text(rec["ticker"], rec, None)
+            rec["title"], rec["body"] = _fallback_text(
+                rec["ticker"], rec, consensus_for(rec["ticker"], rec["accepted_at"]))
             _write_json(_record_file(rec["accession"]), rec)
-            n += 1
-    return n
+            if push:
+                await _queue(rec)
+            out["failed"] += 1
+        else:
+            _spawn(process(rec["ticker"], rec["cik"], rec["company"],
+                           {k: rec[k] for k in _FILING_KEYS}, push=push,
+                           restarts=rec.get("restarts", 0) + 1))
+            out["restarted"] += 1
+    return out
 
 
 async def run_latest(ticker: str) -> dict:
@@ -560,10 +703,20 @@ def _sources(clean: dict) -> list[dict]:
     return out
 
 
-def public(rec: dict) -> dict:
-    """一份记录给普通用户看的部分。用量、失败原因、内部路径这些只在管理页。"""
+def title_for(rec: dict, ticker: str) -> str:
+    """标题开头是代码；同一份速看给 GOOGL 看的时候写 GOOGL。"""
+    title = rec.get("title") or f"{rec['ticker']} 业绩已公布"
+    head = f"{rec['ticker']} "
+    return f"{ticker} {title[len(head):]}" if title.startswith(head) else title
+
+
+def public(rec: dict, ticker: str | None = None) -> dict:
+    """一份记录给普通用户看的部分。用量、失败原因、内部路径这些只在管理页。
+    ticker：看的是哪个代码（一份速看可能属于同一家公司的几个代码），不给就用记录里那个。"""
     out = {k: rec.get(k) for k in ("accession", "ticker", "company", "form", "filed",
                                     "accepted_at", "status", "title", "body")}
+    if ticker and rec.get("ticker"):
+        out.update(ticker=ticker, title=title_for(rec, ticker))
     out["urls"] = {k: (rec.get("urls") or {}).get(k) for k in ("index", "exhibit")}
     clean, judged = rec.get("extraction"), rec.get("judged")
     if rec.get("status") != "complete" or not isinstance(clean, dict) or not isinstance(judged, dict):
@@ -603,10 +756,11 @@ def upcoming(ticker: str, today: str) -> dict | None:
 def feed_items(tickers: list[str], now: float | None = None) -> list[dict]:
     """动态页里的速看：这些票最近 FEED_DAYS 天的，一份一条。形状和 mobile/context.feed_items 一样。"""
     now = time.time() if now is None else now
-    mine = set(tickers)
     out = []
     for rec in index():
-        if rec.get("ticker") not in mine or rec.get("status") == "processing":
+        its = tickers_of(rec)
+        ticker = next((t for t in tickers if t in its), None)     # 名单里有两个代码也只出一条
+        if ticker is None or rec.get("status") == "processing":
             continue
         try:
             accepted = datetime.fromisoformat(rec["accepted_at"])
@@ -614,10 +768,10 @@ def feed_items(tickers: list[str], now: float | None = None) -> list[dict]:
             continue
         if now - accepted.timestamp() > FEED_DAYS * 86400:
             break                       # 新的在前：后面的只会更旧
-        out.append({"id": f"brief:{rec['accession']}", "kind": "brief", "ticker": rec["ticker"],
+        out.append({"id": f"brief:{rec['accession']}", "kind": "brief", "ticker": ticker,
                     "date": accepted.astimezone(ET).date().isoformat(),
                     "ts": int(accepted.timestamp()),
-                    "title": rec.get("title") or f"{rec['ticker']} 业绩已公布",
+                    "title": title_for(rec, ticker),
                     "detail": rec.get("body") or None, "tier": "important",
                     "url": (rec.get("urls") or {}).get("exhibit")
                            or (rec.get("urls") or {}).get("index")})
@@ -626,17 +780,27 @@ def feed_items(tickers: list[str], now: float | None = None) -> list[dict]:
 
 # ---------------------------------------------------------------- 推送
 
-def message(rec: dict) -> dict:
-    return {"title": rec.get("title") or f"{rec['ticker']} 业绩已公布",
-            "body": rec.get("body") or "", "data": {"url": f"/ticker/{rec['ticker']}"},
+def message(rec: dict, ticker: str | None = None) -> dict:
+    """ticker：收件人自己名单里的那个代码，标题和点进去的页面都用它。"""
+    ticker = ticker or rec["ticker"]
+    return {"title": title_for(rec, ticker),
+            "body": rec.get("body") or "", "data": {"url": f"/ticker/{ticker}"},
             "sound": "default", "channelId": "default", "priority": "high"}
 
 
-def _recipients(ticker: str) -> list[int]:
-    """登记了设备、名单里有这只票、「财报速看」开着的人。"""
-    shared = Shared()
+def _recipients(tickers: list[str]) -> list[int]:
+    """登记了设备、名单里有这几个代码之一、「财报速看」开着的人。"""
+    shared, want = Shared(), set(tickers)
     return [u["id"] for u in store.users_with_devices()
-            if store.get_prefs(u["id"]).get("brief") and ticker in Ctx(u, shared).tickers]
+            if store.get_prefs(u["id"]).get("brief") and want & set(Ctx(u, shared).tickers)]
+
+
+def _their_ticker(user: dict, rec: dict) -> str:
+    """这个人名单里的是哪个代码。只有一个代码的不用查名单。"""
+    its = tickers_of(rec)
+    if len(its) < 2:
+        return rec["ticker"]
+    return next((t for t in Ctx(user, Shared()).tickers if t in its), rec["ticker"])
 
 
 async def enqueue(rec: dict) -> int:
@@ -646,7 +810,7 @@ async def enqueue(rec: dict) -> int:
         return 0
 
     def work() -> int:
-        return store.queue_briefs(rec["accession"], _recipients(rec["ticker"]), time.time())
+        return store.queue_briefs(rec["accession"], _recipients(tickers_of(rec)), time.time())
     return await asyncio.to_thread(work)
 
 
@@ -668,11 +832,14 @@ async def flush_outbox(post=None, now: datetime | None = None, fcm_post=None) ->
                 await asyncio.to_thread(store.drop_brief, *key)     # 没东西可发、没处可发、不想收了
                 _direct_sent.pop(key, None)
                 continue
+            if rec.get("status") == "processing":
+                continue                # 正在重跑：等它出结果，不推一条空的
             if mobile_push.in_quiet(await asyncio.to_thread(store.get_quiet, user["id"]), now):
                 continue
             already = _direct_sent.get(key, set())
             todo = [d for d in devices if (d["token"], d.get("fcm")) not in already]
-            result = await mobile_push.deliver(message(rec), todo, post or mobile_push._post,
+            ticker = await asyncio.to_thread(_their_ticker, user, rec)
+            result = await mobile_push.deliver(message(rec, ticker), todo, post or mobile_push._post,
                                                fcm_post)
             for token in result["dead"]:
                 await asyncio.to_thread(store.remove_device, token)
@@ -713,13 +880,11 @@ async def tick(now: float | None = None) -> list[str]:
             # 刚部署又要补录：先把预期存好再往下走，补录旧财报时才有东西可比
             await snapshot_all(tickers)
         else:
-            task = asyncio.get_running_loop().create_task(snapshot_all(tickers))
-            _tasks.add(task)
-            task.add_done_callback(_tasks.discard)
+            _spawn(snapshot_all(tickers))
     seen = _read_json(_seen_file(), {})
     due = []
     for t in tickers:
-        if t in _unsupported or now < _next_poll.get(t, 0):
+        if now < _next_poll.get(t, 0) or now - _unsupported.get(t, -math.inf) < UNSUPPORTED_RETRY:
             continue
         interval = poll_interval(now_et, t in hot)
         # 从没见过的公司不等时段：立刻读一次，把它现有的申报记成见过，之后才认得出新的
@@ -734,10 +899,11 @@ async def tick(now: float | None = None) -> list[str]:
                 _next_poll[t] = now + interval
                 try:
                     await poll_ticker(client, t, now)
+                    _unsupported.pop(t, None)
                     polled.append(t)
                 except edgar.EdgarError as e:
                     if e.status == 404:
-                        _unsupported.add(t)      # ETF 之类，SEC 没有这个代码，以后不再问
+                        _unsupported[t] = now    # ETF 之类，或刚上市还没收录：隔一天再问
                     else:
                         failed += 1
                         log.warning("财报速看 %s 读申报列表失败：%s", t, e.msg)
@@ -785,9 +951,10 @@ async def ping_heartbeat(now: float | None = None) -> bool:
 
 async def _watch() -> None:
     try:
-        n = await asyncio.to_thread(recover_stuck)
-        if n:
-            log.info("财报速看：%d 份上次没处理完的记录标成了失败", n)
+        n = await recover()
+        if any(n.values()):
+            log.info("财报速看：上次没做完的，重新处理 %(restarted)d 份，补排推送 %(queued)d 份，"
+                     "标成失败 %(failed)d 份", n)
     except Exception:  # noqa: BLE001
         log.exception("财报速看启动检查出错")
     while True:
@@ -845,18 +1012,19 @@ def earnings_brief(ticker: str, user: dict = Depends(current_user)):
     只读已经落盘的文件，不联网、不调模型。"""
     ticker = validate_ticker(ticker)
     rec = latest_record(ticker)
-    if rec and rec.get("status") == "processing":
-        rec = None
-    return {"ticker": ticker, "brief": public(rec) if rec else None,
+    return {"ticker": ticker, "brief": public(rec, ticker) if rec else None,
             "upcoming": upcoming(ticker, datetime.now(ET).date().isoformat()),
             "watching": enabled(), "llm": llm.enabled()}
 
 
 def _admin_row(rec: dict) -> dict:
     usage = rec.get("usage") or {}
-    return {"accession": rec.get("accession"), "ticker": rec.get("ticker"),
+    error, rerun = rec.get("error"), rec.get("rerun")
+    if not error and rerun:
+        error = f"后来重跑没成功，留着原来这份：{rerun.get('error') or _STATUS_WHY.get(rerun.get('status'), '')}"
+    return {"accession": rec.get("accession"), "ticker": " / ".join(tickers_of(rec)),
             "accepted_at": rec.get("accepted_at"), "completed_at": rec.get("completed_at"),
-            "status": rec.get("status"), "error": rec.get("error"), "title": rec.get("title"),
+            "status": rec.get("status"), "error": error, "title": rec.get("title"),
             "body": rec.get("body"), "provider": usage.get("provider"), "model": usage.get("model"),
             "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
             "attempts": usage.get("attempts") or [], "dropped": rec.get("dropped") or []}

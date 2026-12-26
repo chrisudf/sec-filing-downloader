@@ -67,12 +67,15 @@ def _pack(monkeypatch, rows, bodies):
     """走真的 build_zip_latest，只把网络换掉。bodies: accession -> 新闻稿正文（没有 = 404）。
     返回 manifest 里的 (表单, 提交日) 和发过的请求。"""
     monkeypatch.setattr(edgar, "REQUEST_GAP", 0)
+    monkeypatch.setattr(edgar, "RETRY_WAITS", (0, 0))
     monkeypatch.delenv("VALUATION_NO_8K", raising=False)
     seen = []
 
     def handler(req):
         url = str(req.url)
         seen.append(url)
+        if url.endswith("-index.htm"):              # 索引页取不到：按文件名认附件
+            return httpx.Response(503)
         if url.endswith("index.json"):
             return httpx.Response(200, text=json.dumps({"directory": {"item": [
                 {"name": "release.htm", "size": "99"}, {"name": "exhibit991.htm", "size": "9"}]}}))
@@ -80,6 +83,8 @@ def _pack(monkeypatch, rows, bodies):
             return httpx.Response(200, text=bodies.get("release.htm", "cover page"))
         if url.endswith("exhibit991.htm"):
             body = next((b for a, b in bodies.items() if a.replace("-", "") in url), None)
+            if isinstance(body, int):
+                return httpx.Response(body)
             return httpx.Response(404) if body is None else httpx.Response(200, text=body)
         return httpx.Response(200, text="<html>10-Q</html>")
 
@@ -123,18 +128,104 @@ def test_once_the_10q_is_in_no_8k_is_even_looked_at(monkeypatch):
     assert not any("index.json" in u for u in seen)
 
 
-@pytest.mark.parametrize("sizes,want", [
+CIK, ACCESSION, ACC = 1, "0000000001-26-000003", "000000000126000003"
+
+
+def _exhibits(monkeypatch, handler, call=None):
+    monkeypatch.setattr(edgar, "RETRY_WAITS", (0, 0))
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await (call or edgar._8k_exhibits)(client, CIK, ACCESSION, "cover.htm")
+    return asyncio.run(go())
+
+
+def _index_page(*docs):
+    rows = "".join(f'<tr><td>{i}</td><td>d</td><td><a href="/Archives/edgar/data/1/{ACC}/{n}">{n}</a></td>'
+                   f"<td>{t}</td><td>9</td></tr>" for i, (t, n) in enumerate(docs, 1))
+    return f"<table><tr><th>Seq</th></tr>{rows}</table>"
+
+
+def _names(sizes):
+    return json.dumps({"directory": {"item": [{"name": n, "size": str(s)} for n, s in sizes.items()]}})
+
+
+@pytest.mark.parametrize("docs, want", [
+    # 补充材料比新闻稿大也不影响：看的是 Type
+    ([("8-K", "cover.htm"), ("EX-99.2", "a3q26erfexhibit992supplement.htm"),
+      ("EX-99.1", "a3q26erfexhibit991narrative.htm")],
+     ["a3q26erfexhibit991narrative.htm", "a3q26erfexhibit992supplement.htm"]),
+    # 文件名里没有 99
+    ([("8-K", "cover.htm"), ("EX-10.1", "contract.htm"), ("EX-99.1", "q3fy27pr.htm"),
+      ("EX-101.SCH", "x.htm"), ("EX-99.1", "logo.jpg")], ["q3fy27pr.htm"]),
+    ([("8-K", "cover.htm"), ("EX-99.10", "ten.htm"), ("EX-99", "only.htm")], ["only.htm", "ten.htm"]),
+    ([("8-K", "cover.htm"), ("EX-99.01", "pr.htm")], ["pr.htm"]),
+    ([("8-K", "cover.htm"), ("GRAPHIC", "logo.jpg")], []),                 # 看到了清单，确实没有附件
+])
+def test_exhibits_follow_the_type_column(monkeypatch, docs, want):
+    seen = []
+
+    def handler(req):
+        seen.append(str(req.url))
+        return httpx.Response(200, text=_index_page(*docs))
+    assert _exhibits(monkeypatch, handler) == want
+    assert len(seen) == 1 and seen[0].endswith(f"/{ACC}/{ACCESSION}-index.htm")
+
+
+@pytest.mark.parametrize("sizes, want", [
     ({"exhibit991.htm": 9, "slides.htm": 900}, ["exhibit991.htm", "slides.htm"]),     # 99.1 优先于大小
     ({"a99-1.htm": 9, "b99-1.htm": 90}, ["b99-1.htm", "a99-1.htm"]),                  # 同类取大的
     ({"small.htm": 9, "pr.htm": 90}, ["pr.htm", "small.htm"]),                        # 名字看不出来：取大的
     ({"cover.htm": 9, "x-index.htm": 9, "logo.jpg": 9}, []),
+    ({"a3q26erfexhibit991narrative.htm": 300, "a3q26erfexhibit992supplement.htm": 2500},
+     ["a3q26erfexhibit991narrative.htm", "a3q26erfexhibit992supplement.htm"]),
+    ({"tm1_ex99-1.htm": 300, "tm1_ex99-2.htm": 900}, ["tm1_ex99-1.htm", "tm1_ex99-2.htm"]),
+    ({"d1dex991.htm": 3, "d1dex992.htm": 9}, ["d1dex991.htm", "d1dex992.htm"]),
 ])
-def test_exhibit_order(monkeypatch, sizes, want):
-    async def index(client, url):
-        return {"directory": {"item": [{"name": n, "size": str(s)} for n, s in sizes.items()]}}
-    monkeypatch.setattr(edgar, "_get_json", index)
-    assert asyncio.run(edgar._8k_exhibits(None, 1, "acc", "cover.htm")) == want
-    assert asyncio.run(edgar._8k_press_release(None, 1, "acc", "cover.htm")) == (want or [None])[0]
+def test_exhibit_names_are_the_fallback(monkeypatch, sizes, want):
+    def handler(req):
+        if str(req.url).endswith("-index.htm"):
+            return httpx.Response(200, text="<html>maintenance</html>")
+        return httpx.Response(200, text=_names(sizes))
+    assert _exhibits(monkeypatch, handler) == want
+
+
+def test_one_hiccup_is_retried(monkeypatch):
+    calls = []
+
+    def handler(req):
+        calls.append(str(req.url))
+        if len(calls) == 1:
+            return httpx.Response(503)
+        if len(calls) == 2:
+            raise httpx.ReadTimeout("slow", request=req)
+        return httpx.Response(200, text=_index_page(("EX-99.1", "pr.htm")))
+    assert _exhibits(monkeypatch, handler) == ["pr.htm"] and len(calls) == 3
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_an_unreadable_list_is_not_an_empty_list(monkeypatch, status):
+    """取不到清单要报错。返回空的话：速看会说「没找到新闻稿附件」，估值会悄悄用上一季。"""
+    for call in (edgar._8k_exhibits, edgar._6k_exhibits):
+        with pytest.raises(edgar.EdgarError, match="暂时取不到"):
+            _exhibits(monkeypatch, lambda req: httpx.Response(status), call)
+
+
+def test_a_403_stops_at_once(monkeypatch):
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(403)
+    with pytest.raises(edgar.EdgarBlocked):
+        _exhibits(monkeypatch, handler)
+    assert len(calls) == 1
+
+
+def test_valuation_download_fails_loudly_when_sec_is_down(monkeypatch):
+    """业绩 8-K 就在那儿、只是取不到：不能当成没有，照旧按上一季跑完。"""
+    with pytest.raises(edgar.EdgarError, match="暂时取不到"):
+        _pack(monkeypatch, [EARN, Q2], {EARN["accessionNumber"]: 503})
 
 
 def test_results_in_the_second_exhibit(monkeypatch):
@@ -144,6 +235,15 @@ def test_results_in_the_second_exhibit(monkeypatch):
     assert got == [("10-Q", "2026-07-23"), ("8-K ", "2026-10-21")]
 
 
-def test_missing_exhibit_is_skipped(monkeypatch):
+def test_listed_but_missing_exhibit_is_an_error(monkeypatch):
+    """清单里列着、文件一直 404：不是「没有附件」，不能照旧按上一季跑完。"""
+    with pytest.raises(edgar.EdgarError, match="还取不到"):
+        _pack(monkeypatch, [EARN, Q2], {})
+
+
+def test_8k_without_attachments_is_skipped(monkeypatch):
+    async def none(*a, **k):
+        return []
+    monkeypatch.setattr(edgar, "_8k_exhibits", none)
     got, _ = _pack(monkeypatch, [EARN, Q2], {})
     assert got == [("10-Q", "2026-07-23")]
