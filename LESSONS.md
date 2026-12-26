@@ -64,3 +64,5 @@
 | 2026-12-26 · 两版对比说「69 家完全一样」，其实两边都是空的 | [engineering](docs/lessons/engineering.md) |
 | 2026-12-26 · 自己加的票当天的事晚一天才推，动态页里没有 | [mobile](docs/lessons/mobile.md) |
 | 2026-12-26 · 「没有数据」被当成一个值拿去比 | [mobile](docs/lessons/mobile.md) |
+| 2026-12-26 · SEC 断一下，速看就说「没找到新闻稿附件」 | [mobile](docs/lessons/mobile.md) |
+| 2026-12-26 · 数字在原文里找得到，不等于抄对了 | [mobile](docs/lessons/mobile.md) |

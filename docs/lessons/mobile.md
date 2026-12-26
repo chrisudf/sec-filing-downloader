@@ -196,3 +196,55 @@ tests/mobile/test_mobile_feed_history.py `test_second_pass_of_a_scan_replaces_th
 已固化为：tests/mobile/test_mobile_push.py `test_day_without_quotes_is_not_a_state_change`、
 tests/mobile/test_mobile_quotes.py `test_one_failed_fetch_keeps_the_last_good_price`、
 tests/mobile/test_mobile_extras.py `test_card_says_why_filings_are_empty`。
+
+---
+
+## 2026-12-26 · SEC 断一下，速看就说「没找到新闻稿附件」
+
+### 现象
+
+- 业绩 8-K 刚到，取附件清单时 SEC 回一次 503：手机收到「没找到新闻稿附件」，之后不再重试，这一季的
+  卡片一直没有数字。估值下载碰上同样的事，会不声不响按上一季跑完。
+- 抽数的一两分钟里服务重启：记录永远停在 processing，推送丢了，上一季的卡片也看不到。
+
+### 原因
+
+- 取清单的函数把所有异常都变成空列表。调用方只能把「没取到」当成「没有」，还照着这个去写给用户看的话。
+- 一份申报先记进「见过」，再开始处理；处理的结果最后才落盘。进程死在任何两步中间，都没有人会再碰它。
+- 唯一的补救（启动时检查 processing）要求超过 15 分钟，而重启通常只隔一分钟。
+
+### 改了什么
+
+- 取清单、取附件统一走 `edgar._get_retry`：隔几秒再试，还不行就抛错；空列表只表示「看到了清单，里面没有」。
+- 先写记录文件、再记「见过」；记录里带上该不该推、排过没有、重来过几次。启动时接着做，最多自动重来一次。
+
+### 可复用的规则
+
+- **「没取到」和「没有」必须是两种返回值**。`except Exception: return []` 出现在取数函数里，就是在把前者
+  变成后者。
+- **写后台任务时，逐个问「进程死在这两步中间会怎样」**，答案要么是「重新发现它」，要么是「盘上有东西可以接着做」。
+- 已固化为：`tests/core/test_pending_release.py` 的 `test_an_unreadable_list_is_not_an_empty_list`，
+  `tests/mobile/test_mobile_earnings.py` 里 `test_restart_*` 那几条。
+
+---
+
+## 2026-12-26 · 数字在原文里找得到，不等于抄对了
+
+### 现象
+
+财报速看的校验是「数字必须在原文片段里、片段必须在新闻稿里」。照样能放过：正文写「net loss of $1.23」，
+卡片显示赚 1.23、超预期 +202%；原文写「$13.46 trillion」，显示成 13.46B；营收单位填错、去年同期又没抽到
+时，推「不及预期 -99.9%」。反过来，写对的「318–325 亿」「下降 20%」又被判成编的，整段摘要不显示。
+
+### 原因
+
+一个数由数字、正负、量级、期间四样组成，校验只核对了数字。量级的单位表只列到 billion；和预期差得离谱的
+检查只在「预期来源没有去年同期」时才做，漏掉了「新闻稿没有去年同期」。
+
+### 可复用的规则
+
+- **核对一个数，要把数字、正负、量级、期间各核对一遍**；哪样在原文里看得出来，就拿原文比，看不出来就用
+  「和预期差不差两倍」这种粗检查兜底，而且兜底的检查不能带前提条件。
+- **校验规则收紧时，同时列一批写法不同但正确的例子**（区间、万亿、下降、周数），确认它们都能过。
+- 已固化为：`tests/services/test_earnings_extract.py` 的 `test_sign_must_agree_with_the_document`、
+  `test_summary_ranges_trillions_and_declines`。

@@ -141,11 +141,13 @@ CREATE TABLE IF NOT EXISTS push_tickets (
     token TEXT NOT NULL,
     sent  REAL NOT NULL
 );
--- 财报速看的待发通知：一份速报对一个用户一行，发出去（或过期）就删。静音时段里的先留着
+-- 财报速看的待发通知：一份速报对一个用户一行。静音时段里的先留着；发出去的记下时间（sent），
+-- 过期才删：同一份 8-K 归几个代码时会排不止一次，删早了同一个人会收到两条
 CREATE TABLE IF NOT EXISTS brief_outbox (
     user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     accession TEXT NOT NULL,
     created   REAL NOT NULL,
+    sent      REAL,
     PRIMARY KEY (user_id, accession)
 );
 CREATE TABLE IF NOT EXISTS push_seen (
@@ -317,6 +319,7 @@ def _migrate(con) -> None:
     _add_column(con, "notify_prefs", "zone_live", "INTEGER NOT NULL DEFAULT 0")
     # 财报速看的通知开关：老库里已经存过偏好的人默认开
     _add_column(con, "notify_prefs", "brief", "INTEGER NOT NULL DEFAULT 1")
+    _add_column(con, "brief_outbox", "sent", "REAL")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) "
                 "WHERE email IS NOT NULL")
 
@@ -1484,20 +1487,22 @@ def pending_briefs(*, path: Path | None = None) -> list[dict]:
     with connect(path) as con:
         rows = con.execute(
             "SELECT b.user_id, b.accession, b.created, u.name, u.is_owner FROM brief_outbox b "
-            "JOIN users u ON u.id = b.user_id ORDER BY b.created, b.user_id").fetchall()
+            "JOIN users u ON u.id = b.user_id WHERE b.sent IS NULL "
+            "ORDER BY b.created, b.user_id").fetchall()
     return [{"accession": r["accession"], "created": r["created"],
              "user": {"id": r["user_id"], "name": r["name"], "is_owner": bool(r["is_owner"])}}
             for r in rows]
 
 
 def drop_brief(uid: int, accession: str, *, path: Path | None = None) -> None:
+    """发过了，或者不用发了。留着这一行，同一份不会再给这个人排一次（purge_briefs 过期清掉）。"""
     with connect(path) as con:
-        con.execute("DELETE FROM brief_outbox WHERE user_id = ? AND accession = ?",
-                    (uid, accession))
+        con.execute("UPDATE brief_outbox SET sent = ? WHERE user_id = ? AND accession = ?",
+                    (time.time(), uid, accession))
 
 
 def purge_briefs(before: float, *, path: Path | None = None) -> int:
-    """排了太久还没发出去的不发了（隔了一天的财报不算新闻，动态页里还看得到）。"""
+    """排了太久还没发出去的不发了（隔了一天的财报不算新闻，动态页里还看得到）；发过的也在这时清掉。"""
     with connect(path) as con:
         return con.execute("DELETE FROM brief_outbox WHERE created < ?", (before,)).rowcount
 

@@ -123,6 +123,35 @@ async def _get_json(client: httpx.AsyncClient, url: str) -> dict:
         raise upstream_error(e) from e
 
 
+RETRY_WAITS = (2.0, 6.0)     # 附件清单、附件取不到时，隔这么多秒各再试一次
+
+
+async def _get_retry(client: httpx.AsyncClient, url: str, *, waits: tuple[float, ...] | None = None,
+                     missing_ok: bool = False) -> httpx.Response | None:
+    """取一个文件。超时、断线、404（刚交的文件有时晚几秒才取得到）、429、5xx 隔几秒再试，
+    还不行就抛 EdgarError——「没取到」不能当成「没有」。403 不重试：那是 SEC 在拒绝我们。
+    missing_ok：试完还是 404 时返回 None（清单里列着、文件却没有）。"""
+    waits = RETRY_WAITS if waits is None else waits
+    for i in range(len(waits) + 1):
+        try:
+            resp = await client.get(url)
+            if resp.status_code == 403:
+                raise EdgarBlocked()
+            resp.raise_for_status()
+            return resp
+        except httpx.HTTPError as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            again = status is None or status in (404, 429) or status >= 500
+            log.warning("SEC 请求失败 %s（第 %d 次）：%r", url, i + 1, e)
+            if again and i < len(waits):
+                await asyncio.sleep(waits[i])
+                continue
+            if status == 404 and missing_ok:
+                return None
+            raise upstream_error(e) from e
+    raise AssertionError("到不了这里")
+
+
 TICKER_RETRY = 300     # 代码表刷新失败时先用旧表，过这么久再试
 
 
@@ -319,39 +348,87 @@ async def _pending_release(client: httpx.AsyncClient, cik: int, rows: list[dict]
     """业绩已公布、但对应 10-Q/10-K 还没交时，返回那份 8-K（带上取到的新闻稿：
     release = (网址, 文件名, 内容)）。候选里最新的一份不是业绩就往前找。"""
     for row in _pending_earnings_8ks(rows, picked)[:MAX_PENDING_8K]:
-        acc = row["accessionNumber"].replace("-", "")
-        # 看两个附件：阿波罗的 EX-99.1 只是一封短信，数字在另一个附件里
-        for ex in (await _8k_exhibits(client, cik, acc, row["primaryDocument"]))[:2]:
-            url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
-            resp = await client.get(url)
-            if resp.status_code == 200 and _is_results_release(resp.content):
-                return {**row, "release": (url, ex.rsplit("/", 1)[-1], resp.content)}
+        got = await _8k_release(client, cik, row["accessionNumber"], row["primaryDocument"])
+        if got and _is_results_release(got[2]):
+            return {**row, "release": got}
     return None
 
 
-async def _8k_exhibits(client: httpx.AsyncClient, cik: int, acc: str, primary: str) -> list[str]:
-    """8-K 的 htm 附件，最像业绩新闻稿的在前：文件名含 99·1 的(EX-99.1)优先，
-    同类里大的在前(新闻稿远大于 8-K 封面)。"""
+async def _8k_release(client: httpx.AsyncClient, cik: int, accession: str, primary: str, *,
+                      waits: tuple[float, ...] | None = None) -> tuple[str, str, bytes] | None:
+    """这份 8-K 的新闻稿：(网址, 文件名, 内容)；确实没有附件时 None，取不到抛 EdgarError。
+
+    看前两个附件，取第一个有利润数的：阿波罗的 EX-99.1 只是一封短信，数字在另一个附件里。
+    都没有利润数（比如交付量公告）就是第一个。"""
+    acc = accession.replace("-", "")
+    first = None
+    names = await _8k_exhibits(client, cik, accession, primary, waits=waits)
+    for ex in names[:2]:
+        url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
+        resp = await _get_retry(client, url, waits=waits, missing_ok=True)
+        if resp is None:
+            continue
+        got = (url, ex.rsplit("/", 1)[-1], resp.content)
+        if await asyncio.to_thread(_is_results_release, resp.content):
+            return got
+        first = first or got
+    return first
+
+
+def _exhibit_rank(typ: str) -> int:
+    """EX-99.1 最前，不带小号的 EX-99 其次，再是 EX-99.2 之后的。"""
+    m = re.fullmatch(r"EX-99(?:\.0*(\d+))?.*", typ)
+    return 9 if not m else 1 if not m.group(1) else 0 if m.group(1) == "1" else 2
+
+
+def _name_rank(name: str) -> int:
+    """只有文件名时猜附件编号：ex99-1、exhibit991、dex991 是 99.1；ex99-2、exhibit992 不是。"""
+    if re.search(r"99[._-]?0?1(?!\d)", name):
+        return 0
+    return 2 if re.search(r"99[._-]?0?[2-9](?!\d)", name) else 1 if "99" in name else 3
+
+
+async def _8k_exhibits(client: httpx.AsyncClient, cik: int, accession: str, primary: str, *,
+                       waits: tuple[float, ...] | None = None) -> list[str]:
+    """8-K 的 htm 附件，最像业绩新闻稿的在前（EX-99.1 → EX-99 → EX-99.2 …）。
+
+    按提交索引页的 Type 列认：文件名没有规律，补充材料（EX-99.2）又常比新闻稿大。
+    索引页取不到或读不出表格，才退到 index.json 按文件名猜；两个都取不到就抛错——
+    空列表只表示「看到了清单，里面没有附件」。"""
+    acc = accession.replace("-", "")
     try:
-        idx = await _get_json(client, INDEX_URL.format(cik=cik, acc=acc))
-        items = idx.get("directory", {}).get("item", [])
-    except Exception:
-        return []
-    cands = []
+        page = await _get_retry(client, INDEX_HTML_URL.format(cik=cik, acc=acc, acc_dashed=accession),
+                                waits=waits)
+        rows = _index_rows(page.text)
+    except EdgarBlocked:
+        raise
+    except EdgarError:
+        rows = []
+    if rows:
+        docs = [(t, n) for t, n in rows if t.startswith("EX-") and not t.startswith("EX-10")
+                and n != primary]
+        return list(dict.fromkeys(n for _, n in sorted(docs, key=lambda d: _exhibit_rank(d[0]))))
+    cands = [(_name_rank(name.lower()), -size, name)
+             for name, size in await _htm_attachments(client, cik, acc, primary, waits=waits)]
+    return [name for *_, name in sorted(cands, key=lambda c: c[:2])]
+
+
+async def _htm_attachments(client: httpx.AsyncClient, cik: int, acc: str, primary: str, *,
+                           waits: tuple[float, ...] | None = None) -> list[tuple[str, int]]:
+    """index.json 里除正文以外的 htm 文件：[(文件名, 大小)]。取不到抛 EdgarError。"""
+    resp = await _get_retry(client, INDEX_URL.format(cik=cik, acc=acc), waits=waits)
+    try:
+        items = resp.json()["directory"]["item"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise upstream_error(ValueError("附件清单")) from e
+    out = []
     for it in items:
         name = it.get("name", "")
         low = name.lower()
         if name == primary or "index" in low or not low.endswith((".htm", ".html")):
             continue
-        cands.append((not re.search(r"99[._-]?1|ex99\b|exhibit99", low),
-                      -int(it.get("size") or 0), name))
-    return [name for *_, name in sorted(cands, key=lambda c: c[:2])]
-
-
-async def _8k_press_release(client: httpx.AsyncClient, cik: int, acc: str,
-                            primary: str) -> str | None:
-    """8-K 的业绩新闻稿附件，没有附件时 None。"""
-    return next(iter(await _8k_exhibits(client, cik, acc, primary)), None)
+        out.append((name, int(it.get("size") or 0)))
+    return out
 
 
 async def build_zip_latest(
@@ -401,20 +478,9 @@ async def build_zip_latest(
 
 async def _6k_exhibits(client: httpx.AsyncClient, cik: int, acc: str, primary: str) -> list[str]:
     """6-K 的正文往往只是封面信，季度业绩在同一提交的 EX-99 附件里，
-    从 index.json 把附件 htm 一并带上（跳过图片/XBRL 等资源文件）。"""
-    try:
-        idx = await _get_json(client, INDEX_URL.format(cik=cik, acc=acc))
-        items = idx.get("directory", {}).get("item", [])
-    except Exception:
-        return []
-    out = []
-    for it in items:
-        name = it.get("name", "")
-        low = name.lower()
-        if name == primary or "index" in low or not low.endswith((".htm", ".html")):
-            continue
-        out.append(name)
-    return out[:MAX_EXHIBITS]
+    从 index.json 把附件 htm 一并带上（跳过图片/XBRL 等资源文件）。
+    清单取不到时抛错：只给一张封面却说下载完成，比报错更糟。"""
+    return [name for name, _ in await _htm_attachments(client, cik, acc, primary)][:MAX_EXHIBITS]
 
 
 def _plain_text(content: bytes) -> str:
@@ -441,10 +507,10 @@ def _incorporates_annual_report(content: bytes) -> bool:
     return bool(_ANNUAL_REPORT_RE.search(text) and _INCORP_RE.search(text))
 
 
-def _index_exhibits(index_html: str, ex_type: str) -> list[str]:
-    """从提交索引页（-index.htm）的文档表里按 **Type 列**取附件文件名。
+def _index_rows(index_html: str) -> list[tuple[str, str]]:
+    """提交索引页（-index.htm）的文档表：[(Type, htm 文件名)]，按页面上的顺序。
 
-    EX-13 的文件名没有规律，不能按名字猜：IBM FY2025 叫 ibm-20251231_d2.htm，
+    文件名没有规律，不能按名字猜：IBM FY2025 的 EX-13 叫 ibm-20251231_d2.htm，
     FY2019 叫 ibm-20191231xex13907c3.htm。Type 列才是 SEC 的权威分类。
     表格列序：Seq | Description | Document | Type | Size。"""
     out = []
@@ -454,13 +520,19 @@ def _index_exhibits(index_html: str, ex_type: str) -> list[str]:
             continue
         typ = re.sub(r"<[^>]+>", "", cells[3]).strip().upper()
         m = re.search(r'href="([^"]+)"', cells[2])
-        if not m or not (typ == ex_type or typ.startswith(ex_type + ".")):
+        if not m:
             continue
         # iXBRL 附件的链接形如 /ix?doc=/Archives/.../ibm-20251231_d2.htm
         name = m.group(1).rsplit("/", 1)[-1]
-        if name.lower().endswith((".htm", ".html")) and name not in out:
-            out.append(name)
+        if name.lower().endswith((".htm", ".html")):
+            out.append((typ, name))
     return out
+
+
+def _index_exhibits(index_html: str, ex_type: str) -> list[str]:
+    """提交索引页里某一类文档的文件名（EX-99 也收 EX-99.1、EX-99.2）。"""
+    return list(dict.fromkeys(name for typ, name in _index_rows(index_html)
+                              if typ == ex_type or typ.startswith(ex_type + ".")))
 
 
 async def _10k_ex13(client: httpx.AsyncClient, cik: int, acc: str,
@@ -565,8 +637,8 @@ async def _pack(
             if row["form"] == "6-K" and row["primaryDocument"]:
                 for ex in await _6k_exhibits(client, cik, acc, row["primaryDocument"]):
                     ex_url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
-                    ex_resp = await client.get(ex_url)
-                    if ex_resp.status_code != 200:
+                    ex_resp = await _get_retry(client, ex_url, missing_ok=True)
+                    if ex_resp is None:
                         continue
                     ex_name = f"{ticker}_6-K_{period}_ex_{ex.rsplit('/', 1)[-1]}"
                     if ex_name in used:
