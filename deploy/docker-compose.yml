@@ -18,10 +18,9 @@ services:
                                    # LLM_API_KEY（docs/mobile-api.md「财报速看 · 用哪家模型」）；
                                    # 定时任务的心跳地址 *_HEARTBEAT_URL（README「定时任务失败要有人知道」）
     environment:
-      # 估值报告默认关。要开：.env 里写 SEC_DISABLE_VALUATION=0 和 ANTHROPIC_API_KEY
-      # （README「线上开估值报告」）。这里用 ${} 取 .env 的值，直接写 "1" 会盖过它
-      SEC_DISABLE_VALUATION: ${SEC_DISABLE_VALUATION:-1}
-      SEC_VALUATION_ONLINE: "1"    # 只走 API、每天限次数、不和 PE 整表同时跑
+      # 估值报告：使用者在网页上填自己的 API key，不用这里的（README「线上的估值报告」）
+      SEC_VALUATION_ONLINE: "1"
+      SEC_DISABLE_VALUATION: ${SEC_DISABLE_VALUATION:-0}   # .env 里写 1 就整个关掉
       SEC_MAX_FILES: "10"          # zip 在内存里打，1GB 机器扛不住 60 份
       TZ: Australia/Brisbane       # pe_rank 文件名日期与本机一致
       IBKR_DIR: /ibkr              # 单票概况卡的持仓块（ticker_card_service），见下方挂载

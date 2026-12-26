@@ -9,7 +9,7 @@ POST /api/valuation/settings/test   用保存好的设置问模型一句，确�
 claude CLI 看到 ANTHROPIC_API_KEY 会不声不响地从订阅改成按 API 计费。
 启动时设了 VALUATION_JUDGMENT_CMD 的以它为准，页面上的选择不生效（locked）。
 
-线上（valuation_online）只有 GET 能用：来源和模型由 VALUATION_PROVIDER / VALUATION_API_MODEL 指定。
+线上（valuation_online）服务器不存任何选择：来源、模型、key 都由请求带来（from_visitor），PUT 不能用。
 """
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ TEST_TIMEOUT = 90
 # 换模型，影响的是下一次，不会让一份报告出自两个模型
 _pinned: contextvars.ContextVar[dict | None] = contextvars.ContextVar("judge", default=None)
 
+_testing = asyncio.Lock()
 router = APIRouter()
 
 
@@ -53,18 +54,43 @@ def locked() -> bool:
     return bool(os.environ.get("VALUATION_JUDGMENT_CMD"))
 
 
-def pin() -> None:
-    _pinned.set(load())
+def pin(choice: dict | None = None) -> None:
+    _pinned.set(choice or load())
+
+
+def from_visitor(provider: str, model: str, key: str) -> dict:
+    """线上：把请求里带来的来源、模型、key 查一遍 -> {provider, model, api_key}。"""
+    provider, model, key = provider.strip(), model.strip(), key.strip()
+    if locked():
+        return load()
+    if not key:
+        raise edgar.EdgarError(400, "先点「设置」填你自己的 API key")
+    if provider not in KEY_ENV:
+        raise edgar.EdgarError(400, "不认识的模型来源")
+    if not _MODEL_RE.fullmatch(model):
+        raise edgar.EdgarError(400, "模型名格式不对")
+    if not _KEY_RE.fullmatch(key):
+        raise edgar.EdgarError(400, "API key 格式不对：检查有没有多复制空格或漏掉一段")
+    return {"provider": provider, "model": model, "api_key": key}
+
+
+def _key(choice: dict) -> str:
+    """线上只认使用者带来的那把，没有就是没有，不去看服务器自己的。"""
+    return choice.get("api_key", "") if valuation_online.enabled() else api_key(choice["provider"])
+
+
+def scrub(text: str) -> str:
+    """报错里的 key 抹掉：有的服务会把 key 的一部分写进报错。"""
+    key = (_pinned.get() or {}).get("api_key")
+    return re.sub(r"sk-[\w*.\-]+", "sk-***", text.replace(key, "***") if key else text)
 
 
 def load() -> dict:
     """-> {provider, model}。没存过、文件坏了都退回本机 Claude Code。"""
     if _pinned.get():
         return dict(_pinned.get())
-    if valuation_online.enabled():
-        provider = os.environ.get("VALUATION_PROVIDER", "").strip().lower() or "anthropic"
-        model = os.environ.get("VALUATION_API_MODEL", "").strip()
-        return {"provider": provider, "model": model or MODELS.get(provider, ["?"])[0]}
+    if valuation_online.enabled():      # 没人带来选择：给个默认模型，没有 key，跑不起来
+        return {"provider": "anthropic", "model": MODELS["anthropic"][0]}
     try:
         d = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if d["provider"] in MODELS and _MODEL_RE.fullmatch(d["model"]):
@@ -132,13 +158,7 @@ def problem() -> str | None:
     s = load()
     if locked():
         return None
-    if valuation_online.enabled():
-        if s["provider"] not in KEY_ENV:
-            return f"服务器的 VALUATION_PROVIDER={s['provider']} 不能用，只能是 anthropic 或 openai"
-        if not _MODEL_RE.fullmatch(s["model"]):
-            return "服务器的 VALUATION_API_MODEL 格式不对"
-        return None if api_key(s["provider"]) else f"服务器上还没配 {KEY_ENV[s['provider']]}（deploy/.env）"
-    if s["provider"] == "cli" or api_key(s["provider"]):
+    if s["provider"] == "cli" or _key(s):
         return None
     return f"选了 {s['provider']} 的 {s['model']}，但还没填 {KEY_ENV[s['provider']]}：点「设置」填好再跑"
 
@@ -154,16 +174,13 @@ def api_command() -> tuple[list[str], dict] | None:
     drop = {"JUDGE_API_KEY", "JUDGE_BASE_URL", *KEY_ENV.values()}
     env = {k: v for k, v in os.environ.items() if k not in drop}
     env.update(JUDGE_PROVIDER=s["provider"], JUDGE_MODEL=s["model"], PYTHONIOENCODING="utf-8")
-    env[KEY_ENV[s["provider"]]] = api_key(s["provider"])
-    if valuation_online.enabled():      # 每次调用用了多少 token，留在数据卷里好对账
-        env.setdefault("JUDGE_USAGE_LOG", str(valuation_online.JOBS / "judge_usage.jsonl"))
+    env[KEY_ENV[s["provider"]]] = _key(s)
     return [sys.executable, str(SCRIPT)], env
 
 
 def _view() -> dict:
     if valuation_online.enabled():
-        return {**load(), "locked": locked(), "label": label(), "problem": problem(),
-                "online": valuation_online.quota()}
+        return {"online": True, "locked": locked(), "models": {p: MODELS[p] for p in KEY_ENV}}
     return {**load(), "locked": locked(), "label": label(), "problem": problem(),
             "models": MODELS, "has_key": {p: bool(api_key(p)) for p in KEY_ENV}}
 
@@ -186,7 +203,7 @@ def local_only(request: Request) -> None:
     """写 key、开始估值、打开登录窗口这几个接口只许本机页面用。Host 也要查：别的网站可以把
     自己的域名解析到 127.0.0.1（DNS rebinding），那时来源地址看着也是本机。"""
     if valuation_online.enabled():
-        raise edgar.EdgarError(403, "线上不能改模型和 key，要在服务器的 deploy/.env 里改")
+        raise edgar.EdgarError(403, "线上不在服务器上存设置：来源、模型和 key 都留在你自己的浏览器里")
     client = request.client.host if request.client else ""
     host = urlsplit("//" + request.headers.get("host", "")).hostname or ""
     if client not in _LOCAL or host not in _LOCAL or not _same_origin(request):
@@ -225,8 +242,18 @@ async def put_settings(req: SettingsIn, request: Request):
 
 
 @router.post("/api/valuation/settings/test")
-async def test_settings(request: Request):
-    local_only(request)
+async def test_settings(request: Request, req: SettingsIn | None = None):
+    may_use(request)
+    if valuation_online.enabled():
+        if _testing.locked():       # 每次测试要起一个子进程，排着来
+            raise edgar.EdgarError(409, "有人正在测试，过几秒再点")
+        async with _testing:
+            pin(from_visitor(req.provider, req.model, req.api_key) if req else None)
+            return await _ask_ok()
+    return await _ask_ok()
+
+
+async def _ask_ok() -> dict:
     if locked():
         raise edgar.EdgarError(409, "启动时设了 VALUATION_JUDGMENT_CMD，页面上测不了")
     if problem():
@@ -245,6 +272,5 @@ async def test_settings(request: Request):
         raise edgar.EdgarError(504, f"{TEST_TIMEOUT} 秒没有回应") from None
     if proc.returncode != 0 or not out.strip():
         msg = err.decode("utf-8", "ignore").strip()[-300:] or "模型没有给出回答"
-        # 有的服务会把 key 的一部分写进报错里
-        raise edgar.EdgarError(502, re.sub(r"sk-[\w*.\-]+", "sk-***", msg))
+        raise edgar.EdgarError(502, scrub(msg))
     return {"ok": True, "label": label()}

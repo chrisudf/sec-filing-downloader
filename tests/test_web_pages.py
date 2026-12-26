@@ -240,19 +240,32 @@ def test_an_earlier_report_offers_a_fresh_run():
     assert r[1] == [{"ticker": "MSFT"}, {"ticker": "MSFT", "again": True}]
 
 
-def test_online_valuation_shows_what_is_left():
-    """线上：看得到模型和剩余次数，没有「设置」；没配好时说明原因。本机照旧。"""
-    base = {"provider": "anthropic", "model": "m1", "locked": False, "problem": None}
-    online = {"limit": 5, "left": 3}
+def test_online_visitors_bring_their_own_key():
+    """线上：没填 key 先弹设置；填了只存在浏览器里、跑估值时带上；默认不长期保存；本机不带这些字段。"""
     r = run("""
-      const got = [];
-      for (const s of views) {
-        const h = open("index.html", async (u) => u.endsWith("/settings") ? reply(s) : reply({}, 404));
-        await sleep(5); got.push([h.get("judgeNow").textContent, h.get("judgeOpen").hidden]);
-      }
-      out(got);""", views=[{**base, "online": online}, {**base, "online": online, "problem": "没配 key"}, base])
-    assert r == [["Claude API · m1 · 今天还能跑 3 次（每天 5 次）", True],
-                 ["Claude API · m1 · 暂时不能用：没配 key", True], ["Claude API · m1", False]]
+      const store = () => { const m = {}; return { m, getItem: (k) => m[k] ?? null, setItem: (k, v) => { m[k] = v; }, removeItem: (k) => { delete m[k]; } }; };
+      const tab = store(), device = store(), sent = [], calls = [];
+      const h = open("index.html", async (u, o = {}) => {
+        if (u === "/api/valuation") { sent.push(JSON.parse(o.body)); return reply({ detail: "停" }, 429); }
+        if (u.includes("/settings")) calls.push((o.method || "GET") + u.split("/settings")[1]);
+        return u.endsWith("/settings") ? reply({ online: true, locked: false, models: { anthropic: ["m1"], openai: ["o1"] } }) : reply({}, 404);
+      }, { sessionStorage: tab, localStorage: device });
+      await sleep(5);
+      const label = () => h.get("judgeNow").textContent, out_ = [label()];
+      h.get("ticker").value = "MSFT"; await h.get("valBtn").fire("click");
+      out_.push(sent.length, h.get("valStatus").textContent);
+      const save = async (key) => { h.get("judgeKey").value = key; await h.get("judgeForm").fire("submit"); await sleep(5); };
+      await save("bad key"); out_.push(h.get("judgeStatus").textContent);
+      await save(key); out_.push(label(), Object.keys(tab.m).length, Object.keys(device.m).length);
+      await h.get("valBtn").fire("click"); await sleep(5);
+      h.get("judgeRemember").checked = true; await save("");
+      out_.push(sent, Object.keys(tab.m).length, Object.keys(device.m).length, calls);
+      out(out_);""", key="k" * 30)
+    assert r[0] == "Claude API · m1（要填你自己的 key）"
+    assert r[1] == 0 and "先填你自己的 API key" in r[2] and "格式不对" in r[3]
+    assert r[4:7] == ["Claude API · m1", 1, 0]
+    assert r[7] == [{"ticker": "MSFT", "provider": "anthropic", "model": "m1", "api_key": "k" * 30}]
+    assert r[8:10] == [0, 1] and r[10] == ["GET"]           # 保存不经过服务器
 
 
 @pytest.mark.parametrize("cap,back", [(10, 1), (60, 3)])

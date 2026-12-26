@@ -80,7 +80,7 @@ sec-filing-downloader/
 │   │   └── zh_labels.py       # 分部 / 客户名的中文标签
 │   ├── services/              # SEC 取数和解析的功能，网页路由也在这里；手机接口复用它们
 │   │   ├── valuation_service.py   # 估值任务管道：/api/valuation 提交/轮询/下载，调判断层、跑 valuation/ 脚本
-│   │   ├── valuation_online.py    # 线上跑估值的限制：每日次数、和 PE 整表错开
+│   │   ├── valuation_online.py    # 线上跑估值：使用者自带 key、和 PE 整表错开
 │   │   ├── valuation_checks.py    # 判断层 config 的校验规则（纯函数）
 │   │   ├── valuation_prompt.py    # 判断层 prompt 的事实块和 PE 带元信息（纯函数）
 │   │   ├── valuation_adr.py       # ADR 比例和股数口径校准（纯函数）
@@ -267,7 +267,7 @@ Windows 上跑两个哨兵脚本前先设 `$env:PYTHONPATH = "."`、`$env:PYTHON
 
 ### `POST /api/valuation` → `{job_id}`
 
-`{"ticker": "NVDA"}` 提交估值任务（单并发，只能在运行服务的电脑上用；线上打开后见「部署到 droplet」）。同一只票正在跑时返回原来的
+`{"ticker": "NVDA"}` 提交估值任务（单并发，只能在运行服务的电脑上用；线上要多带 `provider`、`model`、`api_key`，见「部署到 droplet」）。同一只票正在跑时返回原来的
 `job_id`，带 `"resumed": true`；别的票在跑时返回 409。
 判断层默认走本机 Claude Code（`claude -p --model opus --safe-mode --tools ""`：不带个人配置和插件，
 不给任何工具；需先 `claude /login`；模型可用
@@ -391,7 +391,7 @@ powershell -ExecutionPolicy Bypass -File scripts\pe_rank_daily.ps1 -Unregister  
 
 ## 🌐 部署到 droplet
 
-线上跑财务图表 / Watchlist PE / 内部人交易 / 下载；估值报告默认关，要开见下面「线上开估值报告」。挂在 ibkr-portfolio 那套 Caddy 后面（同一个 docker 网络 + 同一个
+线上跑财务图表 / Watchlist PE / 内部人交易 / 下载；估值报告要使用者自带 API key，见下面「线上的估值报告」。挂在 ibkr-portfolio 那套 Caddy 后面（同一个 docker 网络 + 同一个
 basic auth），一台 1 vCPU / 1GB 的机器。
 
 ```bash
@@ -408,24 +408,20 @@ Caddyfile 加一个站点块（`reverse_proxy sec-downloader:8756`，basic_auth 
 
 | 变量 | 线上 | 为什么 |
 |---|---|---|
-| `SEC_DISABLE_VALUATION=1` | 不注册 `/api/valuation*`，首页按 `GET /api/features` 隐藏入口 | 开了要花 API 的钱，默认关 |
-| `SEC_VALUATION_ONLINE=1` | 估值只走 API、每天限次数、网页上不能改模型和 key | 没有 claude CLI；能进网站的人共用一把 key |
+| `SEC_VALUATION_ONLINE=1` | 估值用使用者自己的 API key | 没有 claude CLI；不花服务器主人的钱 |
+| `SEC_DISABLE_VALUATION` | 默认 0；写 1 不注册 `/api/valuation*`，首页按 `GET /api/features` 隐藏入口 | 太占内存时的开关 |
 | `SEC_MAX_FILES=10` | 下载上限 60 → 10 | zip 在内存里打 |
 | `TZ=Australia/Brisbane` | pe_rank 文件名日期 | 与本机一致 |
 
-**线上开估值报告**：在 `deploy/.env` 里加下面几行，再 `docker compose up -d`。
+**线上的估值报告**：每个人在首页「⚙️ 设置」里填自己的 Claude 或 OpenAI API key，费用记在他自己的账户上。
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `SEC_DISABLE_VALUATION=0` | 1 | 打开 |
-| `VALUATION_PROVIDER` | `anthropic` | 或 `openai` |
-| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | — | 选中那一家的 key。两把都和财报速看共用：没设 `LLM_PROVIDER` 时它先用 Anthropic，所以加 key 之前先把 `LLM_PROVIDER` 写明；花费和月上限也算在一起 |
-| `VALUATION_API_MODEL` | `claude-opus-5-6` / `gpt-6.2-sol` | 模型名 |
-| `VALUATION_DAILY_LIMIT` | 5 | 每天最多几次，0 = 暂停。问模型之前就失败的不算；一次估值可能问模型不止一次（格式不对重试、红旗复审） |
-
-谁能用由 Caddy 的登录管，所以站点的 basic_auth 不能去掉；模型后台另设一个月度上限。token 用量记在 `jobs` 卷的
-`judge_usage.jsonl`。估值和 PE 整表共用一把锁，不会同时跑：定时任务等估值跑完，整表在跑时网页点估值会提示稍后再试。手机加票时的现算
-PE 也和估值错开：估值在跑就排队等，现算在跑就提示稍后再估。同一只票当天跑过的，再点一次直接给那一份，不花次数；要新的点「重新跑」。
+- key 存在使用者自己的浏览器里（默认关掉标签页就没了，勾「在这台设备上记住」才长期留着），跑估值和「测试」时随请求发给服务器；
+  服务器只在那次任务的内存里留着，不写盘、不写日志。`deploy/.env` 里的 key 是财报速看用的，估值从不拿来用
+- 谁能打开网页由 Caddy 的登录管，所以站点的 basic_auth 不能去掉
+- 同一时间只跑一个，和 PE 整表共用一把锁：定时任务等估值跑完，整表在跑时点估值会提示稍后再试。手机加票时的现算 PE
+  也和估值错开
+- 同一个人（同一把 key、同一个模型）当天跑过的票，再点一次直接给那一份；要新的点「重新跑」
+- 太占内存时在 `deploy/.env` 写 `SEC_DISABLE_VALUATION=1`，再 `docker compose up -d`，入口就整个隐藏
 
 几个坑：
 
