@@ -77,8 +77,13 @@ def fetch_consensus(ticker, tk=None):
     for per, name in (("0y", "fy1"), ("+1y", "fy2")):
         if per in ee.index:
             r = ee.loc[per]
-            out[name] = {"avg": float(r["avg"]), "low": float(r["low"]),
-                         "high": float(r["high"]), "n": int(r["numberOfAnalysts"])}
+            avg, n = float(r["avg"]), r["numberOfAnalysts"]
+            if avg != avg:              # 这一年没有分析师覆盖，整行是 NaN：跳过，别连累另一年
+                continue
+            out[name] = {"avg": avg, "low": float(r["low"]), "high": float(r["high"]),
+                         "n": int(n) if n == n else 0}
+    if not out:
+        raise SystemExit(f"{ticker} 取不到 yfinance 一致预期（本财年、下财年都没有分析师覆盖）")
     return out, trend, px
 
 

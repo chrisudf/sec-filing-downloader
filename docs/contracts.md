@@ -117,15 +117,20 @@ basic auth 后面，和 IBKR 面板同一层。
 | `reports/pe_rank/pe_rank_extra_YYYY-MM-DD.json` | 同上，手机用户加的票（最多 80 只） | 手机接口 |
 | `reports/pe_rank/pe_rank_ondemand.json` | `pe_rank.py --ondemand`（手机加票时现算） | 手机接口，排在主表和 extra 之后 |
 | `reports/pe_rank/pe_rank_*-manual.*` | `pe_rank.py --tickers` 的部分表 | 没人读，也不覆盖当天整表 |
+| `reports/pe_rank/etf_pe.json` | `valuation/etf_pe.py`（主表写完之后跑） | 网页和手机接口：盖住主表里 SPY/QQQ 的占位行 |
+| `reports/pe_rank/.pe_rank.lock` | `pe_rank.py` 跑整表时锁住，内容为空 | `pe_rank.py` 自己：同一时间只跑一份整表 |
 | `reports/f13/latest.json` | `python -m app.mobile.f13`（每日定时） | `/api/m/13f/{ticker}` |
 | `jobs/mobile/`（账号库、`feed-history/`） | 服务本身 | 服务本身；`python -m app.mobile.store backup` 每日备份 |
 | `jobs/earnings/` | 财报速看的轮询 | 同上 |
 
 PE 表（前三个文件）里一行除了读数，还可能有这几个键：`skip`（没有读数，值是原因）、`nodata`（SEC 本来就没有
-这只票的数，不用重试）、`carried` + `asof`（最近一次没取到，这一行是 `asof` 那天算的，`carried` 是原因）。
+这只票的数，不用重试）、`carried` + `asof`（最近一次没取到，这一行是 `asof` 那天算的，`carried` 是原因；
+SPY/QQQ 的合成比主表旧时，读的时候也会补上这两个键）。
 `gaap`、`op`、`ps` 三组读数里：`fresh` 为假 = 停在 `date` 那天，不是现在的数；`loss_end` = 最近四季（截至那天）
 合计亏损，这时 `pe` 和分位都是空的，`date` 是上一次有 PE 的日子。
 一只个股都没取到时 `pe_rank.py` 不写新文件、退出码非 0，读的一方继续用上一份。
+另一份整表正在跑时它等前一份跑完（最多 30 分钟，等不到退出码非 0）；带 `--no-wait`（网页的刷新按钮）当场退出。
+`--ondemand` 和 `--tickers` 不等。
 
 定时任务的命令写在 README「部署到 droplet」一节。改上面的文件名或命令时，droplet 上的 crontab 要一起改。
 

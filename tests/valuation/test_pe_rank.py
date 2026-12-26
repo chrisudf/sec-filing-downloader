@@ -293,12 +293,34 @@ def test_payload_is_strict_json():
     assert back["skipped"] == "未纳入：QQQ（index）"          # 网页与 md 同一行文字
 
 
-def test_write_atomic_leaves_no_tmp(tmp_path):
+def test_write_atomic_leaves_no_tmp(tmp_path, monkeypatch):
     f = tmp_path / "pe_rank_2026-09-25.json"
     pr.write_atomic(f, '{"a": 1}')
     pr.write_atomic(f, '{"a": 2}')
     assert f.read_text(encoding="utf-8") == '{"a": 2}'
     assert [p.name for p in tmp_path.iterdir()] == [f.name]
+    # 两个进程同时写同一份：各写各的临时文件，后一个 replace 不会撞上「文件不在了」
+    seen, real = [], pr.os.replace
+    monkeypatch.setattr(pr.os, "replace", lambda a, b: seen.append(a.name) or real(a, b))
+    for pid in (11, 22):
+        monkeypatch.setattr(pr.os, "getpid", lambda pid=pid: pid)
+        pr.write_atomic(f, "{}")
+    assert len(set(seen)) == 2
+
+
+def test_default_watchlist_follows_scanner_dir(monkeypatch, tmp_path):
+    """手机接口从 SCANNER_DIR 找 scanner 仓库；PE 表认同一个变量，不用再单独配一遍路径。"""
+    import importlib.util
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, pr.__file__)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+    monkeypatch.setenv("SCANNER_DIR", str(tmp_path))
+    assert load("pe_rank_a").DEFAULT_WATCHLIST == tmp_path / "watchlist.toml"
+    monkeypatch.setenv("SCANNER_DIR", "")                   # compose 里留空 = 没设
+    assert load("pe_rank_b").DEFAULT_WATCHLIST == pr.ROOT.parent / "watchlist-scanner" / "watchlist.toml"
 
 
 # ---------------------------------------------------------------- gaap_onetime
@@ -721,6 +743,71 @@ def test_consensus_in_usd_passthrough_and_refusals():
     assert cons is None and "EUR" in why
     cons, _, why = pr.consensus_in_usd({"gaap": {"err": "x"}}, CONS_EUR, None, foreign=True)
     assert cons is None and "币种" in why
+    # 近几季都没对上 20-F，币种不知道：以前按美元处理，ASML 的下财年 PE 从 22.3 变 24.5，还没有说明
+    cons, _, why = pr.consensus_in_usd(_foreign_row(None, 0.9), CONS_EUR, None)
+    assert cons is None and "币种判定不了" in why
+
+
+# ---- 每股数的口径：和 Yahoo 对一下、折算过的说一句 ----
+
+def _basis_row(pe=20.0, ps=5.0, tpe=20.0, yps=5.0, **gaap):
+    return {"gaap": {"pe": pe, "fresh": True, **gaap}, "op": {"pe": 18.0, "fresh": True},
+            "ps": {"pe": ps, "fresh": True}, "yh": {"tpe": tpe, "ps": yps}}
+
+
+def test_mismatch_note_only_for_basis_sized_gaps():
+    note = pr.mismatch_note
+    assert note(_basis_row()) is None
+    assert note(_basis_row(pe=36.8)) is None                # 一次性项：实测最多差 1.84 倍
+    # ONC 没折换股比时：自算 746，Yahoo 57
+    s = note(_basis_row(pe=746.0, tpe=57.4, ps=103.4, yps=8.0))
+    assert "TTM PE 自算 746.0、Yahoo 57.4；P/S 自算 103.4、Yahoo 8.0" in s and "ADS" in s
+    assert note(_basis_row(pe=4.0)) and note(_basis_row(ps=1.0, yps=5.0))      # 反过来差也算
+    # 没有可比的：Yahoo 没给、亏损、读数停在旧的一天、本来就是 Yahoo 的数、取不到
+    for r in (_basis_row(pe=100.0, tpe=None), _basis_row(pe=None), _basis_row(pe=100.0, fresh=False),
+              _basis_row(pe=100.0, src="yahoo"), {**_basis_row(), "gaap": {"err": "x"}},
+              {"gaap": {"err": "x"}, "ps": {"err": "x"}}):
+        assert note(r) is None
+
+
+def test_basis_notes_name_the_adjusted_groups():
+    spin = {"date": "2026-06-29", "ratio": 1.2805}
+    row = _basis_row()
+    assert pr.basis_notes(row, 1, {}) == []
+    (s,) = pr.basis_notes(row, 1, {"gaap": spin, "op": None, "ps": spin})
+    assert s.startswith("2026-06-29 分拆过业务：TTM PE、P/S 里") and "÷1.28" in s
+    row["gaap"]["fresh"] = False                            # 已经标了 †，不再说折算的事
+    (s,) = pr.basis_notes(row, 1, {"gaap": spin, "ps": spin})
+    assert "TTM PE" not in s and "P/S" in s
+    assert pr.basis_notes(row, 13, {}) == ["1 ADS = 13 股普通股，每股盈利和营收已折成每 ADS"]
+    foreign = {"gaap": {"pe": 20.0, "src": "yahoo"}, "op": {"err": "x"}, "ps": {"err": "x"}}
+    assert pr.basis_notes(foreign, 13, {}) == []            # 用的是 Yahoo 每 ADR 的数，我们没折过
+
+
+# ---- 一致预期有一年是空的 ----
+
+def _estimates(monkeypatch, **cols):
+    import types
+
+    import pandas as pd
+    nan = float("nan")
+    base = {"avg": [nan, 13.0], "low": [nan, 12.0], "high": [nan, 14.0], "numberOfAnalysts": [nan, nan]}
+    tk = types.SimpleNamespace(earnings_estimate=pd.DataFrame({**base, **cols}, index=["0y", "+1y"]),
+                               eps_trend=None, fast_info={"lastPrice": 300.0})
+    monkeypatch.setitem(__import__("sys").modules, "yfinance", types.SimpleNamespace(Ticker=lambda t: tk))
+    from valuation.ref_table import fetch_consensus
+    return fetch_consensus("X", tk)
+
+
+def test_consensus_with_an_empty_year_keeps_the_other(monkeypatch):
+    cons, trend, px = _estimates(monkeypatch)
+    assert cons == {"fy2": {"avg": 13.0, "low": 12.0, "high": 14.0, "n": 0}} and px == 300.0
+    fw = pr.forward(px, cons, date(2026, 12, 31), date(2026, 12, 1))
+    assert fw["fy2_pe"] == pytest.approx(300 / 13) and "ntm_pe" not in fw and "growth" not in fw
+    assert pr._fwd_cells(fw)[0] == "—" and pr._fwd_cells(fw)[3] == "—"
+    nan = float("nan")
+    with pytest.raises(SystemExit, match="都没有分析师覆盖"):
+        _estimates(monkeypatch, avg=[nan, nan])
 
 
 # ---- 未来 12 个月 PE / EPS 增速 / 高成长提示 / 营业线合并 / P/S ----

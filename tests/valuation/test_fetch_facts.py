@@ -597,6 +597,27 @@ def test_build_facts_exposes_annual_form_and_fx_asof(monkeypatch):
     assert out["annual_form"] == "10-K" and out["fx_asof"] is None
 
 
+def test_balance_sheet_items_use_fill_tags_too(monkeypatch):
+    """归母权益优先，含少数股东的只补它没有的期。IBKR 差 4 倍；两个标签平级合并时逐期跳口径，
+    只看主标签又会让只报合并口径的公司整条没数。"""
+    import json
+    from pathlib import Path
+
+    from valuation import fetch_facts as ff
+    fix = Path(__file__).resolve().parents[1] / "fixtures" / "mcd_companyfacts_min.json"
+    par, whole = "StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+
+    def equity(**tags):
+        raw = json.loads(fix.read_text(encoding="utf-8"))
+        raw["facts"]["us-gaap"] |= {k: F(*v) for k, v in tags.items()}
+        monkeypatch.setattr(ff, "_companyfacts", lambda *a, **k: raw)
+        return ff.build_facts("X", "x@example.com", cik=1)["equity_instant"]
+    both = [(None, "2026-03-31", 2197, "2026-08-01"), (None, "2026-06-30", 2325, "2026-08-01")]
+    assert equity(**{par: [(None, "2026-03-31", 1735, "2026-05-01")], whole: both}) == {
+        "2026-03-31": 1735, "2026-06-30": 2325}
+    assert list(equity(**{whole: both}).values()) == [2197, 2325]
+
+
 def test_lease_halves_are_added_only_when_the_total_is_missing():
     """WMT：总额只在 10-K 标，10-Q 只标两半。"""
     from valuation.fetch_facts import _lease_halves

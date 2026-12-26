@@ -13,7 +13,7 @@
   2. 逐财年实现 PE（低/中/高）——用来核对某条带子是否真的框住了每一年
   3. --match 的逆向匹配——回答「这组 PE 带是按什么规则定出来的」
 
-五个会静默出错的地方，都已处理：
+七个会静默出错的地方，都已处理：
 - **防前视**：某交易日的 PE 用「当天已经公告的」TTM EPS，按 XBRL 的 filed 日切换，
   不是按报告期末。用期末会让 PE 带假性收窄（把还没公布的业绩提前算进去）。
 - **TTM EPS = TTM 净利 ÷ 四季平均稀释股数**：EPS 和加权平均股数都不可跨季加总
@@ -22,6 +22,10 @@
   后续财报把该期做比较期时才追溯重述——重述是**逐条**的，不是整段的）。按每条记录
   自己的最新 filed 日判定口径：filed 早于拆股生效日的记录必为拆前口径，逐条回补；
   否则 AAPL 4:1 / AMZN 20:1 这类会把拆股前整段 PE 算错一个数量级。
+- **分拆**：Yahoo 把公司分拆也记成「拆股」（HON 1.061、IBM 1.046），旧股价按它调低过，股数却没变。
+  分拆日之前各期的每股数按同一比例折算，见 split_parts / spin_factor。
+- **ADS**：有的公司按 10-Q 申报、在美国以 ADS 交易（ONC 1 ADS = 13 股），股价是每 ADS 的，申报的
+  股数是普通股，见 ads_ratio。
 - **股数量纲**：发行人 iXBRL 漏标 scale 时股数按「百万股」数字入库（MCD 2024 起
   732.3 而非 7.323 亿），逐期对 净利÷稀释EPS 校正，见 fix_share_scale。
 - **一次性畸变双侧剔除**：near-zero 地板只挡分母塌缩，挡不住分母膨胀——巨额一次性
@@ -35,7 +39,9 @@ import json
 import math
 import statistics
 import sys
+import time
 from datetime import date, timedelta
+from fractions import Fraction
 
 import httpx
 
@@ -90,10 +96,12 @@ REV_TAGS = ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
             "RegulatedAndUnregulatedOperatingRevenue",
             "Revenue", "RevenueFromContractsWithCustomers"]
 REV_NET = ["RevenuesNetOfInterestExpense"]      # 金融公司扣掉利息支出后的净收入，有它以它为准
-# TBV 组件 tag 与 fetch_facts.TAGS_FINANCIALS 一致（严格同源：engine 的
-# tbv = equity − goodwill − intangibles 用的正是这套 tag 的时点值）
-EQ_TAGS = ["StockholdersEquity",
-           "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]
+# TBV 组件 tag 与 fetch_facts 的 SPEC 一致（严格同源：engine 的
+# tbv = equity − goodwill − intangibles 用的正是这套 tag 的时点值）。
+# 含少数股东的权益只补没有归母权益的期：两个标签同一期都报，混着「取 filed 最新」会逐期跳口径
+# （VIRT 2026-06-30 归母 1,868M、合并 2,325M）
+EQ_TAGS = ["StockholdersEquity"]
+EQ_FILL = ["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]
 SHOUT_TAGS = ["CommonStockSharesOutstanding"]          # us-gaap 时点流通股
 SHOUT_DEI = ["EntityCommonStockSharesOutstanding"]     # dei 封面页兜底
 GW_TAGS = ["Goodwill"]
@@ -142,10 +150,17 @@ def _sec_json(url, headers, timeout, missing=None):
     return r.json()
 
 
+_CIK_TTL = 6 * 3600
+_cik_table: dict = {}       # {"at", "map"}：批量跑几十只票时 SEC 的代码表（约 1 MB）只下载一次
+
+
 def resolve_cik(ticker, headers):
     """代码 -> CIK。查不到抛 NoSecData，不抛 SystemExit：SystemExit 不是 Exception 的子类，
     批量跑时一只票查不到会让整个任务当场退出（docs/lessons/engineering.md 2026-12-25）。"""
-    m = _sec_json("https://www.sec.gov/files/company_tickers.json", headers, 60)
+    if not _cik_table or time.monotonic() - _cik_table["at"] > _CIK_TTL:
+        got = _sec_json("https://www.sec.gov/files/company_tickers.json", headers, 60)
+        _cik_table.update(at=time.monotonic(), map=got)
+    m = _cik_table["map"]
     names = {ticker, hyphenated(ticker)}
     for v in m.values():
         if v["ticker"].upper() in names:
@@ -376,6 +391,114 @@ def derive_q4_avg(quarterly, annual):
             quarterly[a_end] = {"val": q4, "filed": a["filed"],
                                 "first_filed": a["first_filed"]}
     return dict(sorted(quarterly.items()))
+
+
+def _simple_ratio(r, max_den=20):
+    """离 r 最近的简单分数（r 或 1/r 的分母不超过 max_den）：2、1/8、3/2、1.05。"""
+    big = float(Fraction(max(r, 1 / r)).limit_denominator(max_den))
+    return big if r >= 1 else 1 / big
+
+
+def _is_simple(r, max_den=20):
+    return abs(_simple_ratio(r, max_den) / r - 1) < 1e-4
+
+
+def _share_history(facts):
+    """{(标签, 起, 止): [(申报日, 加权股数), ...]}：同一期历次申报的股数，按申报日排。"""
+    seen: dict = {}
+    for tag in (SH_TAGS[0], "WeightedAverageNumberOfSharesOutstandingBasic", *SH_TAGS[1:]):
+        for r in ((facts.get(tag) or {}).get("units") or {}).get("shares", []):
+            if r.get("start") and r.get("filed") and r["val"] > 0 and not is_proxy(r.get("form") or ""):
+                seen.setdefault((tag, r["start"], r["end"]), []).append((r["filed"], float(r["val"])))
+    return {k: sorted(v) for k, v in seen.items()}
+
+
+def _shares_restated(history, lo, day, hi):
+    """day 这天前后各报过一次的同一期，加权股数变成了几倍（中位）；没有前后两次可比 -> None。
+    lo / hi 是前后两次股数口径变动的日子，不跨过它们比。day 前 4 天内申报的不用：可能已经按新股数重述
+    （见 normalize_splits）。"""
+    cut = (date.fromisoformat(day) - timedelta(days=4)).isoformat()
+    out = []
+    for rows in history.values():
+        old, new = [x for x in rows if lo <= x[0] < cut], [x for x in rows if day <= x[0] < hi]
+        if old and new:
+            out.append(new[0][1] / old[-1][1])
+    return statistics.median(out) if out else None
+
+
+def split_parts(facts, splits, ads=1.0):
+    """Yahoo 的拆股表 -> (真拆股 {日期: 股数变成几倍}, 分拆 [(日期 ISO, 旧股价被除以几)], 说明)。纯函数。
+
+    Yahoo 把分拆也记成拆股：HON 2025-10-30 是 1.061、WDC 2025-02-24 是 1.323，旧收盘价都除过它，公司的
+    股数一股没变。当成拆股去乘股数，分拆后重报过的期不乘、没重报的乘，两种口径混在一起。
+    靠 SEC 的股数分辨：同一期在这天前后各报过一次，变了几倍就是真拆股那部分，剩下的是分拆。同一天又
+    分拆又合股的能拆开：DD 2019-06-03 的 0.4725 = 三合一 × 1.4175。没有前后两次可比时看比例本身：
+    2、1/8、1.05 这样的简单分数是拆股，1.061 不是。
+    比例是简单分数、股数却没变：ADS 换股比改了（ads ≠ 1，或者比例是整倍数），按现在的换股比算就行，
+    两边都不记。"""
+    true, spins, notes, base = {}, [], [], ""
+    days, history = sorted(splits), _share_history(facts)
+    first = min((end for _, _, end in history), default="")
+    for i, day in enumerate(days):
+        r, iso = splits[day], day.isoformat()
+        hi = days[i + 1].isoformat() if i + 1 < len(days) else "9999"
+        s, plain = _shares_restated(history, base, iso, hi), _is_simple(r)
+        if s is None:
+            s = r if plain else 1.0
+        elif abs(s / r - 1) <= 0.03 and abs(math.log(s / r)) <= abs(math.log(s)):
+            s = r
+        elif abs(s - 1) <= 0.02:
+            s = 1.0
+        else:
+            near = _simple_ratio(s)
+            s = near if abs(near / s - 1) <= 0.02 else r if plain else 1.0
+        if s != 1:
+            true[day] = s
+            base = iso
+        rest = r / s
+        if abs(rest - 1) < 1e-6 or iso <= first:        # 早于第一期财报的分拆，谁也影响不到
+            continue
+        if s == 1 and (plain and ads != 1 or _is_simple(r, 1)):
+            notes.append(f"{iso} {r:g}:1 — 申报的股数没变，应该是 ADS 换股比改了，不换算")
+            continue
+        spins.append((iso, rest))
+        notes.append(f"{iso} 疑似分拆（Yahoo 记成 {r:g}:1 拆股，股数"
+                     + ("没变" if s == 1 else f"只变成 {s:g} 倍") + f"）— 之前各期的每股数除以 {rest:.4g}，"
+                     "和 Yahoo 调低过的旧股价同口径")
+    return true, spins, notes
+
+
+def spin_factor(end, row, spins, breaks=(), span=91):
+    """这一期的利润（或净资产）要除以几，才和 Yahoo 调低过的旧股价同口径。纯函数。
+
+    分拆日之前的期还含分出去的业务，除以分拆比例；分拆当季只含了一部分，按分拆前的天数折算
+    （HON 2026-06-29 分拆，6 月季几乎整季都含）。span = 这一期多少天，时点数是 0。
+    营收和营业利润在分拆后按剥离重述过的（那一行的申报日不早于换口径那天）已经不含了，不除；净利连终止
+    经营一起报，从不重述，一律除。"""
+    f = 1.0
+    for day, r in spins:
+        if any(day <= b["filed"] <= row["filed"] for b in breaks):
+            continue
+        before = (date.fromisoformat(day) - date.fromisoformat(end)).days + span    # 分拆前有几天
+        f *= 1 + (r - 1) * (min(1.0, max(0.0, before / span)) if span else before > 0)
+    return f
+
+
+# 1 ADS = N 股普通股：按 10-Q 申报、在美国以 ADS 交易的公司。20-F 的公司不走这里（foreign_band.ADR_RATIO）。
+# 封面上有这个字段，但不是每份都标（ONC 只有 2018-08 那一次），所以常见的先写在这里
+ADS_RATIO = {"ONC": 13, "ZLAB": 10}
+ADS_COVER_DAYS = 730    # 封面上的换股比只认这么多天内申报的：改成直接挂普通股以后，新的封面不会再写它
+
+
+def ads_ratio(ticker, dei=None):
+    """1 份在美国交易的 ADS 等于几股申报口径的普通股；直接挂普通股的公司是 1。纯函数。"""
+    known = ADS_RATIO.get(ticker.upper())
+    if known:
+        return known
+    since = (date.today() - timedelta(days=ADS_COVER_DAYS)).isoformat()
+    rows = [r for u in ((dei or {}).get("EntityListingDepositoryReceiptRatio") or {})
+            .get("units", {}).values() for r in u if r.get("val") and (r.get("filed") or "") >= since]
+    return float(max(rows, key=lambda r: r.get("filed") or "")["val"]) if rows else 1.0
 
 
 def normalize_splits(shares, splits):
@@ -760,7 +883,7 @@ def _window_verdict(items, anom_k, omap, covered, op=None, trace=None, ni_all=No
 
 
 def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None, op_q=None, rev_q=None,
-                  breaks=(), era_q=()):
+                  breaks=(), era_q=(), spins=()):
     """滚动四季 TTM EPS，附「最早可知日」= 四个季度里最晚的 filed 日。
 
     附一次性畸变标记（anomalous）：单季净利偏离同窗中位季 > ANOM_K 倍即整窗标记。
@@ -777,6 +900,8 @@ def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None, op_q=None,
     breaks/era_q（营收换口径的分界和 rows_by_era 的结果）给了时，四季从同一段口径里取，
     最早凑齐的那段优先；哪段都凑不齐、混着算又差 5% 以上的窗口不出（HON 2026-10 剥离后，
     近四季三旧一新，每股营收会高出六成）。
+    spins（split_parts 的分拆）：分拆日之前的季度，利润除以 spin_factor，折成留下来的那部分业务的。
+    除在每季的分子上，不乘在股数上：四季的股数是取平均的，横跨分拆日的窗口会差几个百分点。
     """
     pts, qs = [], sorted(ni_q.items())
     if anom_k and omap is None:
@@ -813,10 +938,10 @@ def build_ttm_eps(ni_q, sh_q, anom_k=ANOM_K, omap=None, covered=None, op_q=None,
                 omap or {}, covered or set(), op=op_q, trace=trace, ni_all=ni_q, rev=rev_q)
         else:
             anomalous, anom_q, seasonal_q = False, None, None
-        pts.append({"period_end": window[-1][0], "known_from": known,
-                    "ttm_ni": sum(v["val"] for _, v in window),
-                    "avg_diluted_shares": avg_sh,
-                    "ttm_eps": sum(v["val"] for _, v in window) / avg_sh,
+        cut = [spin_factor(k, v, spins, breaks) for k, v in window]
+        ttm = sum(v["val"] / c for c, (_, v) in zip(cut, window))
+        pts.append({"period_end": window[-1][0], "known_from": known, "spun": any(c != 1 for c in cut),
+                    "ttm_ni": ttm, "avg_diluted_shares": avg_sh, "ttm_eps": ttm / avg_sh,
                     "anomalous": anomalous,
                     "anom_q": anom_q if anomalous else None,
                     # 被剔窗口不再列为"季节性保留"——seasonal_windows 的语义是
@@ -993,7 +1118,9 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
         inputs = load_inputs(ticker, email, years)
     elif inputs.get("years", years) < years:
         raise RuntimeError("inputs 的价格窗口比请求的 years 短，请重新 load_inputs")
-    facts, hist, splits = inputs["facts"], inputs["hist"], inputs["splits"]
+    facts, hist = inputs["facts"], inputs["hist"]
+    ads = ads_ratio(ticker, inputs.get("dei"))
+    splits, spins, spin_notes = split_parts(facts, inputs["splits"], ads)
     cik = inputs["cik"]
     NUM_TAGS, P, NUM_WORD = {"eps": (NI_TAGS + NI_FILL, "pe", "净利"),
                              "rps": (REV_TAGS, "ps", "营收"),
@@ -1052,7 +1179,12 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
         split_notes.append(f"股数兜底: {imp_q} 个季度 + {imp_a} 个财年由 净利÷稀释EPS 反推"
                            "（股数 XBRL 仅按股份类别维度申报，companyfacts 无合并口径；"
                            "EPS 舍入误差 ~0.2-1.6%）")
+    split_notes += spin_notes
     sh_q = derive_q4_avg(sh_q, sh_a)
+    if ads != 1:
+        for v in (*sh_q.values(), *sh_a.values()):
+            v["val"] /= ads
+        split_notes.append(f"1 ADS = {ads:g} 股普通股：股价是每 ADS 的，每股数已折成每 ADS")
     if len(sh_q) < 4:
         raise RuntimeError(insufficient_q_msg(
             ticker, f"{NUM_WORD} {len(ni_q)} 期/股数 {len(sh_q)} 期",
@@ -1101,7 +1233,7 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
     _br = rev_br if metric != "eps" else []
     pts = build_ttm_eps(ni_q, sh_q, anom_k=(ANOM_K if ANOM_ON else None),
                         omap=_omap, covered=_cov, op_q=_op_q, rev_q=_rev_q,
-                        breaks=_br, era_q=rows_by_era(facts, metric, _br))
+                        breaks=_br, era_q=rows_by_era(facts, metric, _br), spins=spins)
     if not pts:
         raise RuntimeError(f"{ticker} 无法构造连续四季 TTM EPS")
 
@@ -1109,8 +1241,8 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
     # 这是**刻意**用后见之明——它不是交易信号，而是在回答「这只票在某财年里，
     # 按该财年真实 EPS 算，实际交易在什么倍数区间」。要复刻「财年交易区间」这类
     # 预测，需要的历史分布正是它；用滚动 TTM 口径去比会系统性差一个增长率。
-    eps_fy = {e: ni_a[e]["val"] / sh_a[e]["val"] for e in ni_a
-              if e in sh_a and sh_a[e]["val"] > 0 and ni_a[e]["val"] > 0}
+    eps_fy = {e: ni_a[e]["val"] / spin_factor(e, ni_a[e], spins, _br, 365) / sh_a[e]["val"]
+              for e in ni_a if e in sh_a and sh_a[e]["val"] > 0 and ni_a[e]["val"] > 0}
     fy_ends = sorted(ni_a)
     # 亏损年 PE 无意义，整年从分布里剔除——不说出来的话会被当成"数据缺了一段"
     dropped = [e for e in fy_ends if e not in eps_fy and e >= str(date.today().year - years)]
@@ -1233,9 +1365,11 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
     # engine.pe_band_check 正是用 min/max 判"该票从未出现过的倍数"，被污染就失效。
     # 规则：剔除 EPS < 窗口内 EPS 中位数 25% 的交易日（此时 PE 已是中位倍数的 4 倍
     # 以上，纯由分母塌缩造成）。forward 口径按亏损财年整年剔除是同一思路的离散版。
+    # P/S 不剔：营收只会慢慢变大，低于中位 25% 的是高成长公司的早年，不是塌缩。剔了 10 年分位会变样，
+    # 页面上又看不出来（TSLA 曾少 97 天）
     EPS_KEY = {f"{P}_forward": "fy_eps", f"{P}_trailing": "ttm_eps",
                f"{P}_ntm": "ntm_eps"}[key]
-    eps_all = sorted(s[EPS_KEY] for s in series if s.get(EPS_KEY))
+    eps_all = sorted(s[EPS_KEY] for s in series if s.get(EPS_KEY)) if metric != "rps" else []
     near_zero = []
     if eps_all:
         floor = 0.25 * pctile(eps_all, 50)
@@ -1362,10 +1496,60 @@ def compute_band(ticker, email, years=5, basis="forward", include_series=False,
         # 「现在是亏损」和「停在哪天」。数据断档（> STALE_DAYS）时是 None
         out["latest_window"] = ({k: now_pt[k] for k in ("period_end", "known_from", "ttm_eps")}
                                 if now_pt else None)
+        # 最新窗口里有按分拆比例折算过的季度：是估计值，表上要说一句
+        out["spin_in_ttm"] = ({"date": spins[-1][0], "ratio": spins[-1][1]}
+                              if now_pt and now_pt.get("spun") else None)
     if include_series:
         out["series"] = series
     out["_sorted"] = sv
     return out
+
+
+COVER_LAG, COVER_BACK = 75, 100     # 封面股数的日期：季末之后 75 天内，或者往前 100 天内
+COVER_JUMP = 0.05
+
+
+SHARES_NEAR = 550       # 天
+
+
+def _drop_misscaled(*pools):
+    """原地删掉量级标错的股数：和前后 SHARES_NEAR 天里各来源股数的中位差 100 倍以上的。
+    HBAN 2015-03 封面写成 8,090 亿股（实际 8 亿），CRM 有一期封面是 134 股。-> 删掉的 [(期, 值)]。"""
+    pts = [(date.fromisoformat(k).toordinal(), v["val"]) for rows in pools for k, v in rows.items() if v["val"] > 0]
+    out = []
+    for rows in pools:
+        for k in list(rows):
+            n, x = date.fromisoformat(k).toordinal(), rows[k]["val"]
+            mid = statistics.median_low(v for d, v in pts if abs(d - n) <= SHARES_NEAR) if x > 0 else 0
+            if x <= 0 or not 0.01 < x / mid < 100:
+                out.append((k, x))
+                del rows[k]
+    return sorted(out)
+
+
+def _shares_for(e, spot, cover, avg):
+    """季末 e 配哪个股数 -> (行, 哪一种) 或 (None, None)。纯函数。
+
+    先用资产负债表上同一天的流通股（spot）。没有就用财报封面的（cover，日期在季末之后几周）：和权益出自同一
+    份申报，取季末之后最早的一条；后面没有才往前找。封面可能已经含季末之后才发的股：和上一季的封面差
+    COVER_JUMP 以上、而当季加权股数（avg）和上一季几乎一样时，变动在季末之后，用上一季的（"late"）。
+    都没有才用加权稀释股数（"avg"）。"""
+    if e in spot:
+        return spot[e], "spot"
+    day = date.fromisoformat(e)
+    gap = {k: (date.fromisoformat(k) - day).days for k in cover}
+    after = min((k for k, n in gap.items() if 0 < n <= COVER_LAG), default=None)
+    before = max((k for k, n in gap.items() if -COVER_BACK <= n <= 0), default=None)
+    if after and before:
+        a, b, w = cover[after]["val"], cover[before]["val"], (avg.get(e) or {}).get("val")
+        if w and abs(a / b - 1) > COVER_JUMP and abs(w / b - 1) <= 0.02:
+            return cover[before], "late"
+    if after or before:
+        return cover[after or before], "cover"
+    old = max((k for k in spot if 0 < (day - date.fromisoformat(k)).days <= COVER_BACK), default=None)
+    if old:
+        return spot[old], "spot"
+    return (avg[e], "avg") if e in avg and avg[e]["val"] > 0 else (None, None)
 
 
 def compute_ptbv_band(ticker, email, years=5, inputs=None):
@@ -1375,7 +1559,7 @@ def compute_ptbv_band(ticker, email, years=5, inputs=None):
     供 engine 金融股分支的带检查与判断层 P/TBV 锚注入。只有 trailing 口径——
     TBV 是存量不是流量，"已实现 NTM"对它没有 PE/PS 那样的意义；银行估值惯例
     也是当前 P/TBV vs 自身历史。时点科目免 TTM 加总与 Q4 推导，比 PE 带简单：
-    每股 TBV = (权益 − 商誉 − 无形)/加权稀释股数（与 engine.tbv_ps 同构），
+    每股 TBV = (权益 − 商誉 − 无形)/时点流通股（与 engine.tbv_ps 同构，股数怎么配见 _shares_for），
     可知日 = 各组件 first_filed 最大值。近零/负权益期照 near-zero 惯例剔除留痕。
     """
     ticker = ticker.upper()
@@ -1383,36 +1567,35 @@ def compute_ptbv_band(ticker, email, years=5, inputs=None):
         inputs = load_inputs(ticker, email, years)
     elif inputs.get("years", years) < years:
         raise RuntimeError("inputs 的价格窗口比请求的 years 短，请重新 load_inputs")
-    facts, hist, splits = inputs["facts"], inputs["hist"], inputs["splits"]
+    facts, hist = inputs["facts"], inputs["hist"]
+    ads = ads_ratio(ticker, inputs.get("dei"))
+    splits, spins, spin_notes = split_parts(facts, inputs["splits"], ads)
 
-    eq = pick(facts, EQ_TAGS, "instant", {"USD"})
+    eq = {**pick(facts, EQ_FILL, "instant", {"USD"}), **pick(facts, EQ_TAGS, "instant", {"USD"})}
     gw = pick(facts, GW_TAGS, "instant", {"USD"})
     it = pick(facts, IT_TAGS, "instant", {"USD"})
-    # 分母 = **时点流通股**（us-gaap CommonStockSharesOutstanding，dei 封面页兜底）：
-    # TBV 是时点存量，除以当季加权平均是拿流量均值配存量——增发季（SOFI 型
-    # 一次性摊薄）加权数≈新股数的一半，每股 TBV 会被高估近一倍，带子整段失真。
-    # 时点股数同样按逐条 filed 规则做拆股归一。加权稀释只作最后兜底并留痕
-    #（engine 当前点 tbv_ps 用最新加权稀释是既有口径，差异在无增发季可忽略）。
-    sho = pick(facts, SHOUT_TAGS, "instant", {"shares"})
-    if len(sho) < 4 and inputs.get("dei"):
-        sho = pick(inputs["dei"], SHOUT_DEI, "instant", {"shares"})
-    shares_basis = "instant"
-    if len(sho) >= 4:
-        split_notes = normalize_splits(sho, splits)
-        sh_items = sorted(sho.items())
-    else:
-        shares_basis = "weighted_avg_fallback"
-        sh_a = pick(facts, SH_TAGS, "annual", {"shares"})
-        sh_q = pick(facts, SH_TAGS, "quarterly", {"shares"})
-        split_notes = normalize_splits(sh_q, splits)
-        normalize_splits(sh_a, splits)
-        sho = derive_q4_avg(sh_q, sh_a)
-        sh_items = sorted(sho.items())
-        split_notes.append("⚠ 无时点流通股 XBRL，分母退回加权稀释股数——增发季的"
-                           "每股 TBV 会被高估，带子仅供参考")
-    if len(eq) < 4 or len(sho) < 4:
-        raise RuntimeError(f"{ticker} XBRL 不足（权益 {len(eq)} 期/股数 {len(sho)} 期），"
-                           "P/TBV 带需要季度级时点序列")
+    # 分母 = **时点流通股**：TBV 是时点存量，除以当季加权平均是拿流量均值配存量——增发季（SOFI 型
+    # 一次性摊薄）加权数≈新股数的一半，每股 TBV 会被高估近一倍，带子整段失真。逐季各配各的
+    # （_shares_for）：JPM 的 us-gaap 时点股数只有年末有，整条带子只用它的话二、三季度全丢。
+    # 三种股数都按逐条 filed 规则做拆股归一；加权稀释只作最后兜底并留痕
+    spot, cover = ({k: v for k, v in pick(src, tags, "instant", {"shares"}).items() if v["val"] > 0}
+                   for src, tags in ((facts, SHOUT_TAGS), (inputs.get("dei") or {}, SHOUT_DEI)))
+    w_a, w_q = (pick(facts, SH_TAGS, kind, {"shares"}) for kind in ("annual", "quarterly"))
+    # 整段都按千股、百万股填的：和 compute_band 一样，先用同期 净利÷稀释EPS 校正
+    ni_a, ni_q, _ = net_income_rows(facts)
+    for rows, ni, kind in ((w_a, ni_a, "annual"), (w_q, ni_q, "quarterly")):
+        fix_share_scale(rows, ni, pick(facts, EPS_TAGS, kind, {"USD/shares"}))
+    split_notes = normalize_splits(cover or spot or w_q, splits)
+    for rows in ((spot, w_q, w_a) if cover else (w_q, w_a) if spot else (w_a,)):
+        normalize_splits(rows, splits)
+    avg = derive_q4_avg(w_q, w_a)
+    bad = _drop_misscaled(spot, cover, avg)
+    if bad:
+        split_notes.append(f"股数量纲: {len(bad)} 期和前后各期差 100 倍以上，不用（"
+                           + "、".join(f"{k} {x:.3g} 股" for k, x in bad[-3:]) + "）")
+    if len(eq) < 4 or len(spot) + len(cover) + len(avg) < 4:
+        raise RuntimeError(f"{ticker} XBRL 不足（权益 {len(eq)} 期/股数 "
+                           f"{max(len(spot), len(cover), len(avg))} 期），P/TBV 带需要季度级时点序列")
 
     # 商誉/无形 carry-forward：银行的余额表科目通常每季都报，但个别标的只在 10-K
     # 报无形——缺季按 0 处理会让 TBV 逐季跳台阶，且与 engine「取最新时点值」的
@@ -1429,25 +1612,38 @@ def compute_ptbv_band(ticker, email, years=5, inputs=None):
                 break
         return prev or {"val": 0.0, "first_filed": ""}
 
-    pts = []
+    pts, by_avg, late = [], [], []
     for e, v in sorted(eq.items()):
         gwv = _carry(_gw_items, e)
         itv = _carry(_it_items, e)
         tbv = v["val"] - gwv["val"] - itv["val"]
-        # 股数配对：期末精确匹配优先，否则取期末前 100 天内最近一期时点值
-        s_ = sho.get(e)
+        s_, how = _shares_for(e, spot, cover, avg)
         if s_ is None:
-            cand = [x for k, x in sh_items
-                    if 0 <= (date.fromisoformat(e) - date.fromisoformat(k)).days <= 100]
-            s_ = cand[-1] if cand else None
-        if not s_ or s_["val"] <= 0:
             continue
+        if how == "avg":
+            by_avg.append(e)
+        elif how == "late":
+            late.append(e)
         known = max(x for x in (v["first_filed"], gwv.get("first_filed") or "",
                                 itv.get("first_filed") or "", s_["first_filed"]) if x)
-        pts.append({"period_end": e, "known_from": known, "tbv_ps": tbv / s_["val"]})
+        pts.append({"period_end": e, "known_from": known,
+                    "tbv_ps": tbv / spin_factor(e, v, spins, span=0) / (s_["val"] / ads)})
     pts.sort(key=lambda p: p["known_from"])
     if not pts:
         raise RuntimeError(f"{ticker} 无法构造每股 TBV 序列")
+    split_notes += spin_notes
+    if ads != 1:
+        split_notes.append(f"1 ADS = {ads:g} 股普通股：每股 TBV 已折成每 ADS")
+    # 只说窗口里的那几期：更早的没有股数也影响不到带子
+    used = [p["period_end"] for p in pts if p["period_end"] >= years_ago(years).isoformat()]
+    by_avg, late = ([e for e in es if used and e >= used[0]] for es in (by_avg, late))
+    shares_basis = "weighted_avg_fallback" if len(by_avg) * 2 > len(used) else "instant"
+    if by_avg:
+        split_notes.append(f"⚠ {len(by_avg)} 期没有时点流通股 XBRL（{by_avg[0]}~{by_avg[-1]}），分母退回加权"
+                           "稀释股数——增发季的每股 TBV 会被高估，带子仅供参考")
+    if late:
+        split_notes.append(f"⚠ {'、'.join(late[-3:])} 封面股数比上一季多了或少了 5% 以上，而当季加权股数"
+                           "和上一季一样：变动发生在季末之后，仍用上一季的封面股数")
 
     start = years_ago(years).isoformat()
     knowns = [p["known_from"] for p in pts]

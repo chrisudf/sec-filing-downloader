@@ -2,13 +2,13 @@
 """Watchlist PE 分位表服务：读 valuation/pe_rank.py 的最近一份结果 + 后台刷新。
 
 GET  /api/pe_rank           -> 最近一份 reports/pe_rank/pe_rank_YYYY-MM-DD.json（没有则 404）
-GET  /api/pe_rank/status    -> {status: idle|running|done|failed, done, total, current, error}
+GET  /api/pe_rank/status    -> {status: idle|running|done|failed, done, total, current, error, note}
 POST /api/pe_rank/refresh   -> 起一次后台重跑（同一时间只允许一次），返回任务状态
 
 重跑走子进程（与估值管道 _run 同一做法）：yfinance/httpx 的阻塞调用不进服务进程，
-进度从 stderr 的「[i/n] TICKER」行解析（格式定义在 pe_rank.main）。全表约 5 分钟。
-结果文件由 pe_rank 原子写入，所以网页刷新与每周定时任务撞车也读不到半截文件；
-页面只读文件、不读这里的内存状态，服务重启不丢结果。
+进度从 stderr 的「[i/n] TICKER」行解析（格式定义在 pe_rank.run_table）。全表约 5 分钟。
+结果文件由 pe_rank 原子写入，读不到半截文件；定时任务正在跑时，刷新当场失败并说明原因
+（pe_rank.one_at_a_time）。页面只读文件、不读这里的内存状态，服务重启不丢结果。
 """
 from __future__ import annotations
 
@@ -28,7 +28,10 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "reports" / "pe_rank"
 SCRIPT = ROOT / "valuation" / "pe_rank.py"
 PY = sys.executable
+# 网页只看票单这张表：手机用户自己加的票留给每天的定时任务算
+CMD = [PY, str(SCRIPT), "--no-extras", "--no-wait"]
 TIMEOUT = 30 * 60   # 全表实测约 5 分钟；SEC/yfinance 慢时留足余量
+MAX_LINE = 1 << 20  # stderr 单行的上限：yfinance 会把出错的响应整段打在一行里，默认的 64 KB 会让读取抛错
 PROGRESS = re.compile(r"^\[(\d+)/(\d+)\] (\S+)")
 RESULT = re.compile(r"^pe_rank_\d{4}-\d{2}-\d{2}\.json$")
 
@@ -57,8 +60,9 @@ def latest_file(out_dir: Path | None = None) -> Path | None:
 
 async def _refresh(state: dict, cmd: list[str] | None = None,
                    timeout: float = TIMEOUT) -> None:
-    cmd = cmd or [PY, str(SCRIPT)]
+    cmd = cmd or CMD
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    began = time.time()
     tail: list[str] = []
     proc = None
 
@@ -75,11 +79,17 @@ async def _refresh(state: dict, cmd: list[str] | None = None,
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, cwd=str(ROOT), env=env,
+            *cmd, cwd=str(ROOT), env=env, limit=MAX_LINE,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         await asyncio.wait_for(pump(), timeout)
     except asyncio.TimeoutError:
-        state.update(status="failed", error=f"超时（{timeout / 60:.0f} 分钟）")
+        # 主表先写完，SPY/QQQ 的成分股合成排在最后：拖到超时的多半是它，个股那些行已经是新的
+        f = latest_file()
+        if f is not None and f.stat().st_mtime >= began:
+            state.update(status="done", done=state.get("total"), current=None, finished=time.time(),
+                         note="个股已更新；SPY/QQQ 的成分股合成没跑完，还是上一次的")
+        else:
+            state.update(status="failed", error=f"超时（{timeout / 60:.0f} 分钟）")
         return
     except Exception as e:  # noqa: BLE001 —— 任何失败都要报给前端
         state.update(status="failed", error=f"{type(e).__name__}: {e}")
@@ -118,7 +128,9 @@ def etf_doc(out_dir: Path | None = None) -> dict | None:
 
 
 def etf_overlay(table, doc, add_missing=False):
-    sys.path.insert(0, str(ROOT / "valuation"))
+    p = str(ROOT / "valuation")
+    if p not in sys.path:       # 每次读表都会走到这里：重复插会让 sys.path 越来越长
+        sys.path.insert(0, p)
     import etf_pe
     return etf_pe.overlay(table, doc, add_missing)
 

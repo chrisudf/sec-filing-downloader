@@ -34,12 +34,16 @@ XCHECK_TOL = 0.05     # Yahoo 年度 4 季之和 vs 20-F 折算，汇率用年�
 STMT_TOL_LOCAL = 0.015  # 公告值 vs 财报季度 EPS（同币种）：只差四舍五入，ASML Q3'26 差 8.6% 必须抓到
 STMT_TOL_FX = 0.10      # 公告值是美元、财报是本币：按公告日汇率折算，汇率口径噪音几个点
 STMT_MAX_FIX = 0.25     # 差在这以内且同号才改用财报值；更大 / 反号 -> 这一季剔除
-Q_WIN_LAG = 70        # 财年 (end−365+LAG, end+LAG] 内公告的季度归该财年：Q4 最晚 end+70 天公告
+Q_WIN_LAG = 70        # 财报季末之后这么多天内的公告 = 那一季的公告（reconcile_statement 配对用）
+FY_LAG = 95           # 财年 (end−365+LAG, end+LAG] 内公告的季度归该财年。PDD 的第四季要到年末后 80 天才出；
+                      # 下一财年第一季 90 天才结束，95 天内不可能公告
+ANNUAL_MAX_AGE = 850  # 最新一份 20-F 的财年离今天超过这么多天 = 至少两份年报没跟上，核对没有意义
 Q_GAP = (45, 140)     # 相邻两次公告的间隔（天）：超出 = 中间缺季，这扇 TTM 窗口不算
 NICE_RATIOS = (0.1, 0.2, 0.25, 0.5, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 50, 100)
-# 1 ADR = N 股普通股（20-F 封面，当前口径）；表外的票按年度数推断并标注
+# 1 ADR = N 股普通股（20-F 封面，当前口径）；表外的票按年度数推断并标注。
+# AZN 2026-02 起在纽交所直接挂普通股，不再是 1 ADS = 半股
 ADR_RATIO = {"TSM": 5, "ASML": 1, "SAP": 1, "NVO": 1, "SONY": 1, "TM": 10, "BABA": 8,
-             "INFY": 1, "NVS": 1, "HSBC": 5, "SHEL": 2, "AZN": 0.5, "UL": 1, "RIO": 1}
+             "INFY": 1, "NVS": 1, "HSBC": 5, "SHEL": 2, "AZN": 1, "UL": 1, "RIO": 1}
 # 年度摊薄 EPS 科目：pe_band 的两个 + 只报持续经营口径的（SHEL）
 EPS_TAGS = pb.EPS_TAGS + ["DilutedEarningsLossPerShareFromContinuingOperations"]
 # 推断换股比：同一比例至少要在这么多年、且过半可比年份上就近落到整比例才认——SAP 的 Yahoo
@@ -82,14 +86,16 @@ def parse_yahoo_quarters(df):
 def annual_eps(facts, alt=None):
     """20-F 年度摊薄 EPS -> (币种, {财年末: {"val", "filed", "orig"}})。纯函数。
 
-    本币优先：TSM 同时申报一条 USD/shares，那是按年末汇率的便利折算，不是交易口径。
+    取财年最新的那个币种，一样新时本币优先：TSM 同时申报一条 USD/shares，那是按年末汇率的便利折算，
+    不是交易口径；UBS 2018 年起由瑞郎改报美元，只认本币会停在 2017 年。
     alt = 另一套 taxonomy（load_inputs 的 facts_alt）：SONY/TM 在 FY2021 由 US GAAP 换 IFRS，
     只看一套年度数就停在 2020/2021。两套按财年末合并，同一财年取申报更晚的那套。
     科目再兜一个「持续经营摊薄 EPS」（SHEL 只报这个）。没有 -> (None, {})。"""
     srcs = [f for f in (facts, alt) if f]
     units = {u for f in srcs for t in EPS_TAGS for u in (f.get(t) or {}).get("units", {})
              if u.endswith("/shares")}
-    for u in sorted(units, key=lambda u: u == "USD/shares"):
+    best = (None, {})
+    for u in sorted(units, key=lambda u: (u == "USD/shares", u)):
         rows = {}
         for f in srcs:
             orig = _original_vals(f, u)
@@ -100,9 +106,9 @@ def annual_eps(facts, alt=None):
                         r["orig"] = rows[e]["orig"] if rows[e]["first_filed"] <= r["first_filed"] \
                             else r["orig"]
                     rows[e] = r
-        if rows:
-            return u.split("/")[0], dict(sorted(rows.items()))
-    return None, {}
+        if rows and max(rows) > max(best[1], default=""):
+            best = (u.split("/")[0], dict(sorted(rows.items())))
+    return best
 
 
 SPLIT_TOL = 0.02
@@ -172,8 +178,8 @@ def _original_vals(facts, unit):
 def quarters_of_year(quarters, fy_end):
     """公告日落在 (fy_end−365+LAG, fy_end+LAG] 的季度。纯函数。"""
     e = date.fromisoformat(fy_end)
-    lo, hi = (e - timedelta(days=365 - Q_WIN_LAG)).isoformat(), \
-        (e + timedelta(days=Q_WIN_LAG)).isoformat()
+    lo, hi = (e - timedelta(days=365 - FY_LAG)).isoformat(), \
+        (e + timedelta(days=FY_LAG)).isoformat()
     return [q for q in quarters if lo < q["date"] <= hi]
 
 
@@ -271,7 +277,7 @@ def accepted_quarters(quarters, checks):
     ok = {q["date"]: c["unit"] for c in checks if c["ok"]
           for q in quarters_of_year(quarters, c["fy_end"])}
     tail_from = (date.fromisoformat(max(c["fy_end"] for c in checks))
-                 + timedelta(days=Q_WIN_LAG)).isoformat()
+                 + timedelta(days=FY_LAG)).isoformat()
     tail = [q["date"] for q in quarters if q["date"] > tail_from]
     ok.update(dict.fromkeys(tail, last["unit"]))
     return ok, len(tail)
@@ -357,7 +363,8 @@ def fx_lookup(fx_daily):
 
 def build_series(quarters, ok, closes, fx_at=None, key="pe_trailing"):
     """逐日 TTM PE：公告日之后的交易日才知道这季；最近 4 季必须全部放行且相邻公告间隔在
-    Q_GAP 内。ok = {公告日: 币种}；本币季度按当日汇率 fx_at(date) 换美元（取不到汇率的日子
+    Q_GAP 内；最后一次公告离这天超过 Q_GAP 上限 = 后面的季度没给全，也不出（不然旧窗口会一直当成
+    现在的）。ok = {公告日: 币种}；本币季度按当日汇率 fx_at(date) 换美元（取不到汇率的日子
     跳过）。closes = [(date, close)]。-> [{"date", key, "ttm_eps", "ttm_period"}]。纯函数。"""
     out, i = [], 0
     for d, px in closes:
@@ -367,9 +374,9 @@ def build_series(quarters, ok, closes, fx_at=None, key="pe_trailing"):
         win = quarters[max(0, i - 4):i]
         if len(win) < 4 or any(q["date"] not in ok for q in win):
             continue
-        gaps = [(date.fromisoformat(b["date"]) - date.fromisoformat(a["date"])).days
-                for a, b in zip(win, win[1:])]
-        if any(not Q_GAP[0] <= g <= Q_GAP[1] for g in gaps):
+        said = [date.fromisoformat(q["date"]) for q in win]
+        if (d - said[-1]).days > Q_GAP[1] or any(
+                not Q_GAP[0] <= (b - a).days <= Q_GAP[1] for a, b in zip(said, said[1:])):
             continue
         ttm = 0.0
         for q in win:
@@ -470,6 +477,8 @@ def foreign_reading(t, inputs, tk, last_px_date, stale_days=7, min_days=250):
         ccy, annual, splits = load_annual(inputs)
         if not annual:
             return {"err": f"{t} 20-F 没有年度摊薄 EPS，无从核对 Yahoo 季度数"}
+        if (last_px_date - date.fromisoformat(max(annual))).days > ANNUAL_MAX_AGE:
+            return {"err": f"{t} 最新一份 20-F 只到 {max(annual)}，太旧，核对不了 Yahoo 最近几季"}
         lo = (date.fromisoformat(min(annual)) - timedelta(days=370)).isoformat()
         fx_daily = fx_history(ccy, lo, (last_px_date + timedelta(days=1)).isoformat())
         fx = fx_annual(annual, fx_daily, ccy)
@@ -507,8 +516,9 @@ def foreign_reading(t, inputs, tk, last_px_date, stale_days=7, min_days=250):
                                   if sup.get("accession") else None)}
     # 一致预期（earnings_estimate / eps_trend）与公告值同属 Yahoo 分析师口径、币种相同（ASML
     # 季度预期 10.76 vs 实际 12.93 都是欧元；TSM 4.52 vs 4.60 都是每 ADR 美元）：最新一季的币种
-    # 就是前瞻 PE 分母的币种。pe_rank 用它把一致预期折成美元，不然美元收盘 ÷ 欧元 EPS
-    last_unit = ok.get(quarters[-1]["date"]) if quarters else None
+    # 就是前瞻 PE 分母的币种。pe_rank 用它把一致预期折成美元，不然美元收盘 ÷ 欧元 EPS。
+    # 最新一季被剔了（公告值和财报差太多）就看再前一季的：币种没变，变的只是那一季的数不可信
+    last_unit = next((ok[q["date"]] for q in reversed(quarters) if q["date"] in ok), None)
     m["xcheck"]["eps_ccy"] = last_unit
     m["xcheck"]["fx_now"] = (fx_at(last_px_date) if last_unit and last_unit != "USD" else None)
     return m

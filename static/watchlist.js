@@ -417,7 +417,7 @@ async function poll() {
   }
   $("refresh").disabled = false;
   if (st.status === "done") {
-    setStatus("已刷新", "ok");
+    setStatus(st.note ? `已刷新（${st.note}）` : "已刷新", "ok");
     await load().catch((e) => setStatus(e.message, "err"));
   } else if (st.status === "failed") {
     setStatus("刷新失败：" + (st.error || "未知错误"), "err");
