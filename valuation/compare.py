@@ -12,6 +12,10 @@
 """
 import json
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from vintages import split_hint  # noqa: E402
 
 old = json.load(open(sys.argv[1], encoding="utf-8"))
 new = json.load(open(sys.argv[2], encoding="utf-8"))
@@ -29,7 +33,24 @@ if _sv_o != _sv_n:
           "v4（2026-09-06）起服务器注入 FCF 锚表/OI&E 残差行/期后 filing 索引（margins 与 "
           "other_income 的锚来源改变）；financials v2（2026-08-14）起 base P/TBV 锚历史带、"
           "fin v3（2026-09-06）起亏损协议（nm<=0 → pe=0，PE 腿退出综合）与跨情景排序"
+          "、fin v4（2026-12-26）起有形账面值和 EPS 按归普通股算；standard v5（2026-12-26）起"
+          "天生薄利的公司按自己的历史定剔腿的线、SOTP 算出负数时退出综合"
           "——倍数类假设的漂移不可直接读作判断层改了主意，综合目标价口径与水平也可能不同\n")
+
+_jd_o, _jd_n = ((x.get("meta") or {}).get("judge") for x in (old, new))
+if _jd_o and _jd_n and _jd_o != _jd_n:
+    print(f"⚠️  情景假设来自不同的模型（{_jd_o} → {_jd_n}）：两家对同一份材料的看法本来就有差距，"
+          "②③ 的差异先归因于换模型，不要读作基本面变了\n")
+
+
+def _shares(v):
+    return (v.get("meta") or {}).get("shares") or 0
+
+
+_split = split_hint(_shares(old), _shares(new))
+if _split:
+    print(f"⚠️  稀释股本 {_shares(old):,.0f}M → {_shares(new):,.0f}M，{_split}：下面所有每股的数"
+          "（EPS、目标价、现价）没有折算，不能直接比\n")
 
 # blend 权重对比：权重是口径不是假设——等权与缺省（老文件无该键）视为等价
 def _wnorm(w):
@@ -82,8 +103,14 @@ for _sc in ("bear", "base", "bull"):
 # 这正是趋势视图按 (fwd_label, semantics) 分组拒绝混聚的同一件事，两期对比也得拦
 _fw_o = (old.get("meta") or {}).get("fwd_label")
 _fw_n = (new.get("meta") or {}).get("fwd_label")
-_re_o = ((old.get("meta") or {}).get("vintage") or {}).get("report_end")
-_re_n = ((new.get("meta") or {}).get("vintage") or {}).get("report_end")
+
+def _period(v):
+    """这次估的是哪个报告期。业绩已出、10-Q 未交时 report_end 还是旧的，vintage_end 才是（和归档一致）。"""
+    vin = (v.get("meta") or {}).get("vintage") or {}
+    return vin.get("vintage_end") or vin.get("report_end")
+
+
+_re_o, _re_n = _period(old), _period(new)
 if _fw_o != _fw_n:
     if _re_o and _re_o == _re_n:
         print(f"⚠️  同一报告期（{_re_o}）下前瞻窗口不同（{_fw_o} → {_fw_n}）：口径分裂，"
@@ -137,8 +164,8 @@ if mode == "financials":
 
 print("\n② 假设漂移——这是'判断'层，变化应有新证据支撑（对照两版 rationale/notes）")
 keys = (["g", "nm", "pe", "ptbv", "wacc", "tg"] if mode == "financials"
-        else ["g", "opm", "tax", "pe", "wacc", "tg", "g0", "gN"])
-hdr = "  {:<6}".format("") + "".join(f"{k:>16}" for k in keys)
+        else ["g", "opm", "tax", "pe", "m1", "m2", "wacc", "tg", "g0", "gN"])
+hdr = "  {:<6}".format("") + "".join(f"{k:>14}" for k in keys)
 print(hdr)
 for sc in ("bear", "base", "bull"):
     o = old["scenarios"][sc]["assumptions"]
@@ -147,12 +174,23 @@ for sc in ("bear", "base", "bull"):
     for k in keys:
         a, b = o.get(k), n.get(k)
         if a is None or b is None:
-            cells.append(f"{'—':>16}")
+            cells.append(f"{'—':>14}")
         elif a == b:
-            cells.append(f"{b:>16g}")
+            cells.append(f"{b:>14g}")
         else:
-            cells.append(f"{f'{a:g}→{b:g}':>16}")
+            cells.append(f"{f'{a:g}→{b:g}':>14}")
     print(f"  {sc:<6}" + "".join(cells))
+# 每一项都直接进目标价，列在上面那张表以外的几个
+for sc in ("bear", "base", "bull"):
+    a, b = (v["scenarios"][sc]["assumptions"].get("margins") or [] for v in (old, new))
+    if len(a) == len(b) == 10 and a != b:
+        print(f"  {sc:<6}FCF 利润率（第 1/5/10 年） "
+              + "，".join(f"{a[i]:.1%}→{b[i]:.1%}" for i in (0, 4, 9)))
+for label, k, spec in (("净现金 $M", "net_cash", ",.0f"), ("主分部利润占比", "seg1_share", ".1%"),
+                       ("前瞻股本 M", "fwd_shares", ",.1f"), ("年化其他收益 $M", "other_income", ",.0f")):
+    a, b = (v.get(k) if k == "other_income" else (v.get("meta") or {}).get(k) for v in (old, new))
+    if a is not None and b is not None and a != b:
+        print(f"  {label}：{a:{spec}} → {b:{spec}}")
 
 print("\n③ 结论变动")
 methods = (["pe_target", "ptbv_ps"] if mode == "financials"
@@ -160,7 +198,8 @@ methods = (["pe_target", "ptbv_ps"] if mode == "financials"
 names = {"pe_target": "PE法", "dcf_ps": "DCF", "sotp_ps": "SOTP", "ptbv_ps": "P/TBV法"}
 for sc in ("bear", "base", "bull"):
     o, n = old["scenarios"][sc], new["scenarios"][sc]
-    parts = [f"{names[m]} {o[m]:,.0f}→{n[m]:,.0f}" for m in methods if m in o and m in n]
+    parts = [f"{names[m]} " + "→".join("n.m." if v[m] is None else f"{v[m]:,.0f}" for v in (o, n))
+             for m in methods if m in o and m in n]
     print(f"  {sc:<5} 综合 {o['blend']:,.1f} → {n['blend']:,.1f} "
           f"({(n['blend']/o['blend']-1):+.1%}) | 距现价 {o['upside']:+.1%} → {n['upside']:+.1%} | "
           + "，".join(parts))

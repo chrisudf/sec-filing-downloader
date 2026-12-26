@@ -184,6 +184,13 @@ SPEC = {
     "goodwill": _item(["Goodwill"], i=True),
     "intangibles": _item(["IntangibleAssetsNetExcludingGoodwill",
                           "FiniteLivedIntangibleAssetsNet"], i=True),
+    # 优先股：在股东权益里、但不归普通股股东，有形账面值要减掉。各行标签不同（JPM 用第三个）。
+    # 和 pe_band.PREF_TAGS 一致（同一测试钉住）
+    "preferred_equity": _item(["PreferredStockValue", "PreferredStockValueOutstanding",
+                               "PreferredStockIncludingAdditionalPaidInCapitalNetOfDiscount",
+                               "PreferredStockIncludingAdditionalPaidInCapital"], i=True),
+    # 归普通股的净利：和净利的差 = 优先股股息加上参与分配的那点，稀释 EPS 用的就是它
+    "net_income_common": _item(["NetIncomeLossAvailableToCommonStockholdersBasic"]),
     # 时点流通股 = 每股 TBV 的正确分母。TBV 是时点存量，除以当季**加权平均**稀释
     # 股数等于拿流量均值配存量——增发季（SOFI 型一次性摊薄）加权数≈期末股数的
     # 一半，每股 TBV 会被高估近一倍。P/TBV 历史带自 0058 起已改用时点股数
@@ -1192,6 +1199,22 @@ def _ttm_table(items: dict, core, others=()) -> dict:
     return out
 
 
+def _preferred_dividends_ttm(items: dict, ttm: dict) -> float | None:
+    """最近十二个月净利里不归普通股的部分（主要是优先股股息）；没有或对不上时 None。
+    差额超过净利的 15% 不是优先股股息（多半是两个标签的合并范围不同），不用。"""
+    ni = ttm.get("net_income") or {}
+    if not ni.get("value") or "net_income_common" not in items:
+        return None
+    it = items["net_income_common"]
+    if ni.get("fiscal"):
+        common = (it["annual"].get(ni["end"]) or {}).get("val")
+    else:
+        a_end = max(it["annual"], default="")
+        common = _ttm_item({**it, "fy_end": a_end}, ni["end"]).get("value")
+    gap = ni["value"] - common if common is not None else 0
+    return gap if 0 < gap <= 0.15 * abs(ni["value"]) else None
+
+
 def _flag_odd_totals(ttm: dict) -> None:
     """营收合计是负数就不出：多半取错了标签。原地改写。净利比营收还大的照出，由 sanity_notes 提醒。"""
     rev = ttm.get("revenue") or {}
@@ -1579,6 +1602,10 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
         # 这里只补历史序列，给 opm 序列/prompt/图表用
         _derive_op_income_series(out)
     out["ttm"] = ttm
+    if mode == "financials":
+        pref = _preferred_dividends_ttm(items, ttm)
+        if pref:
+            out["preferred_dividends_ttm"] = pref
     # 看全部核心科目：UBS 的营收标签停在 2021 年，净利报到 2025 年
     out["data_latest"] = max(max(out[f"{n}_{s}"], default="") for n in income_items(mode)
                              for s in ("annual", "quarterly"))

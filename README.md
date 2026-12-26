@@ -118,6 +118,7 @@ sec-filing-downloader/
 │   ├── verify_report.py       # formulas 包独立复算，16~17 项交叉核对
 │   ├── compare.py             # 两次运行对比（基本面/假设漂移/结论变动）
 │   ├── vintages.py            # 估值快照归档：按报告期存，同期多次运行=多样本
+│   ├── replay.py              # 用现在的引擎重算留档，列出目标价怎么变（改公式前后各跑一遍）
 │   ├── trend.py               # N 期趋势视图：变化 vs 组内采样噪声的显著性对照
 │   └── README.md              # 流水线用法与 config schema
 ├── jobs/                      # 估值任务工作目录（gitignore）

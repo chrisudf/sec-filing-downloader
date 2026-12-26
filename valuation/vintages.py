@@ -34,6 +34,24 @@ ROOT = Path(__file__).resolve().parent.parent
 VINTAGE_DIR = ROOT / "vintages"
 
 
+def split_hint(a, b) -> str | None:
+    """两期股本之比接近整数倍（或整数分之一）-> 「像是 1 拆 10」，否则 None。
+    正常的增发和回购一年只动几个百分点。"""
+    if not a or not b or a <= 0 or b <= 0:
+        return None
+    r = max(a, b) / min(a, b)
+    n = round(r)
+    if n < 2 or abs(r / n - 1) > 0.06:
+        return None
+    return f"像是 1 拆 {n}" if b > a else f"像是 {n} 合 1"
+
+
+def _keep_broken(f: Path) -> None:
+    """坏掉的归档改名留着再重建：里面可能还有能手工救回来的样本，直接覆盖就没了。"""
+    os.replace(f, f.with_name(f"{f.name}.broken-{int(time.time())}"))
+    print(f"归档 {f.name} 读不出来，已改名保留，另建一份新的")
+
+
 def _sample(val: dict, gate_clean: bool) -> dict:
     """从 valuation.json 抽出趋势视图需要的字段。
 
@@ -76,6 +94,9 @@ def _sample(val: dict, gate_clean: bool) -> dict:
         # 同格样本与它口径略有差异（override vs XBRL），读取侧可据此单独审视
         "pending_10q": bool((val.get("meta", {}).get("vintage") or {}).get("pending_10q")),
         "price": val.get("meta", {}).get("price"),
+        # 哪家模型给的假设、当时的稀释股本：趋势表据此提示「换了模型」「拆过股」
+        "judge": val.get("meta", {}).get("judge"),
+        "shares": val.get("meta", {}).get("shares"),
         "fwd_label": val.get("meta", {}).get("fwd_label"),
         # SOTP 是否入综合（seg1_share >= 0.85 时降级为参考项）——等权下
         # blend_weights 归一化后看不出两腿/三腿之别，趋势分组要靠这个字段
@@ -118,10 +139,13 @@ def record(val: dict, gate_clean: bool, root: Path | None = None) -> Path | None
             _r = json.loads(f.read_text(encoding="utf-8"))
             # 只接受对象：合法 JSON 但顶层是数组/标量时（手工编辑或半截写入的残骸）
             # json.loads 不会抛，随后 rec.setdefault 直接 AttributeError，把整次运行
-            # 的归档搞崩。坏形状与坏语法同等对待：以新记录覆盖。
-            rec = _r if isinstance(_r, dict) else rec
-        except json.JSONDecodeError:
-            pass  # 坏文件不阻断新运行，直接以新记录覆盖
+            # 的归档搞崩。坏形状与坏语法同等对待：原文件改名留着，另建一份。
+            if isinstance(_r, dict) and isinstance(_r.get("samples", []), list):
+                rec = _r
+            else:
+                _keep_broken(f)
+        except ValueError:      # 坏语法、坏编码
+            _keep_broken(f)
     rec.setdefault("samples", []).append(_sample(val, gate_clean))
     # 落地合并：pending 运行按 +3 日历月估计的 vintage_end 归档，与 10-Q 落地后的
     # 真实 report_end 常差几天（52/53 周财历、月末日）——一旦真实格子写入，把
@@ -167,7 +191,7 @@ def load(ticker: str, root: Path | None = None) -> list[dict]:
     for f in sorted(d.glob("*.json")):
         try:
             r = json.loads(f.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except ValueError:
             continue
         # 顶层非对象（合法 JSON 的数组/标量）会让 r.get 抛 AttributeError，
         # 一个坏文件就能让整个趋势视图崩掉——与 record() 同一条守卫。

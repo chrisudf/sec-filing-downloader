@@ -59,7 +59,7 @@
 |---|---|
 | 判断层 | opm 可为负；该情景 NTM 税前为负 → `tax = 0`、`pe = 0`；NTM 营业利润为负 → `m1 = m2 = 0`（prompt 已写明，校验层强制） |
 | 校验层 | 亏损情景跳过 pe/m1/m2 的常规区间与反双重计数（倍数按规定为 0，否则每次必误报） |
-| 引擎 | 近零利润守卫（`eps1<=0` 或 `opm<2%`）剔 PE 腿、`op1<=0` 剔 SOTP 腿、`dcf_nm_check` 剔 DCF 腿（TTM FCF <= 2% 营收 / `dcf_ps<=0` / 显式期现值非正），记入 `scenarios[*].blend_methods`；`fwd_pe = null`；跳过历史 PE 带比对；base PE 腿 n.m. 时不出「价值交易区间」块（改指向 P/S 参考）；每条被剔的腿打一条 🟡 |
+| 引擎 | 近零利润守卫（`eps1<=0` 或 `opm<2%`）剔 PE 腿、`op1<=0` 或算出负数剔 SOTP 腿、`dcf_nm_check` 剔 DCF 腿（TTM FCF <= 2% 营收 / `dcf_ps<=0` / 显式期现值非正），记入 `scenarios[*].blend_methods`；`fwd_pe = null`；跳过历史 PE 带比对；base PE 腿 n.m. 时不出「价值交易区间」块（改指向 P/S 参考）；每条被剔的腿打一条 🟡。两个 2% 对天生薄利、年年为正的公司换成自己五年中位数的一半（`steady_thin_margin`） |
 | 报告 | 「综合目标价」公式**按情景**只取 `blend_methods` 对应单元格（不再是整表一个 range），A25 注明逐档口径；Forward PE / PEG / EV-EBIT 在分母为负时显示 `n.m.` 而不是负数 |
 
 含义：亏损标的的目标价重量压在剩下的腿上，对 g0/gN 与 margins 路径极敏感，
@@ -106,7 +106,7 @@ yellow 级只在摘要红旗区展示。**红旗不阻断出报告，但会阻�
 |---|---|---|---|
 | 锚存放位置 | `prev_configs/{ticker}.json`（已 gitignore） | — | 不能放 `jobs/`——那里按 mtime 3 天清理，锚活不过一个季度 |
 | 持久化条件 | **仅 gate-clean**（无 red 红旗）且 standard 模式 | — | 带病假设冻结成锚会让偏差跨运行复利。这是"方差可见、偏差不可见"的防线 |
-| 失效：语义版本 | `semantics_version != 2` | — | v1 倍数假设在 v2 联动约束下不可复用 |
+| 失效：语义版本 | 和引擎当前版本不同（standard 5、financials 4） | — | v1 倍数假设在 v2 联动约束下不可复用 |
 | 失效：新报告期 | `manifest_latest` 变化 | — | **最重要的一条**——财报后按构造低反应是连续性最危险的失效模式 |
 | 失效：价格变动 | `> 15%` | — | 市场环境已变，倍数/wacc 需重估。波动大的标的觉得太频繁可提到 25% |
 | 整体关闭 | `VALUATION_NO_CONTINUITY=1` | — | 想看"无锚定"的原始采样时用 |

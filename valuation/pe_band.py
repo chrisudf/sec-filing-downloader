@@ -105,6 +105,9 @@ EQ_FILL = ["StockholdersEquityIncludingPortionAttributableToNoncontrollingIntere
 SHOUT_TAGS = ["CommonStockSharesOutstanding"]          # us-gaap 时点流通股
 SHOUT_DEI = ["EntityCommonStockSharesOutstanding"]     # dei 封面页兜底
 GW_TAGS = ["Goodwill"]
+PREF_TAGS = ["PreferredStockValue", "PreferredStockValueOutstanding",
+             "PreferredStockIncludingAdditionalPaidInCapitalNetOfDiscount",
+             "PreferredStockIncludingAdditionalPaidInCapital"]
 IT_TAGS = ["IntangibleAssetsNetExcludingGoodwill", "FiniteLivedIntangibleAssetsNet"]
 SH_TAGS = ["WeightedAverageNumberOfDilutedSharesOutstanding",
            "AdjustedWeightedAverageShares", "WeightedAverageShares"]
@@ -302,8 +305,21 @@ def revenue_rows(facts):
     return out
 
 
+NI_COMMON = "NetIncomeLossAvailableToCommonStockholdersBasic"
+
+
 def net_income_rows(facts, hints=()):
-    return flow_rows(facts, NI_TAGS, hints=hints, fill=NI_FILL)
+    """净利的 (annual, quarterly, breaks)。发过优先股的公司换成归普通股的净利——稀释 EPS 就是
+    这么算的；大银行每年的优先股股息占净利 2%–5%，不扣的话 PE 偏低这么多。"""
+    out = flow_rows(facts, NI_TAGS, hints=hints, fill=NI_FILL)
+    if NI_COMMON in facts and any(t in facts for t in PREF_TAGS):
+        for rows, common in zip(out[:2], flow_rows(facts, [NI_COMMON], hints=hints)):
+            for k, r in rows.items():
+                c = common.get(k)
+                # 差得多的不是优先股股息，是两个标签的合并范围不同
+                if c and 0.85 * r["val"] <= c["val"] < r["val"]:
+                    rows[k] = {**r, "val": c["val"]}
+    return out
 
 
 def op_income_rows(facts):
@@ -1559,7 +1575,7 @@ def compute_ptbv_band(ticker, email, years=5, inputs=None):
     供 engine 金融股分支的带检查与判断层 P/TBV 锚注入。只有 trailing 口径——
     TBV 是存量不是流量，"已实现 NTM"对它没有 PE/PS 那样的意义；银行估值惯例
     也是当前 P/TBV vs 自身历史。时点科目免 TTM 加总与 Q4 推导，比 PE 带简单：
-    每股 TBV = (权益 − 商誉 − 无形)/时点流通股（与 engine.tbv_ps 同构，股数怎么配见 _shares_for），
+    每股 TBV = (权益 − 优先股 − 商誉 − 无形)/时点流通股（与 engine.tbv_ps 同构，股数怎么配见 _shares_for），
     可知日 = 各组件 first_filed 最大值。近零/负权益期照 near-zero 惯例剔除留痕。
     """
     ticker = ticker.upper()
@@ -1574,6 +1590,7 @@ def compute_ptbv_band(ticker, email, years=5, inputs=None):
     eq = {**pick(facts, EQ_FILL, "instant", {"USD"}), **pick(facts, EQ_TAGS, "instant", {"USD"})}
     gw = pick(facts, GW_TAGS, "instant", {"USD"})
     it = pick(facts, IT_TAGS, "instant", {"USD"})
+    pref = pick(facts, PREF_TAGS, "instant", {"USD"})
     # 分母 = **时点流通股**：TBV 是时点存量，除以当季加权平均是拿流量均值配存量——增发季（SOFI 型
     # 一次性摊薄）加权数≈新股数的一半，每股 TBV 会被高估近一倍，带子整段失真。逐季各配各的
     # （_shares_for）：JPM 的 us-gaap 时点股数只有年末有，整条带子只用它的话二、三季度全丢。
@@ -1602,12 +1619,14 @@ def compute_ptbv_band(ticker, email, years=5, inputs=None):
     # 口径相悖。取 ≤ 该期末的最近一期，其 first_filed 计入可知日；真无历史才是 0
     _gw_items = sorted(gw.items())
     _it_items = sorted(it.items())
+    _pf_items = sorted(pref.items())
 
-    def _carry(items, e):
+    def _carry(items, e, max_days=None):
         prev = None
         for k, x in items:
             if k <= e:
-                prev = x
+                if max_days is None or (date.fromisoformat(e) - date.fromisoformat(k)).days <= max_days:
+                    prev = x
             else:
                 break
         return prev or {"val": 0.0, "first_filed": ""}
@@ -1616,7 +1635,9 @@ def compute_ptbv_band(ticker, email, years=5, inputs=None):
     for e, v in sorted(eq.items()):
         gwv = _carry(_gw_items, e)
         itv = _carry(_it_items, e)
-        tbv = v["val"] - gwv["val"] - itv["val"]
+        # 优先股只在年报里标的公司（BAC）沿用上一份；停用多年的旧标签不沿用（和引擎一样 400 天）
+        pfv = _carry(_pf_items, e, 400)
+        tbv = v["val"] - gwv["val"] - itv["val"] - pfv["val"]
         s_, how = _shares_for(e, spot, cover, avg)
         if s_ is None:
             continue
