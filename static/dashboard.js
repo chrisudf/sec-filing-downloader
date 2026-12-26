@@ -799,6 +799,7 @@ async function loadSegments(ticker, freq, years) {
 // 只展示事实，不把发行价画成关键价位：10-19 全样本回测显示它既不是压力位也不托底，
 // 稳定的只有增发后整体跑输（分档与数字见 app/services/offering_service.py 文档）。EDGAR 数据一律走 textContent。
 // ---- 一只票一页：顶部概况卡 (/api/ticker_card) ----
+const tFail = (e) => (e.startsWith("取数失败") ? e : `取数失败：${e}`);   // scanner 的错误文字有的自带这四个字
 // PE 分位表 + watchlist-scanner 最近一份报告 + ibkr 持仓快照，各块带自己的数据日期。
 // SEC 申报摘要等外部文本一律 textContent，不进 innerHTML。
 function tEl(tag, text, cls) {
@@ -876,7 +877,7 @@ function renderTickerCard(d) {
     box.appendChild(tRow("状态", zone, when));
     box.appendChild(tRow("日程", [`财报 ${s.earnings || "未公布 / 没取到"} · 除息 ${s.exdiv || "未公布"}`], when));
     const evs = [];
-    if (s.events_error) evs.push(tEl("span", `取数失败：${s.events_error}`, "tev"));
+    if (s.events_error) evs.push(tEl("span", tFail(s.events_error), "tev"));
     for (const e of s.events || []) {
       const line = tEl("span", null, "tev");
       line.appendChild(document.createTextNode(`${e.mark} ${e.form} ${(e.filed || "").slice(5)}：${e.labels}`));
@@ -894,8 +895,8 @@ function renderTickerCard(d) {
     if (s.insider) {
       const i = s.insider;
       box.appendChild(tRow("内部人", [`近 ${i.window_days} 天公开市场买入 ${i.n_buyers} 人 ${i.n} 笔 ≈ ${fmtMoney(i.value)}，均价 ${tNum(i.avg_price, 2)}${i.cluster ? " · 多人买入" : ""}`], when));
-    } else if (s.insider_error) {
-      box.appendChild(tRow("内部人", [`取数失败：${s.insider_error}`], when));
+    } else if (s.insider_error || s.insider_note) {
+      box.appendChild(tRow("内部人", [s.insider_error ? tFail(s.insider_error) : s.insider_note], when));
     }
     if (s.vp) box.appendChild(tRow("筹码峰", [renderVP(s.vp)], "成交集中在哪（日线估算）；回测无支撑/阻力效果，别拿来选行权价"));
     if ((s.notes || []).length) box.appendChild(tRow("提示", s.notes.slice(0, 3).map((n) => tEl("span", n, "tev"))));

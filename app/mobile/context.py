@@ -617,6 +617,6 @@ def card(ctx: Ctx, ticker: str) -> dict:
         # 查不了的也放在这里 —— 空着的话它会显示「没有」
         "events_error": ev.get("events_error") or ev.get("events_note"),
         "insider": ev.get("insider"),
-        "insider_error": ev.get("insider_error"),
+        "insider_error": ev.get("insider_error") or ev.get("insider_note"),
         "vp": tc._vp(tech.get("vp")),
     }

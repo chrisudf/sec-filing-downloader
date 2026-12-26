@@ -256,8 +256,8 @@ def events_block(r: dict) -> dict:
                    for e in k8.get("events", [])],
         "events_error": None if fund else k8.get("error"),
         "events_note": note,
-        "insider_error": (None if fund else insider.get("error")
-                          or (NOT_CHECKED if unchecked("insider") else None)),
+        "insider_error": None if fund else insider.get("error"),
+        "insider_note": NOT_CHECKED if unchecked("insider") else None,
         "insider": ({"n": ins.get("n"), "n_buyers": ins.get("n_buyers"),
                      "value": ins.get("value"), "avg_price": ins.get("avg_price"),
                      "cluster": ins.get("cluster"), "window_days": ins.get("window_days")}
