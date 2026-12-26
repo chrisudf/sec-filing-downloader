@@ -266,7 +266,7 @@ def test_notice_to_a_replaced_mailbox_points_to_the_admin(env, outbox):
     assert store_code.status_code == 200
     client.post("/api/m/me/email/verify", json={"code": _code(outbox[-1][2])}, headers=h)
     to, _, text = outbox[-1]
-    assert to == "old@example.com" and "马上找管理员" in text and "点「忘记密码」没有用" in text
+    assert to == "old@example.com" and "找管理员要一个重置码" in text and "把邮箱换回来" in text and "点「忘记密码」没有用" in text
 
 
 # --------------------------------------------------------------------------
