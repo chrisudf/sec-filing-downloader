@@ -22,8 +22,8 @@ jobs:
       # 独立哨兵脚本按 `python tests/xxx.py` 跑，sys.path 里要有仓库根
       PYTHONPATH: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -48,8 +48,8 @@ jobs:
     env:
       PYTHONPATH: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # 放一份假的线上配置，看它有没有被打进镜像
       - run: echo "RESEND_API_KEY=ci-placeholder" > deploy/.env
       - run: docker build -t sec-downloader:ci .
