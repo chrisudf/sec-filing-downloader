@@ -261,6 +261,8 @@
       <option value="cli">本机 Claude Code（用订阅，不用 key）</option>
       <option value="anthropic">Claude API</option>
       <option value="openai">OpenAI API</option>
+      <option value="gemini">Gemini API</option>
+      <option value="deepseek">DeepSeek API</option>
     </select>
     <label class="section" for="judgeModel">模型</label>
     <select id="judgeModel"></select>
@@ -270,7 +272,7 @@
       <label class="section" for="judgeKey">API key</label>
       <input type="password" id="judgeKey" autocomplete="off" spellcheck="false">
       <label class="remember" id="judgeRememberRow" hidden><input type="checkbox" id="judgeRemember"> 在这台设备上记住（公用电脑别勾）</label>
-      <div class="hint"><span id="judgeWhere">只存在这台电脑的 .env 文件里，页面不会再显示它。</span>每次估值会把财报摘录发给这家模型，费用记在你的 API 账户上。</div>
+      <div class="hint"><span id="judgeWhere">只存在这台电脑的 .env 文件里，页面不会再显示它。</span>每次估值会把财报摘录发给这家模型，费用记在你的 API 账户上。<span id="judgeGemini" hidden>gemini-3.8-flash 等模型有免费额度，但 Google 会拿免费额度里的内容改进产品；gemini-4-neon 要付费。</span></div>
     </div>
     <div class="status" id="judgeStatus" role="status"></div>
     <div class="dlg-acts">
@@ -658,7 +660,8 @@ async function pollAuth(detail) {
 }
 
 // ---- 模型设置弹窗 ----
-const PROVIDER_NAME = { cli: "本机 Claude Code", anthropic: "Claude API", openai: "OpenAI API" };
+const PROVIDER_NAME = { cli: "本机 Claude Code", anthropic: "Claude API", openai: "OpenAI API",
+                        gemini: "Gemini API", deepseek: "DeepSeek API" };
 let judge = null;   // GET /api/valuation/settings 的结果
 
 function judgeStatus(cls, msg) {
@@ -700,14 +703,14 @@ function withMine(s) {
   if (!s.online || s.locked) return s;
   const c = readMine(), provider = s.models[c.provider] ? c.provider : "anthropic";
   return { ...s, provider, model: c.model || s.models[provider][0], problem: !c.keys[provider],
-           has_key: { anthropic: !!c.keys.anthropic, openai: !!c.keys.openai } };
+           has_key: Object.fromEntries(Object.keys(s.models).map(p => [p, !!c.keys[p]])) };
 }
 function myChoice() {
   return { provider: judge.provider, model: judge.model, api_key: readMine().keys[judge.provider] || "" };
 }
 function saveMine({ provider, model, api_key, clear_key }) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(model)) throw new Error("模型名格式不对");
-  if (api_key && !/^[A-Za-z0-9_-]{20,400}$/.test(api_key))
+  if (api_key && !/^[A-Za-z0-9_.-]{20,400}$/.test(api_key))
     throw new Error("API key 格式不对：检查有没有多复制空格或漏掉一段");
   const keys = { ...readMine().keys }, keep = $("judgeRemember").checked;
   if (clear_key) delete keys[provider]; else if (api_key) keys[provider] = api_key;
@@ -740,6 +743,7 @@ function refreshKeyBox() {
   const p = $("judgeProvider").value, has = !!judge.has_key[p];
   $("judgeKeyBox").hidden = $("judgeTest").hidden = p === "cli";
   $("judgeClear").hidden = !has;
+  $("judgeGemini").hidden = p !== "gemini";
   $("judgeKey").value = "";
   $("judgeKey").placeholder = has ? "已保存，留空就继续用" : "粘贴 API key";
 }

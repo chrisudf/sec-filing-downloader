@@ -8,7 +8,8 @@ import httpx
 import pytest
 
 VARS = ("JUDGE_PROVIDER", "JUDGE_API_KEY", "JUDGE_MODEL", "JUDGE_BASE_URL", "JUDGE_EFFORT",
-        "JUDGE_MAX_TOKENS", "JUDGE_TIMEOUT", "JUDGE_USAGE_LOG", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+        "JUDGE_MAX_TOKENS", "JUDGE_TIMEOUT", "JUDGE_USAGE_LOG", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+        "GEMINI_API_KEY", "DEEPSEEK_API_KEY")
 
 
 def _load(monkeypatch, **env):
@@ -36,6 +37,7 @@ def _openai_body(finish="stop"):
 
 
 BOTH = {"ANTHROPIC_API_KEY": "ka", "OPENAI_API_KEY": "ko"}
+ALL = {**BOTH, "GEMINI_API_KEY": "kg", "DEEPSEEK_API_KEY": "kd"}
 
 
 def test_openai_uses_own_key_and_new_token_param(monkeypatch, tmp_path):
@@ -57,6 +59,32 @@ def test_compat_keeps_old_token_param(monkeypatch):
     j.call_openai("hi")
     assert seen["url"] == "http://x/v1/chat/completions"
     assert seen["body"]["max_tokens"] == 16000 and "max_completion_tokens" not in seen["body"]
+
+
+@pytest.mark.parametrize("provider, url, key", [
+    ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "kg"),
+    ("deepseek", "https://api.deepseek.com/chat/completions", "kd")])
+def test_gemini_and_deepseek_go_to_their_own_address(monkeypatch, provider, url, key):
+    """不设上限就不传，用它们自己的默认值；设了才传。"""
+    j = _load(monkeypatch, JUDGE_PROVIDER=provider, JUDGE_MODEL="m", JUDGE_API_KEY="other-vendor", **ALL)
+    j.check_config()
+    seen = _reply(monkeypatch, j, _openai_body())
+    assert j.call_openai("hi") == "{}"
+    assert seen["url"] == url and seen["headers"]["Authorization"] == f"Bearer {key}"
+    assert set(seen["body"]) == {"model", "messages"}
+    j = _load(monkeypatch, JUDGE_PROVIDER=provider, JUDGE_MODEL="m", JUDGE_MAX_TOKENS="9", **ALL)
+    seen = _reply(monkeypatch, j, _openai_body())
+    j.call_openai("hi")
+    assert seen["body"]["max_tokens"] == 9
+
+
+@pytest.mark.parametrize("finish, msg", [("length", "截断"), ("insufficient_system_resource", "没有答完"),
+                                         ("aborted", "没有答完"), ("content_filter", "没有答完")])
+def test_half_an_answer_is_an_error(monkeypatch, finish, msg):
+    j = _load(monkeypatch, JUDGE_PROVIDER="deepseek", JUDGE_MODEL="m", **ALL)
+    _reply(monkeypatch, j, _openai_body(finish))
+    with pytest.raises(SystemExit, match=msg):
+        j.call_openai("hi")
 
 
 def test_anthropic_uses_own_key_and_skips_thinking(monkeypatch):

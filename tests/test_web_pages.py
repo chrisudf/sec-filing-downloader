@@ -240,6 +240,15 @@ def test_an_earlier_report_offers_a_fresh_run():
     assert r[1] == [{"ticker": "MSFT"}, {"ticker": "MSFT", "again": True}]
 
 
+def test_every_model_source_can_be_picked_on_the_page():
+    """服务端加了一家，弹窗的下拉框和名字也要跟上。"""
+    from app.services import judge_settings as js
+    page = (Path(__file__).parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+    names = page.split("const PROVIDER_NAME = {")[1].split("}")[0]
+    for p in js.MODELS:
+        assert f'<option value="{p}">' in page and f"{p}: " in names, p
+
+
 def test_online_visitors_bring_their_own_key():
     """线上：没填 key 先弹设置；填了只存在浏览器里、跑估值时带上；默认不长期保存；本机不带这些字段。"""
     r = run("""

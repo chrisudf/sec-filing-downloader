@@ -44,7 +44,7 @@ def test_key_goes_in_and_never_comes_out(web):
     js.ENV_FILE.write_text("# 注释\nOTHER=1\nOPENAI_API_KEY=\n", encoding="utf-8")
     r = _put(web, api_key=KEY)
     assert r.status_code == 200 and KEY not in r.text and KEY not in web.get(URL).text
-    assert r.json()["has_key"] == {"openai": True, "anthropic": False}
+    assert r.json()["has_key"] == {p: p == "openai" for p in js.KEY_ENV}
     assert js.ENV_FILE.read_text(encoding="utf-8") == f"# 注释\nOTHER=1\nOPENAI_API_KEY={KEY}\n"
     assert KEY not in js.SETTINGS_FILE.read_text(encoding="utf-8")
     assert "OPENAI_API_KEY" not in os.environ

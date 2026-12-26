@@ -107,6 +107,19 @@ def test_a_failed_call_does_not_show_the_key(web, monkeypatch, tmp_path):
     assert "bad key" in st["error"] and odd not in st["error"]
 
 
+@pytest.mark.parametrize("provider,model,key", [
+    ("gemini", "gemini-4-neon", "AQ.Ab8_" + "x" * 40), ("deepseek", "deepseek-flash", KEY)])
+def test_gemini_and_deepseek(web, monkeypatch, tmp_path, provider, model, key):
+    """只收到自己那把 key；半截的 key 出现在报错里也抹掉。"""
+    name = js.KEY_ENV[provider]
+    _judge(monkeypatch, tmp_path, f"""
+ks = [k for k in {sorted(js.KEY_ENV.values())} if k in os.environ]
+raise SystemExit(' '.join([os.environ['JUDGE_PROVIDER'], *ks, str(os.environ[{name!r}] == {key!r}), 'AIzaSy**ab AQ.Ab8**']))""")
+    r = _start(web, provider=provider, model=model, api_key=key)
+    err = web.get(f"/api/valuation/{r.json()['job_id']}").json()["error"]
+    assert f"{provider} {name} True AIza*** AQ.***" in err
+
+
 def test_the_servers_own_key_is_never_used(web, ran):
     js.ENV_FILE.write_text(f"ANTHROPIC_API_KEY={SERVER_KEY}\n", encoding="utf-8")
     js.SETTINGS_FILE.write_text(json.dumps({"provider": "cli", "model": "opus"}), encoding="utf-8")
@@ -141,7 +154,7 @@ def test_nothing_is_stored_on_the_server(web, monkeypatch):
     for c in (web, here):
         assert [c.put(URL, json=MINE).status_code, c.post("/api/valuation/login").status_code] == [403] * 2
     assert not js.ENV_FILE.exists() and not js.SETTINGS_FILE.exists()
-    assert set(web.get(URL).json()["models"]) == {"anthropic", "openai"}
+    assert set(web.get(URL).json()["models"]) == {"anthropic", "openai", "gemini", "deepseek"}
 
 
 def test_other_websites_cannot_start_a_job(web, ran):

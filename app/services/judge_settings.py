@@ -33,13 +33,16 @@ ENV_FILE = ROOT / ".env"
 SETTINGS_FILE = ROOT / ".judge_settings.json"
 SCRIPT = ROOT / "valuation" / "judge_openai_compat.py"
 
-KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
+           "gemini": "GEMINI_API_KEY", "deepseek": "DEEPSEEK_API_KEY"}
 # 下拉框里的建议项；模型名可以自己填，新模型出来不用改代码
 MODELS = {"cli": ["opus", "sonnet", "fable"],
           "anthropic": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"],
-          "openai": ["gpt-6.2-sol", "gpt-6-luna"]}
+          "openai": ["gpt-6.2-sol", "gpt-6-luna"],
+          "gemini": ["gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"],
+          "deepseek": ["deepseek-flash", "deepseek-v4-pro"]}
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,79}")
-_KEY_RE = re.compile(r"[A-Za-z0-9_\-]{20,400}")
+_KEY_RE = re.compile(r"[A-Za-z0-9_.\-]{20,400}")      # Gemini 新的 key 里有点号
 _LOCAL = {"127.0.0.1", "::1", "localhost"}
 TEST_TIMEOUT = 90
 # 本次估值任务开跑时的选择。只在那个任务自己的 asyncio 上下文里有值：跑到一半在页面上
@@ -82,7 +85,7 @@ def _key(choice: dict) -> str:
 def scrub(text: str) -> str:
     """报错里的 key 抹掉：有的服务会把 key 的一部分写进报错。"""
     key = (_pinned.get() or {}).get("api_key")
-    return re.sub(r"sk-[\w*.\-]+", "sk-***", text.replace(key, "***") if key else text)
+    return re.sub(r"\b(sk-|AIza|AQ\.)[\w*.\-]+", r"\1***", text.replace(key, "***") if key else text)
 
 
 def load() -> dict:

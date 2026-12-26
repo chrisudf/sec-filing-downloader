@@ -178,12 +178,12 @@ $env:SEC_EMAIL = "you@example.com"                       # 或环境变量（仅
 > 整个判断层命令可用 `VALUATION_JUDGMENT_CMD` 换成任意"stdin 收 prompt、stdout 出 JSON"的程序。
 > 只用"下载财报"功能则**不需要** claude CLI。
 >
-> 想用 API 模型：在首页「估值报告」那一行点「⚙️ 设置」，选 Claude 或 OpenAI、填 key、选模型即可
+> 想用 API 模型：在首页「估值报告」那一行点「⚙️ 设置」，选 Claude、OpenAI、Gemini 或 DeepSeek，填 key、选模型即可
 > （key 写进项目根目录的 `.env`，选择写进 `.judge_settings.json`，都已 gitignore；只能在本机打开）。
 > 换了模型后，上次的假设不再当连续性基准。
 >
-> 不用页面、用环境变量指定（优先于页面设置）：把 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 写进项目根目录的 `.env`（已 gitignore），
-> 设 `VALUATION_JUDGMENT_CMD=.venv\Scripts\python valuation/judge_openai_compat.py`、`JUDGE_PROVIDER=anthropic|openai`
+> 不用页面、用环境变量指定（优先于页面设置）：把 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` 写进项目根目录的 `.env`（已 gitignore），
+> 设 `VALUATION_JUDGMENT_CMD=.venv\Scripts\python valuation/judge_openai_compat.py`、`JUDGE_PROVIDER=anthropic|openai|gemini|deepseek`
 > 和 `JUDGE_MODEL`，启动时加 `--env-file .env`。变量说明见该脚本开头。
 > 只加载了 `.env` 却没设 `VALUATION_JUDGMENT_CMD` 时，`claude -p` 也会读到 `ANTHROPIC_API_KEY`，改按 API 计费。
 
@@ -413,7 +413,7 @@ Caddyfile 加一个站点块（`reverse_proxy sec-downloader:8756`，basic_auth 
 | `SEC_MAX_FILES=10` | 下载上限 60 → 10 | zip 在内存里打 |
 | `TZ=Australia/Brisbane` | pe_rank 文件名日期 | 与本机一致 |
 
-**线上的估值报告**：每个人在首页「⚙️ 设置」里填自己的 Claude 或 OpenAI API key，费用记在他自己的账户上。
+**线上的估值报告**：每个人在首页「⚙️ 设置」里填自己的 Claude、OpenAI、Gemini 或 DeepSeek API key，费用记在他自己的账户上。
 
 - key 存在使用者自己的浏览器里（默认关掉标签页就没了，勾「在这台设备上记住」才长期留着），跑估值和「测试」时随请求发给服务器；
   服务器只在那次任务的内存里留着，不写盘、不写日志。`deploy/.env` 里的 key 是财报速看用的，估值从不拿来用
