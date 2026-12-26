@@ -28,7 +28,7 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 
 try:  # 包内导入（app / 测试）；脚本直跑时 valuation/ 本身在 sys.path 上
-    from valuation import filing_xbrl
+    from valuation import filing_xbrl, sec_rate
     from valuation.xbrl_basis import (basis_breaks, basis_split, consecutive, days_between, era_of, eras,
                                       filed_between, gross_net_pairs, is_proxy, is_quarter,
                                       lists_all_costs, mix_error, prepare, revenue_rules,
@@ -38,6 +38,7 @@ try:  # 包内导入（app / 测试）；脚本直跑时 valuation/ 本身在 sy
                                       REVENUE_RULE_TAGS)
 except ImportError:  # pragma: no cover
     import filing_xbrl
+    import sec_rate
     from xbrl_basis import (basis_breaks, basis_split, consecutive, days_between, era_of, eras,
                             filed_between, gross_net_pairs, is_proxy, is_quarter,
                             lists_all_costs, mix_error, prepare, revenue_rules, same_basis,
@@ -310,6 +311,7 @@ def _headers(email: str) -> dict:
 
 
 def resolve_cik(ticker: str, headers: dict) -> int:
+    sec_rate.wait()
     r = httpx.get("https://www.sec.gov/files/company_tickers.json",
                   headers=headers, timeout=60)
     if r.status_code != 200:
@@ -888,6 +890,7 @@ def _companyfacts(ticker: str, cik: int, headers: dict) -> dict:
     2026-04-09 起不收录 IFRS 20-F，TSM 停在 FY2024）。测试替换整个函数，不会联网补数。"""
     resp: dict = {}
     for attempt in range(2):
+        sec_rate.wait()
         r = httpx.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json",
                       headers=headers, timeout=90)
         if r.status_code == 404:

@@ -28,6 +28,11 @@ from datetime import date
 
 import httpx
 
+try:
+    from valuation import sec_rate
+except ImportError:      # 直接跑脚本时没有包路径
+    import sec_rate
+
 # 最新年度期末距今超过这么多天才去查有没有更新的年报：年报最早在财年结束一个多月后交
 # （MSFT 约 30 天），365 + 35 之内查了也找不到，白花一次 submissions 请求
 LAG_DAYS = 400
@@ -214,6 +219,11 @@ def _get_instance(cik: int, filing: dict, get, headers):
     return get(base + hit[0], headers=headers, timeout=120) if hit else r
 
 
+def _paced_get(url, **kw):
+    sec_rate.wait()
+    return httpx.get(url, **kw)
+
+
 def supplement(resp: dict, cik: int, headers: dict, today: date | None = None,
                get=None) -> dict:
     """companyfacts 落后于最新年报时并入那份年报的 XBRL（原地并返回 resp）。
@@ -222,7 +232,7 @@ def supplement(resp: dict, cik: int, headers: dict, today: date | None = None,
     companyfacts_latest, rows}；出错 -> {"error": …}；没必要补 -> 不写。"""
     if os.environ.get("SEC_NO_FILING_XBRL") == "1":
         return resp
-    get = get or httpx.get
+    get = get or _paced_get
     try:
         latest = newest_annual_end(resp)
         if not latest or ((today or date.today())

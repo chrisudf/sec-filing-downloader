@@ -10,7 +10,7 @@
 
 - 🔍 **代码查询**：ticker → CIK 自动映射（SEC 全量 1 万+ 上市主体，每日缓存）
 - 🏢 **公司信息卡**：公司名、交易所、最新年报/季报日期
-- 📥 **批量下载**：任选季报（10-Q / 6-K）、年报（10-K / 20-F），支持中概股等外国发行人
+- 📥 **批量下载**：任选季报（10-Q / 6-K）、年报（10-K / 20-F / 40-F），支持中概股等外国发行人
 - 📌 **快捷模式（默认）**：「最新一份 / 最新两份」——每种选中类型各取最新 N 份；估值场景通常这就够了（一份 10-K 自带 3 年利润表对比）
 - 🗓️ **自定义范围**：按「季度 + 年份」起止筛选（按报告期 reportDate 过滤），可勾选"到最新"，用于拉长期历史
 - 🏷️ **自动重命名**：`NVDA_10-K_2025-01-26.htm` 这样的可排序文件名，重名自动去重
@@ -259,7 +259,10 @@ Windows 上跑两个哨兵脚本前先设 `$env:PYTHONPATH = "."`、`$env:PYTHON
 `mode: "latest"`（默认）时每种类型各取最新 `latest_count` 份，忽略时间范围字段；
 `mode: "range"` 时按 `start_*` / `end_*` / `to_latest` 的季度区间过滤。
 
-返回 `application/zip`（响应头 `X-File-Count` 为文件数），zip 内含重命名后的财报 + `manifest.csv`。
+返回 `application/zip`，zip 内含重命名后的财报 + `manifest.csv`。响应头：`X-Filing-Count` 几份财报、
+`X-File-Count` 几个文件（含附件）、`X-Skipped-Count` 几个附件 SEC 列了却取不到、`X-Short` 哪一类没凑够
+（`annual=1` = 年报只找到 1 份）。6-K 带附件，40-F 带最大的 4 个附件，10-K 把报表放在 EX-13 里时带上它；
+附件取不到（超时、限流）时整个请求报错，不会给一个缺财报的包。
 
 ### `POST /api/valuation` → `{job_id}`
 
@@ -383,7 +386,7 @@ powershell -ExecutionPolicy Bypass -File scripts\pe_rank_daily.ps1 -Unregister  
 - SEC 要求所有自动化请求的 **User-Agent 包含真实联系方式**——通过环境变量 `SEC_EMAIL` 或项目根目录
   `.sec_email` 文件配置（服务端统一使用，页面无需填写），不配置会返回明确报错，乱填可能被 SEC 403
 - 限速 **10 请求/秒**，本项目单线程顺序下载并留 0.12s 间隔，请勿改成高并发
-- 单次打包上限 60 个文件（环境变量 `SEC_MAX_FILES` 可改），防止误选超大范围拖垮下载
+- 单次打包上限 60 份财报（环境变量 `SEC_MAX_FILES` 可改），防止误选超大范围拖垮下载
 
 ## 🌐 部署到 droplet
 

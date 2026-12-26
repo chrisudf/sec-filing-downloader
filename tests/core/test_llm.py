@@ -153,9 +153,14 @@ def test_status_never_contains_a_key(monkeypatch):
     '```json\n{"answer": "ok"}\n```',
     '<think>先想一想 {不是这个}</think>\n{"answer": "ok"}',
     '<thinking>hmm</thinking>好的，结果如下：\n{"answer": "ok"}\n希望有帮助',
+    '先想 {a} 一下</think>\n{"answer": "ok"}',          # 服务端只拆掉了开头的 <think>
 ])
 def test_parse_json_text_peels_wrappers(text):
     assert llm.parse_json_text(text) == {"answer": "ok"}
+
+
+def test_think_tag_inside_a_valid_answer_is_kept():
+    assert llm.parse_json_text('{"answer": "写着 </think> 几个字"}') == {"answer": "写着 </think> 几个字"}
 
 
 @pytest.mark.parametrize("text", ["", "抱歉，我做不到", "[1, 2]", '{"answer": ', "{oops}"])
@@ -476,3 +481,24 @@ def test_cross_provider_fallback_end_to_end(monkeypatch, api):
     assert (usage["provider"], usage["model"]) == ("compatible", "llama")
     assert usage["attempts"][0]["provider"] == "anthropic"
     assert "API key 无效" in usage["attempts"][0]["error"]
+
+
+def test_web_page_instead_of_an_api_moves_to_the_fallback(monkeypatch, api):
+    """LLM_BASE_URL 忘了写 /v1：服务回 200 的欢迎页。"""
+    pytest.importorskip("openai")
+    web = api(lambda *a: (200, {"content-type": "text/html"}, b"<html>welcome</html>"))
+    good = api(lambda *a: _completion('{"answer": "ok"}'))
+    _set(monkeypatch, LLM_PROVIDER="compatible", LLM_MODEL="m", LLM_BASE_URL=web.url,
+         LLM_FALLBACK_PROVIDER="compatible", LLM_FALLBACK_MODEL="m2", LLM_FALLBACK_BASE_URL=good.url + "/v1")
+    data, usage = asyncio.run(llm.fill("s", "u", SCHEMA))
+    assert data == {"answer": "ok"} and "LLM_BASE_URL" in usage["attempts"][0]["error"]
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_a_failing_server_is_asked_twice_not_three_times(monkeypatch, api, provider):
+    pytest.importorskip(provider)
+    srv = api(lambda *a: _openai_error(503, "busy"))
+    _set(monkeypatch, LLM_PROVIDER=provider, LLM_API_KEY="k", LLM_MODEL="m", LLM_BASE_URL=srv.url)
+    with pytest.raises(llm.LLMError):
+        asyncio.run(llm.fill("s", "u", SCHEMA))
+    assert len(srv.requests) == 1 + llm.RETRIES == 2

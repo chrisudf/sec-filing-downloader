@@ -46,7 +46,7 @@ from fractions import Fraction
 import httpx
 
 try:  # 包内导入（测试）；pe_rank / foreign_band 以平级模块 import 时 valuation/ 在 sys.path 上
-    from valuation import filing_xbrl
+    from valuation import filing_xbrl, sec_rate
     from valuation.xbrl_basis import (basis_breaks, eras, filed_between, is_proxy, is_quarter,
                                       gross_net_pairs, lists_all_costs, mix_error, prepare,
                                       revenue_rules, same_basis, solved_quarters,
@@ -54,6 +54,7 @@ try:  # 包内导入（测试）；pe_rank / foreign_band 以平级模块 import
                                       MIX_MAX, Q_GAP_MAX, Q_GAP_MIN, REVENUE_RULE_TAGS)
 except ImportError:  # pragma: no cover
     import filing_xbrl
+    import sec_rate
     from xbrl_basis import (basis_breaks, eras, filed_between, is_proxy, is_quarter,
                             gross_net_pairs, lists_all_costs, mix_error, prepare,
                             revenue_rules, same_basis, solved_quarters, split_multiple,
@@ -145,6 +146,7 @@ def hyphenated(ticker):
 
 def _sec_json(url, headers, timeout, missing=None):
     """取 SEC 的 JSON。非 200 时说清楚状态码，不把错误页当 JSON 解析；404 且给了 missing -> NoSecData。"""
+    sec_rate.wait()
     r = httpx.get(url, headers=headers, timeout=timeout)
     if r.status_code == 404 and missing:
         raise NoSecData(missing)

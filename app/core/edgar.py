@@ -21,6 +21,7 @@ import os
 import re
 import statistics
 import time
+import weakref
 import zipfile
 from datetime import date, timedelta
 from pathlib import Path
@@ -41,10 +42,14 @@ INDEX_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/index.json"
 INDEX_HTML_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{acc_dashed}-index.htm"
 MAX_EXHIBITS = 8
 MAX_EX13 = 2
+MAX_EX40F = 4          # 40-F 的财报、管理层讨论、年度信息表各是一个附件；同意书、声明之类只有几 KB
+MIN_EX40F = 100_000
 MAX_PENDING_8K = 4     # 一个季度里最多看几份候选业绩 8-K
 
-QUARTER_FORMS = ("10-Q", "6-K")   # 季报（6-K 为中概股等外国发行人）
-ANNUAL_FORMS = ("10-K", "20-F")   # 年报（20-F 为外国发行人）
+# 季报（6-K 为中概股等外国发行人）；-KT / -QT 是换财年那段过渡期的报告
+QUARTER_FORMS = ("10-Q", "10-QT", "6-K")
+# 年报（20-F 为外国发行人，40-F 为加拿大公司；10-K405 是 2002 年以前 10-K 的一种）
+ANNUAL_FORMS = ("10-K", "10-KT", "10-K405", "20-F", "40-F")
 
 REQUEST_GAP = 0.12   # SEC 限速 10 req/s，留出余量
 # 单次打包上限，防止误选超大范围。zip 在内存里打，大公司一份 10-K 十几 MB——
@@ -96,7 +101,14 @@ def contact_email() -> str:
     if not email:
         f = Path(__file__).resolve().parents[2] / ".sec_email"
         if f.exists():
-            email = f.read_text(encoding="utf-8").strip()
+            # 记事本会存成带 BOM 的 UTF-8，Windows PowerShell 5 的 echo > 会存成 UTF-16
+            try:
+                email = f.read_text(encoding="utf-8-sig").strip()
+            except UnicodeDecodeError:
+                email = "\ufffd"
+    if not (email.isascii() and email.isprintable()):       # 放不进请求头
+        raise EdgarError(500, "SEC 联系邮箱读出来不是正常的英文字符：检查环境变量 SEC_EMAIL，"
+                              "或把 .sec_email 重新存成 UTF-8")
     if "@" not in email:
         raise EdgarError(
             500,
@@ -128,7 +140,7 @@ RETRY_WAITS = (2.0, 6.0)     # 附件清单、附件取不到时，隔这么多�
 
 
 async def _get_retry(client: httpx.AsyncClient, url: str, *, waits: tuple[float, ...] | None = None,
-                     missing_ok: bool = False) -> httpx.Response | None:
+                     missing_ok: bool = False, what: str = "SEC") -> httpx.Response | None:
     """取一个文件。超时、断线、404（刚交的文件有时晚几秒才取得到）、429、5xx 隔几秒再试，
     还不行就抛 EdgarError——「没取到」不能当成「没有」。403 不重试：那是 SEC 在拒绝我们。
     missing_ok：试完还是 404 时返回 None（清单里列着、文件却没有）。"""
@@ -149,26 +161,34 @@ async def _get_retry(client: httpx.AsyncClient, url: str, *, waits: tuple[float,
                 continue
             if status == 404 and missing_ok:
                 return None
-            raise upstream_error(e) from e
+            raise upstream_error(e, what) from e
     raise AssertionError("到不了这里")
 
 
 TICKER_RETRY = 300     # 代码表刷新失败时先用旧表，过这么久再试
 
 
+_ticker_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()     # 事件循环 -> 锁
+
+
+async def _load_tickers(client: httpx.AsyncClient) -> None:
+    raw = await _get_json(client, TICKERS_URL)
+    _ticker_cache.update(map={v["ticker"].upper(): v for v in raw.values()}, ts=time.time())
+
+
 async def _ticker_map(client: httpx.AsyncClient) -> dict[str, dict]:
-    now = time.time()
-    old = _ticker_cache["map"]
-    if old is None or now - _ticker_cache["ts"] > TICKER_TTL:
+    if _ticker_cache["map"] is None:
+        lock = _ticker_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+        async with lock:              # 刚启动时同时来的几个请求只下载一份
+            if _ticker_cache["map"] is None:
+                await _load_tickers(client)
+    elif time.time() - _ticker_cache["ts"] > TICKER_TTL:
+        # 先把下次刷新往后推，再去取：同时来的请求直接用旧表，取到一半被取消也不会每次都重来
+        _ticker_cache["ts"] = time.time() - TICKER_TTL + TICKER_RETRY
         try:
-            raw = await _get_json(client, TICKERS_URL)
+            await _load_tickers(client)
         except EdgarError:
-            if old is None:
-                raise
-            _ticker_cache["ts"] = now - TICKER_TTL + TICKER_RETRY
-            return old
-        _ticker_cache["map"] = {v["ticker"].upper(): v for v in raw.values()}
-        _ticker_cache["ts"] = now
+            pass                      # 旧表照用
     return _ticker_cache["map"]
 
 
@@ -328,8 +348,8 @@ async def _list_filings(
 
 async def build_zip(
     ticker: str, email: str, forms: list[str], dstart: date, dend: date
-) -> tuple[bytes, int]:
-    """下载区间内所有匹配财报，重命名后打成 zip，附 manifest.csv。"""
+) -> tuple[bytes, dict]:
+    """下载区间内所有匹配财报，重命名后打成 zip，附 manifest.csv。返回 (zip, 份数)，份数见 _pack。"""
     ticker = ticker.strip().upper()
     async with _client(email) as client:
         cik, subs = await _submissions(client, ticker)
@@ -339,7 +359,7 @@ async def build_zip(
             raise EdgarError(404, "该时间范围内没有找到符合条件的财报文件")
         if len(picked) > MAX_FILES:
             raise EdgarError(
-                400, f"匹配到 {len(picked)} 个文件，超过单次 {MAX_FILES} 个上限，请缩小时间范围"
+                400, f"匹配到 {len(picked)} 份财报，超过单次 {MAX_FILES} 份上限，请缩小时间范围"
             )
         return await _pack(client, cik, ticker, picked)
 
@@ -461,15 +481,35 @@ async def _htm_attachments(client: httpx.AsyncClient, cik: int, acc: str, primar
         low = name.lower()
         if name == primary or "index" in low or not low.endswith((".htm", ".html")):
             continue
+        if re.fullmatch(r"r\d+\.html?", low):     # 带 XBRL 的申报：EDGAR 给每张报表生成的网页
+            continue
         out.append((name, int(it.get("size") or 0)))
     return out
+
+
+MAX_OLDER_PAGES = 12
+
+
+async def _older_rows(client: httpx.AsyncClient, subs: dict, rows: list[dict],
+                      form_groups: list[tuple[str, ...]], count: int) -> list[dict]:
+    """最近的清单里凑不够 count 份时，从新到旧翻分页补。
+
+    摩根大通一年发两万多份票据，清单只够装一年：要 2 份年报，第二份在第 10 页。"""
+    rows = list(rows)
+    pages = sorted(subs["filings"].get("files") or [], key=lambda p: p["filingTo"], reverse=True)
+    for page in pages[:MAX_OLDER_PAGES]:
+        if all(sum(r["form"] in g for r in rows) >= count for g in form_groups):
+            break
+        rows += _rows(await _get_json(client, SUBMISSIONS_URL.format(name=page["name"])))
+    return rows
 
 
 async def build_zip_latest(
     ticker: str, email: str, form_groups: list[tuple[str, ...]], count: int,
     include_pending_8k: bool = False,
-) -> tuple[bytes, int]:
-    """每组表单（季报组/年报组）各取最新 count 份，打包返回。
+) -> tuple[bytes, dict]:
+    """每组表单（季报组/年报组）各取最新 count 份，打包返回 (zip, 份数)。份数见 _pack，
+    另有 found：每组实际找到几份，可能比要的少。
 
     按报告期倒序取，10-K/20-F、10-Q/6-K 同组互斥（美国公司只会有前者，
     外国发行人只会有后者），所以组内直接取最新即可。
@@ -484,9 +524,10 @@ async def build_zip_latest(
     ticker = ticker.strip().upper()
     async with _client(email) as client:
         cik, subs = await _submissions(client, ticker)
-        rows = _rows(subs["filings"]["recent"])
+        rows = await _older_rows(client, subs, _rows(subs["filings"]["recent"]), form_groups, count)
 
         picked: list[dict] = []
+        found: list[int] = []
         seen: set[str] = set()
         for group in form_groups:
             matches = [r for r in rows if r["form"] in group]
@@ -496,6 +537,7 @@ async def build_zip_latest(
             else:
                 matches.sort(key=lambda r: r["reportDate"] or r["filingDate"], reverse=True)
                 top = matches[:count]
+            found.append(len(top))
             for row in top:
                 if row["accessionNumber"] not in seen:
                     seen.add(row["accessionNumber"])
@@ -508,7 +550,8 @@ async def build_zip_latest(
             if pending:
                 picked.append(pending)
         picked.sort(key=lambda r: r["reportDate"] or r["filingDate"])
-        return await _pack(client, cik, ticker, picked)
+        data, counts = await _pack(client, cik, ticker, picked)
+        return data, {**counts, "found": found}
 
 
 async def _6k_exhibits(client: httpx.AsyncClient, cik: int, acc: str, primary: str) -> list[str]:
@@ -516,6 +559,12 @@ async def _6k_exhibits(client: httpx.AsyncClient, cik: int, acc: str, primary: s
     从 index.json 把附件 htm 一并带上（跳过图片/XBRL 等资源文件）。
     清单取不到时抛错：只给一张封面却说下载完成，比报错更糟。"""
     return [name for name, _ in await _htm_attachments(client, cik, acc, primary)][:MAX_EXHIBITS]
+
+
+async def _40f_exhibits(client: httpx.AsyncClient, cik: int, acc: str, primary: str) -> list[str]:
+    """40-F 的正文多半是封面加交叉引用，财务报表、管理层讨论、年度信息表各是一个附件：带最大的几个。"""
+    big = [x for x in await _htm_attachments(client, cik, acc, primary) if x[1] >= MIN_EX40F]
+    return [name for name, _ in sorted(big, key=lambda x: -x[1])[:MAX_EX40F]]
 
 
 def _plain_text(content: bytes) -> str:
@@ -572,23 +621,39 @@ def _index_exhibits(index_html: str, ex_type: str) -> list[str]:
 
 async def _10k_ex13(client: httpx.AsyncClient, cik: int, acc: str,
                     acc_dashed: str) -> list[str]:
-    """10-K 同一提交里的 EX-13 附件文件名；取不到索引页时返回空（不连累主文档）。"""
-    try:
-        resp = await client.get(INDEX_HTML_URL.format(cik=cik, acc=acc,
-                                                      acc_dashed=acc_dashed))
-        if resp.status_code != 200:
-            return []
-    except httpx.HTTPError:
-        return []
+    """10-K 同一提交里的 EX-13 附件文件名。取不到索引页时抛错：财报就在这个附件里，
+    只给一份主文档却说下载完成，比报错更糟。"""
+    resp = await _get_retry(client, INDEX_HTML_URL.format(cik=cik, acc=acc, acc_dashed=acc_dashed))
     return _index_exhibits(resp.text, "EX-13")[:MAX_EX13]
+
+
+async def _attachments(client: httpx.AsyncClient, cik: int, acc: str, row: dict,
+                       body: bytes) -> tuple[list[str], str, str]:
+    """这份财报要一起带上的附件 -> (文件名, 我们文件名里的标记, manifest 里的说明)。多数 10-K / 10-Q 不用带。"""
+    form, primary = row["form"], row["primaryDocument"]
+    if not primary:
+        return [], "", ""
+    if form == "6-K":
+        return await _6k_exhibits(client, cik, acc, primary), "ex", "exhibit"
+    if form == "40-F":
+        return (await _40f_exhibits(client, cik, acc, primary), "ex",
+                "exhibit, 年报正文：财务报表、管理层讨论、年度信息表")
+    # 10-K 把财报以引用方式并入年报（EX-13）时，主文档里没有报表和附注；判据不成立时零额外请求
+    if form.startswith("10-K") and _incorporates_annual_report(body):
+        return (await _10k_ex13(client, cik, acc, row["accessionNumber"]), "ex13",
+                "exhibit 13, 年报正文：财务报表与附注")
+    return [], "", ""
 
 
 async def _pack(
     client: httpx.AsyncClient, cik: int, ticker: str, picked: list[dict]
-) -> tuple[bytes, int]:
+) -> tuple[bytes, dict]:
+    """-> (zip, {"filings": 几份财报, "files": 几个文件（含附件，不含 manifest）,
+    "skipped": 几个附件在 SEC 的清单里有、文件却取不到})。"""
     buf = io.BytesIO()
     manifest: list[dict] = []
     used: set[str] = set()
+    skipped = 0
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for row in picked:
             acc = row["accessionNumber"].replace("-", "")
@@ -619,11 +684,8 @@ async def _pack(
             doc = row["primaryDocument"] or f"{row['accessionNumber']}.txt"
             url = DOC_URL.format(cik=cik, acc=acc, doc=doc)
 
-            try:
-                resp = await client.get(url)
-                resp.raise_for_status()
-            except httpx.HTTPError as e:
-                raise upstream_error(e, f"{row['form']}（{row['reportDate'] or row['filingDate']}）") from e
+            resp = await _get_retry(
+                client, url, what=f"{row['form']}（{row['reportDate'] or row['filingDate']}）")
 
             period = row["reportDate"] or row["filingDate"]
             ext = "." + doc.rsplit(".", 1)[-1] if "." in doc else ".txt"
@@ -644,55 +706,32 @@ async def _pack(
                 }
             )
 
-            # 10-K 把财报以引用方式并入年报（EX-13）时，主文档里没有报表和附注，
-            # 把 EX-13 一并带上（与 6-K 带 EX-99 同理）；判据不成立时零额外请求
-            if (row["form"].startswith("10-K") and row["primaryDocument"]
-                    and _incorporates_annual_report(resp.content)):
-                for ex in await _10k_ex13(client, cik, acc, row["accessionNumber"]):
-                    ex_url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
-                    ex_resp = await client.get(ex_url)
-                    if ex_resp.status_code != 200:
-                        continue
-                    ex_name = f"{ticker}_{row['form'].replace('/', '')}_{period}_ex13_{ex}"
-                    if ex_name in used:
-                        continue
-                    used.add(ex_name)
-                    zf.writestr(ex_name, ex_resp.content)
-                    manifest.append(
-                        {
-                            "file": ex_name,
-                            "form": f"{row['form']} (exhibit 13, 年报正文：财务报表与附注)",
-                            "reportDate": row["reportDate"],
-                            "filingDate": row["filingDate"],
-                            "accessionNumber": row["accessionNumber"],
-                            "sourceUrl": ex_url,
-                        }
-                    )
-
-            if row["form"] == "6-K" and row["primaryDocument"]:
-                for ex in await _6k_exhibits(client, cik, acc, row["primaryDocument"]):
-                    ex_url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
-                    ex_resp = await _get_retry(client, ex_url, missing_ok=True)
-                    if ex_resp is None:
-                        continue
-                    ex_name = f"{ticker}_6-K_{period}_ex_{ex.rsplit('/', 1)[-1]}"
-                    if ex_name in used:
-                        # 不同提交的附件可能同名（如 ex99-1.htm），加 accession 后缀而不是丢弃
-                        ex_name = f"{ticker}_6-K_{period}_{acc[-6:]}_ex_{ex.rsplit('/', 1)[-1]}"
-                    if ex_name in used:
-                        continue
-                    used.add(ex_name)
-                    zf.writestr(ex_name, ex_resp.content)
-                    manifest.append(
-                        {
-                            "file": ex_name,
-                            "form": "6-K (exhibit)",
-                            "reportDate": row["reportDate"],
-                            "filingDate": row["filingDate"],
-                            "accessionNumber": row["accessionNumber"],
-                            "sourceUrl": ex_url,
-                        }
-                    )
+            names, mark, note = await _attachments(client, cik, acc, row, resp.content)
+            for ex in names:
+                ex_url = DOC_URL.format(cik=cik, acc=acc, doc=ex)
+                ex_resp = await _get_retry(client, ex_url, missing_ok=True)
+                if ex_resp is None:
+                    skipped += 1
+                    continue
+                form, base = row["form"].replace("/", ""), ex.rsplit("/", 1)[-1]
+                ex_name = f"{ticker}_{form}_{period}_{mark}_{base}"
+                if ex_name in used:
+                    # 不同提交的附件可能同名（如 ex99-1.htm），加 accession 后缀而不是丢弃
+                    ex_name = f"{ticker}_{form}_{period}_{acc[-6:]}_{mark}_{base}"
+                if ex_name in used:
+                    continue
+                used.add(ex_name)
+                zf.writestr(ex_name, ex_resp.content)
+                manifest.append(
+                    {
+                        "file": ex_name,
+                        "form": f"{row['form']} ({note})",
+                        "reportDate": row["reportDate"],
+                        "filingDate": row["filingDate"],
+                        "accessionNumber": row["accessionNumber"],
+                        "sourceUrl": ex_url,
+                    }
+                )
 
         out = io.StringIO()
         writer = csv.DictWriter(out, fieldnames=list(manifest[0].keys()))
@@ -700,4 +739,4 @@ async def _pack(
         writer.writerows(manifest)
         zf.writestr("manifest.csv", out.getvalue())
 
-    return buf.getvalue(), len(picked)
+    return buf.getvalue(), {"filings": len(picked), "files": len(manifest), "skipped": skipped}

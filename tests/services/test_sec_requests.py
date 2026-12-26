@@ -111,7 +111,69 @@ def test_ticker_table_refresh_failure_keeps_the_old_table(monkeypatch):
     assert len(calls) == 2
 
 
+def test_ticker_table_is_downloaded_once_when_many_ask(monkeypatch):
+    calls = []
+
+    async def table(req):
+        calls.append(req)
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, json={"0": {"cik_str": 1, "ticker": "abc", "title": "x"}})
+
+    async def many():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(table)) as c:
+            return await asyncio.gather(*(edgar._ticker_map(c) for _ in range(12)))
+    for start in ({"map": None, "ts": 0.0}, {"map": {"OLD": {}}, "ts": 0.0}):
+        calls.clear()
+        monkeypatch.setattr(edgar, "_ticker_cache", dict(start))
+        got = asyncio.run(many())
+        assert len(calls) == 1 and "ABC" in edgar._ticker_cache["map"]
+        # 有旧表时，除了去刷新的那一个，别的都不用等
+        assert sum("OLD" in m for m in got) == (11 if start["map"] else 0)
+
+
+def test_slow_sec_does_not_restart_the_name_download(monkeypatch):
+    """手机端只等几秒，等不到就先不显示名字；下载接着跑，下一次请求就有了。"""
+    from app.mobile import context
+    calls = []
+
+    async def slow(req):
+        calls.append(req)
+        await asyncio.sleep(0.15)
+        return httpx.Response(200, json={"0": {"cik_str": 1, "ticker": "ABC", "title": "x"}})
+
+    async def nothing(_wait):
+        return None
+    monkeypatch.setattr(edgar, "_ticker_cache", {"map": None, "ts": 0.0})
+    monkeypatch.setattr(edgar, "contact_email", lambda: "t@example.com")
+    monkeypatch.setattr(edgar, "_client", lambda email: httpx.AsyncClient(transport=httpx.MockTransport(slow)))
+    monkeypatch.setattr(context.symbol_dir, "ensure", nothing)
+    monkeypatch.setattr(context, "NAMES_TIMEOUT", 0.05)
+
+    async def go():
+        for _ in range(2):
+            await context.ensure_names()
+        assert edgar._ticker_cache["map"] is None
+        await asyncio.sleep(0.2)
+    asyncio.run(go())
+    assert len(calls) == 1 and context.company_name("ABC") == "x"
+
+
+@pytest.mark.parametrize("raw, ok", [
+    ("a@example.com\n".encode("utf-8-sig"), True), ("a@example.com".encode("utf-16"), False),
+    ("a@example.com".encode("utf-16-le"), False), ("张@example.com".encode(), False), (b"", False)])
+def test_contact_email_file_encodings(monkeypatch, tmp_path, raw, ok):
+    monkeypatch.delenv("SEC_EMAIL", raising=False)
+    monkeypatch.setattr(edgar, "__file__", str(tmp_path / "app" / "core" / "edgar.py"))
+    (tmp_path / ".sec_email").write_bytes(raw)
+    if ok:
+        assert edgar.contact_email() == "a@example.com"
+        return
+    with pytest.raises(edgar.EdgarError, match="重新存成 UTF-8" if raw else "未配置"):
+        edgar.contact_email()
+
+
 def test_download_names_the_filing_that_failed(monkeypatch):
+    monkeypatch.setattr(edgar, "RETRY_WAITS", (0.0,))
     row = {"form": "10-K", "accessionNumber": "0-0-1", "primaryDocument": "a.htm",
            "reportDate": "2025-12-31", "filingDate": "2026-02-01"}
 

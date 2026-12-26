@@ -112,14 +112,22 @@ def scan_meta(scan: dict | None) -> dict | None:
 NAMES_TIMEOUT = 4.0
 
 
+_names_task: asyncio.Task | None = None
+
+
 async def ensure_names() -> None:
     """代码表没在内存里（或过期了）就取一次。取不到不报错 —— 名字只是附加信息，
-    没配 SEC 邮箱、SEC 不通、超时，都只是这次不显示名字。"""
+    没配 SEC 邮箱、SEC 不通、超时，都只是这次不显示名字。等不到不取消下载，
+    同一时间只取一份：SEC 慢的时候，下一次请求就有了。"""
+    global _names_task
     try:
         async def load():
             async with edgar._client(edgar.contact_email()) as client:
                 await edgar._ticker_map(client)
-        await asyncio.gather(asyncio.wait_for(load(), NAMES_TIMEOUT),
+        if _names_task is None or _names_task.done():
+            _names_task = asyncio.create_task(load())
+            _names_task.add_done_callback(lambda t: t.cancelled() or t.exception())   # 失败了没人等也不报警告
+        await asyncio.gather(asyncio.wait_for(asyncio.shield(_names_task), NAMES_TIMEOUT),
                              symbol_dir.ensure(NAMES_TIMEOUT), return_exceptions=True)
     except Exception:  # noqa: BLE001
         pass
