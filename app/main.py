@@ -80,6 +80,7 @@ async def company(ticker: str):
 async def download(req: DownloadRequest) -> Response:
     email = edgar.contact_email()
     form_groups: list[tuple[str, ...]] = []
+    short = ""
     if "quarterly" in req.report_types:
         form_groups.append(edgar.QUARTER_FORMS)
     if "annual" in req.report_types:
@@ -90,9 +91,12 @@ async def download(req: DownloadRequest) -> Response:
     ticker = req.ticker.strip().upper()
 
     if req.mode == "latest":
-        data, count = await edgar.build_zip_latest(
+        data, counts = await edgar.build_zip_latest(
             ticker, email, form_groups, req.latest_count
         )
+        # 上市不久的公司凑不够：annual=1 = 年报只找到 1 份（响应头只能放英文）
+        short = ",".join(f"{'quarterly' if g is edgar.QUARTER_FORMS else 'annual'}={n}"
+                         for g, n in zip(form_groups, counts["found"]) if n < req.latest_count)
         filename = f"{ticker}_latest{req.latest_count}.zip"
     else:
         if req.start_year is None or req.start_quarter is None:
@@ -105,15 +109,18 @@ async def download(req: DownloadRequest) -> Response:
             dend = edgar.quarter_end(req.end_year, req.end_quarter or 4)
         if dend < dstart:
             raise edgar.EdgarError(400, "结束时间早于开始时间")
-        data, count = await edgar.build_zip(ticker, email, forms, dstart, dend)
+        data, counts = await edgar.build_zip(ticker, email, forms, dstart, dend)
         filename = f"{ticker}_filings_{dstart:%Y%m%d}-{dend:%Y%m%d}.zip"
     return Response(
         content=data,
         media_type="application/zip",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-File-Count": str(count),
-            "Access-Control-Expose-Headers": "X-File-Count",
+            "X-File-Count": str(counts["files"]),
+            "X-Filing-Count": str(counts["filings"]),
+            "X-Skipped-Count": str(counts["skipped"]),
+            "X-Short": short,
+            "Access-Control-Expose-Headers": "X-File-Count, X-Filing-Count, X-Skipped-Count, X-Short",
         },
     )
 

@@ -209,7 +209,7 @@
     </div>
     <div class="type-card selected" id="typeA" data-type="annual">
       <div class="icon">📚</div>
-      <div class="t">10-K / 20-F</div>
+      <div class="t">10-K / 20-F / 40-F</div>
       <div class="d">年度报告</div>
     </div>
   </div>
@@ -434,7 +434,12 @@ $("btn").addEventListener("click", async () => {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.detail || `请求失败（HTTP ${res.status}）`);
     }
-    const count = res.headers.get("X-File-Count") || "?";
+    const n = (k) => +(res.headers.get(k) || 0);
+    const files = n("X-File-Count"), filings = n("X-Filing-Count"), skipped = n("X-Skipped-Count");
+    const short = (res.headers.get("X-Short") || "").split(",").filter(Boolean).map(s => {
+      const [kind, got] = s.split("=");
+      return `${kind === "annual" ? "年报" : "季报"}只找到 ${got} 份`;
+    });
     const blob = await res.blob();
     const cd = res.headers.get("Content-Disposition") || "";
     const m = cd.match(/filename="([^"]+)"/);
@@ -443,7 +448,10 @@ $("btn").addEventListener("click", async () => {
     a.download = m ? m[1] : `${ticker}_filings.zip`;
     a.click();
     URL.revokeObjectURL(a.href);
-    setStatus("ok", `完成：共 ${count} 个文件，已重命名并打包（含 manifest.csv）`);
+    const extra = files - filings;
+    setStatus("ok", `完成：${filings} 份财报${extra > 0 ? `，连附件共 ${files} 个文件` : ""}，已重命名并打包（含 manifest.csv）`
+      + (short.length ? `。要 ${payload.latest_count} 份，${short.join("，")}` : "")
+      + (skipped ? `。有 ${skipped} 个附件 SEC 列了但取不到，没有放进包里` : ""));
   } catch (e) {
     setStatus("err", e.message);
   } finally {

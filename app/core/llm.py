@@ -24,7 +24,7 @@ openai。都没有 = 没配，enabled() 是 False，调用的地方自己决定�
                      服务回 400 / 422 说不支持就退到 json_object，再不支持就只靠提示词；
                      也可以写死 schema / object / none
   LLM_MAX_TOKENS     回答的上限。anthropic 默认 32000；另两种默认不传，用服务自己的默认
-  LLM_TIMEOUT        一次请求最多等几秒，默认 180
+  LLM_TIMEOUT        一次请求最多等几秒，默认 180。超时、限流、服务端出错会再试一次，所以换后备之前最多等两倍
   LLM_FALLBACK_PROVIDER / _MODEL / _API_KEY / _BASE_URL
                      后备：首选没成功时换它再试一次。只设 _MODEL = 同一家换个模型；
                      设了 _PROVIDER = 换一家（那一家的 key 和地址用带 FALLBACK 的这几个变量，
@@ -55,6 +55,7 @@ ANTHROPIC_MODEL = "claude-opus-5-5"
 ANTHROPIC_EFFORT = "medium"
 ANTHROPIC_MAX_TOKENS = 32000
 TIMEOUT = 180.0
+RETRIES = 1        # SDK 默认重试 2 次，超时也算：首选卡住时要等三个 LLM_TIMEOUT 才轮到后备
 JSON_MODES = ("schema", "object", "none")
 # 模型的安全分类器偶尔会误拒一个请求：让 API 自己换到推荐的后备模型重跑
 ANTHROPIC_FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -201,6 +202,15 @@ def status() -> dict:
 # ---------------------------------------------------------------- 读模型的回答
 
 _THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.S | re.I)
+_THINK_END_RE = re.compile(r"</think(?:ing)?>", re.I)
+
+
+def _loads(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
 
 
 def parse_json_text(text: str) -> dict:
@@ -211,6 +221,12 @@ def parse_json_text(text: str) -> dict:
         data = json.loads(body)
     except ValueError:
         start, end = body.find("{"), body.rfind("}")
+        tail = _THINK_END_RE.split(body)[-1]
+        if tail != body and not (start < len(body) - len(tail) <= end and _loads(body[start:end + 1])):
+            # 有的服务只留下 </think>、不带开头：前面的思考里也有花括号，会取错，去掉。
+            # 正经的 JSON 里也可能写着这几个字，所以先看整段读不读得通
+            body = tail
+            start, end = body.find("{"), body.rfind("}")
         if start < 0 or end <= start:
             raise LLMError("模型的回答里没有 JSON") from None
         try:
@@ -245,7 +261,8 @@ async def _call_anthropic(spec: Spec, system: str, user: str, schema: dict, name
                                       "format": fmt}}
     # 没给 key 时传 None，让 SDK 按它自己的顺序去找（环境变量、ant auth login 的配置……）
     client = anthropic.AsyncAnthropic(api_key=spec.api_key or None,
-                                      base_url=spec.base_url or None, timeout=spec.timeout)
+                                      base_url=spec.base_url or None, timeout=spec.timeout,
+                                      max_retries=RETRIES)
 
     async def run(open_stream, request):
         # 流式：新闻稿加思考可能要跑一两分钟，非流式容易撞上 HTTP 超时
@@ -324,7 +341,8 @@ async def _call_openai(spec: Spec, system: str, user: str, schema: dict, name: s
 
     # 本机起的服务不查 key，但 SDK 不许空着
     client = openai.AsyncOpenAI(api_key=spec.api_key or "not-needed",
-                                base_url=spec.base_url or None, timeout=spec.timeout)
+                                base_url=spec.base_url or None, timeout=spec.timeout,
+                                max_retries=RETRIES)
     modes = _json_modes(spec)
     try:
         for i, mode in enumerate(modes):
@@ -355,6 +373,8 @@ async def _call_openai(spec: Spec, system: str, user: str, schema: dict, name: s
     finally:
         await client.close()
 
+    if not hasattr(resp, "choices"):      # 回了 200 的网页：SDK 原样给一段字符串
+        raise LLMError("接口回的不是 Chat Completions 的格式，检查 LLM_BASE_URL（多半要以 /v1 结尾）")
     choice = resp.choices[0] if resp.choices else None
     if choice is None:
         raise LLMError("模型没有给出回答")
