@@ -116,6 +116,17 @@ def test_ttm_missing_values_stay_none():
     assert ms.trim_financials({**WEB, "ttm": None})["ttm"]["fcf"] is None
 
 
+def test_ttm_gaps_and_caveats_become_notes():
+    """手机的大数字旁边没有注记的位置：没出数、口径有话要说的，写进页面下面的说明。"""
+    ttm = {"revenue": {"value": None, "error": "口径不一致：2026-10-22 的申报重述了以前各期"},
+           "net_income": {"value": 110.0}, "cfo": {"value": None, "error": "口径滞后：最新期 2023-03-31"}}
+    notes = ms.trim_financials({**WEB, "ttm": ttm})["notes"]
+    assert notes == ["最近十二个月的营收没有给数——口径不一致：2026-10-22 的申报重述了以前各期",
+                     "最近十二个月的经营现金流没有给数——口径滞后：最新期 2023-03-31"]
+    bank = ms.trim_financials({**WEB, "bank_format": True, "ttm": ttm})["notes"]
+    assert len(bank) == 2 and "经营现金流含贷款发放" in bank[1]           # 银行本来就不给现金流
+
+
 def test_segments_is_trimmed(stub):
     client, h, calls = stub
     d = client.get("/api/m/segments/ABC", headers=h).json()
@@ -318,6 +329,9 @@ def test_waterfall_bank_labels_and_missing_inputs():
     bare = _wf(cogs=[None, None], rnd=[None, None], sga=[None, None], opex=[None, None],
                op_income=[None, None], pretax_income=[None, None], income_tax=[None, None])
     assert [(x["name"], x["val"]) for x in bare] == [("营收", 120.0), ("其他(税后)", -87.0), ("净利润", 33.0)]
+    # 有税前、没有营业利润（CVX）：中间那块含没列出来的经营费用，不能叫营业外
+    names = [x["name"] for x in _wf(op_income=[None, None])]
+    assert "其他费用及营业外" in names and "营业外损益" not in names and "营业利润" not in names
 
 
 def test_waterfall_matches_the_web_dashboard():
@@ -340,6 +354,7 @@ def test_waterfall_matches_the_web_dashboard():
                     "opex": [70.0, 80.0]}},
         {**WEB, "income": {**WEB["income"], "opex": [5.0, 9.0], "pretax_income": [None, None]}},
         {**WEB, "income": {**WEB["income"], "net_income": [-25.0, -33.0], "income_tax": [None, None]}},
+        {**WEB, "income": {**WEB["income"], "op_income": [None, None]}},
     ]
     script = fn + "\nconst cases = " + json.dumps(cases) + \
         ";\nconsole.log(JSON.stringify(cases.map(d => [0, 1].map(i => wfItems(d, i)))));"

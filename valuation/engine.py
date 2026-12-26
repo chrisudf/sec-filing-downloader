@@ -19,6 +19,7 @@ import sys
 from datetime import date, timedelta
 
 import holdings_evidence
+from xbrl_basis import consecutive
 
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 facts = json.load(open(sys.argv[2], encoding="utf-8"))
@@ -1042,7 +1043,7 @@ def dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0):
 def amort_ttm_musd(facts):
     """无形资产摊销 TTM（$M）-> (value|None, note)。（0030，SOTP 诊断用）
 
-    最近 4 个连续季度（间隔 80-100 天）直加；季度不齐时退回最新财年并注明口径；
+    最近 4 个连续季度直加；季度不齐时退回最新财年并注明口径；
     都没有返回 None——调用方据此**不出**加回诊断，不拿 0 冒充"没有摊销"。
 
     时效闸（相对 facts.data_latest）：季度序列末季须在 120 天内、年度须在 455 天内。
@@ -1056,8 +1057,7 @@ def amort_ttm_musd(facts):
         return (date.fromisoformat(anchor) - date.fromisoformat(end)).days <= max_days
     q = sorted(((facts or {}).get("amortization_quarterly") or {}).items())[-4:]
     if len(q) == 4 and all(_isnum(v) for _, v in q) and _fresh(q[-1][0], 120):
-        ends = [date.fromisoformat(k) for k, _ in q]
-        if all(80 <= (b - a).days <= 100 for a, b in zip(ends, ends[1:])):
+        if consecutive([k for k, _ in q]):
             return sum(v for _, v in q) / 1e6, f"TTM（{q[0][0]}~{q[-1][0]} 四季）"
     a = sorted(((facts or {}).get("amortization_annual") or {}).items())
     if a and _isnum(a[-1][1]) and _fresh(a[-1][0], 455):

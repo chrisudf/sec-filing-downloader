@@ -214,7 +214,7 @@ def test_q4_eps_guard_wired_into_build_facts():
     # 单元用例只测纯函数，删掉调用行整套仍绿（评审 mutation 实测）
     import inspect
     from valuation.fetch_facts import build_facts
-    assert "_guard_derived_q4_eps(out)" in inspect.getsource(build_facts)
+    assert "_guard_derived_q4_eps(out, " in inspect.getsource(build_facts)
 
 
 # =====================================================================
@@ -281,14 +281,16 @@ def test_dividends_fill_never_overwrites():
     assert q == {"2026-03-31": 100e6}
 
 
-def test_fill_ytd_differencing_only_for_ytd_flow_items():
-    """非现金流科目（ytd_flow=False）的 fill 不做差分：net_income 的
-    ProfitLoss 回退是离散期口径，差分会算出垃圾。"""
-    assert SPEC["net_income"]["ytd_flow"] is False
+def test_fill_tag_quarters_solved_from_its_own_cumulative():
+    """回退标签只报了累计数时，同一个标签内相减得到当季（KR、ACI 的第二、第四季就靠这个）；
+    申报里印了当季数的，永远用印的那个。"""
     facts = {"ProfitLoss": F(("2026-01-01", "2026-03-31", 10e6, "2026-04-30"),
                              ("2026-01-01", "2026-06-30", 25e6, "2026-07-30"))}
     _, q = assemble_series(facts, "net_income")
-    assert "2026-06-30" not in q or q["2026-06-30"] == 25e6
+    assert q == {"2026-03-31": 10e6, "2026-06-30": 15e6}
+    facts["ProfitLoss"]["units"]["USD"] += F(
+        ("2026-04-01", "2026-06-30", 16e6, "2026-07-30"))["units"]["USD"]
+    assert assemble_series(facts, "net_income")[1]["2026-06-30"] == 16e6
 
 
 # =====================================================================
@@ -308,8 +310,8 @@ def _cohr_out(**over):
     sga 1,044.6（$M，按原始美元喂）。"""
     def q(total):
         return {k: total * 1e6 / 4 for k in _W}
-    d = {"cogs_quarterly": q(4449.1), "rnd_quarterly": q(723.0),
-         "sga_quarterly": q(1044.6)}
+    d = {"revenue_quarterly": q(7118.2), "cogs_quarterly": q(4449.1),
+         "rnd_quarterly": q(723.0), "sga_quarterly": q(1044.6)}
     d.update(over)
     return d
 

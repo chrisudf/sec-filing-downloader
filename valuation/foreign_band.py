@@ -55,9 +55,10 @@ def foreign_shape(inputs):
     if inputs.get("taxonomy") == "ifrs-full":
         return True
     facts = inputs["facts"]
-    units = {u for t in pb.NI_TAGS for u in (facts.get(t) or {}).get("units", {})}
-    return bool(pb.pick(facts, pb.NI_TAGS, "annual", units)) and \
-        not pb.pick(facts, pb.NI_TAGS, "quarterly", units)
+    tags = pb.NI_TAGS + pb.NI_FILL
+    units = {u for t in tags for u in (facts.get(t) or {}).get("units", {})}
+    return bool(pb.pick(facts, tags, "annual", units)) and \
+        not pb.pick(facts, tags, "quarterly", units)
 
 
 def parse_yahoo_quarters(df):

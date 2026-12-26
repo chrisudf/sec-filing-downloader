@@ -281,3 +281,11 @@ def test_compute_band_class_dimension_keys_off_net_income():
         compute_band("REVX", "x@example.com", years=5, basis="trailing", metric="rps",
                      inputs=_inputs(_no_share_facts(with_ni=False), _hist()))
     assert "股份类别维度" not in str(ei.value)
+
+
+def test_missing_ttm_error_says_why():
+    from app.services.valuation_service import _gap_reasons
+    ttm = {"revenue": {"value": None, "error": "口径不一致：2026-10-22 的申报重述了以前各期"},
+           "net_income": {"value": 1.0}}
+    assert _gap_reasons(ttm, ["revenue"]) == "。revenue：口径不一致：2026-10-22 的申报重述了以前各期"
+    assert _gap_reasons(ttm, ["股东权益（TBV 原料）"]) == ""

@@ -589,3 +589,127 @@ def test_spec_ifrs_chart_items_declared():
     assert SPEC_IFRS["income_tax"]["tags"] == ["IncomeTaxExpenseContinuingOperations"]
     assert SPEC_IFRS["buyback"]["no_q4"] and SPEC_IFRS["dividends"]["no_q4"]
     assert "total_debt" not in SPEC_IFRS and "lt_debt_noncurrent" not in SPEC_IFRS
+
+
+# ---------------------------------------------------------------- 季度长度、口径、TTM 每股收益
+# 形状取自真实公司：COST 第四季 16–17 周、JEF 缺一季、HON/JNJ 剥离后只重述了几期、DEO 换过申报货币
+
+def _q(ends, base=1e9):
+    f = _facts()
+    for name, k in (("revenue", 1.0), ("cogs", 0.4), ("op_income", 0.3), ("net_income", 0.2)):
+        f[name + "_quarterly"] = {e: base * k for e in ends}
+    f["cfo_quarterly"], f["capex_quarterly"] = {}, {}
+    f["revenue_annual"] = {f"20{y}-12-31": 4e9 for y in range(20, 26)}
+    return f
+
+
+COST_Q = ["2025-08-31", "2025-11-23", "2026-02-15", "2026-05-10", "2026-08-30", "2026-11-22"]
+
+
+def _warn(f, freq="quarterly", years=3):
+    return fs._reshape(f, {"name": "T"}, freq, years)["warning"]
+
+
+def test_sixteen_week_quarter_is_not_a_gap():
+    assert _warn(_q(COST_Q)) is None
+
+
+def test_gap_notice_names_the_hole():
+    w = _warn(_q(["2025-08-31", "2025-11-30", "2026-05-31", "2026-08-31"]))
+    assert "Nov '25 到 May '26 之间缺季度数据" in w and "重组" not in w      # 年报历史够长，不是新主体
+
+
+def test_restatement_notice_names_the_shorter_side():
+    f = _q(COST_Q)
+    era = dict.fromkeys(COST_Q, 0)
+    f["revenue_basis"] = {"breaks": [{"filed": "2026-10-22", "ratio": 0.5, "major": True}],
+                          "quarterly": {**era, COST_Q[-1]: 1}, "annual": {}}
+    w = _warn(f)
+    assert "2026-10-22" in w and "图里 Nov '26 是新口径，其余还是原来的" in w
+    f["revenue_basis"]["quarterly"] = {**dict.fromkeys(COST_Q, 1), COST_Q[0]: 0}
+    assert "图里 Aug '25 是原来的口径，其余是新的" in _warn(f)
+    f["revenue_basis"]["quarterly"] = dict.fromkeys(COST_Q, 1)              # 画出来的都是新口径
+    assert _warn(f) is None
+
+
+def test_currency_switch_notice_only_when_history_is_short():
+    f = _q(COST_Q)
+    f["currency_switch"] = {"currency": "GBP", "through": "2023-06-30"}
+    assert "Jun '23 及以前用 GBP 申报" in _warn(f)                          # 要 12 季，只有 6 季
+    f["revenue_annual"] = {f"20{y}-06-30": 4e9 for y in range(23, 27)}
+    assert _warn(f, "annual", 3) is None
+
+
+def test_sanity_sentences_reach_the_page():
+    f = _q(COST_Q)
+    f["sanity"] = ["TTM 净利大于营收"]
+    assert _warn(f) == "TTM 净利大于营收"
+
+
+def test_items_on_another_basis_are_left_blank():
+    """JNJ 2022 上半年：营收重述过、成本没有，照除毛利率是 62%，实际 69%。"""
+    f = _q(COST_Q)
+    f["mixed_basis"] = {"quarterly": {"cogs": [COST_Q[1]], "op_income": [COST_Q[2]]}, "annual": {}}
+    inc = fs._reshape(f, {"name": "T"}, "quarterly", 3)["income"]
+    assert inc["cogs"][1] is None and inc["margins"]["gross"][1] is None
+    assert inc["op_income"][2] is None and inc["margins"]["operating"][2] is None
+    assert inc["margins"]["gross"][0] == pytest.approx(0.6)
+    assert inc["revenue"] == [1e9] * 6                                    # 营收照画
+
+
+def test_cost_and_gross_profit_fill_each_other():
+    """HON：2024 年各季毛利跟着营收重述了、成本没有；去年第三季反过来。两者相加就是营收。"""
+    f = _q(COST_Q)
+    f["gross_profit_quarterly"] = {COST_Q[1]: 0.55e9, COST_Q[3]: 0.7e9}
+    f["mixed_basis"] = {"quarterly": {"cogs": [COST_Q[1]], "gross_profit": [COST_Q[3]]}, "annual": {}}
+    inc = fs._reshape(f, {"name": "T"}, "quarterly", 3)["income"]
+    assert inc["cogs"][1] == pytest.approx(0.45e9) and inc["margins"]["gross"][1] == pytest.approx(0.55)
+    assert inc["margins"]["gross"][3] == pytest.approx(0.6)               # 用没混口径的成本
+    f["cogs_quarterly"] = {}
+    f["gross_profit_quarterly"] = dict.fromkeys(COST_Q, 0.5e9)            # 从不标成本的不替它补
+    assert fs._reshape(f, {"name": "T"}, "quarterly", 3)["income"]["cogs"] == [None] * 6
+
+
+def _eps(q, annual=None, **ttm):
+    return fs._ttm_eps({"eps_diluted_quarterly": q, "eps_diluted_annual": annual or {}, "ttm": ttm})
+
+
+def test_ttm_eps_must_end_with_revenue():
+    rev = {"value": 4e9, "end": "2026-11-22"}
+    q = dict(zip(COST_Q, (5.87, 4.5, 4.58, 4.28, 6.4, 4.94)))
+    e = _eps(q, revenue=rev)
+    assert e["value"] == pytest.approx(4.58 + 4.28 + 6.4 + 4.94) and e["end"] == "2026-11-22"
+    # 最新一季的每股收益推不出来：不拿更早的四季顶上（JEF 曾和旁边的净利差着两个季度）
+    late = _eps({k: v for k, v in q.items() if k != COST_Q[-1]}, revenue=rev)
+    assert late == {"value": None, "error": "口径滞后：最新期 2026-08-30"}
+    hole = _eps({k: v for k, v in q.items() if k not in (COST_Q[1], COST_Q[3])}, revenue=rev)
+    assert hole["value"] is None and "不全" in hole["error"]
+
+
+def test_ttm_eps_follows_the_fiscal_year_fallback():
+    rev = {"value": 28e9, "end": "2025-06-30", "fiscal": True, "note": "= FY(2025-06-30)"}
+    e = _eps({}, {"2025-06-30": 1.058}, revenue=rev)
+    assert (e["value"], e["fiscal"], e["note"]) == (1.06, True, "= FY(2025-06-30)")
+    assert _eps({}, {}, revenue=rev) is None                              # 一期都没有：页面显示 —
+
+
+def test_ttm_eps_without_revenue_uses_net_income_window():
+    q = dict(zip(COST_Q, (1.0,) * 6))
+    e = _eps(q, revenue={"value": None, "error": "口径不一致"}, net_income={"value": 1.0, "end": COST_Q[-1]})
+    assert e["value"] == 4.0
+
+
+def test_ttm_notes_merge_items_that_share_a_reason():
+    ttm = {"revenue": {"value": None, "error": "口径不一致"}, "capex": {"value": None, "error": "口径不一致"},
+           "net_income": {"value": 1.0, "note": "= FY(2025-06-30)", "caveat": True},
+           "eps_diluted": {"value": 1.0, "note": "四季 EPS 直加"}, "cfo": {"value": 2.0}}
+    assert fs.ttm_notes(ttm) == ["最近十二个月的营收、资本开支没有给数——口径不一致",
+                                 "最近十二个月的净利：= FY(2025-06-30)"]
+    assert fs.ttm_notes({}) == []
+
+
+def test_finance_lease_window_accepts_sixteen_week_quarter():
+    f = _fl_facts(dict.fromkeys(COST_Q, 1e6), cfo_end=COST_Q[-1])
+    f["cfo_quarterly"] = dict.fromkeys(COST_Q, 1e9)
+    st = fs._finance_lease_status(f)
+    assert st["status"] == "ok" and st["ttm_principal"] == pytest.approx(4e6)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from app.services.valuation_checks import SOTP_SEG1_CAP, _isnum, _seg_label
+from valuation.xbrl_basis import basis_split
 
 
 def _add_months(d: date, n: int) -> date:
@@ -210,6 +211,24 @@ def _oie_lines(facts: dict) -> list[str]:
                      + "与财报原文为准")
     return lines
 
+def _ttm_lines(facts: dict) -> list[str]:
+    """TTM 一行数；没出数的写「缺」并说原因（以前印成 0，看不出是空缺还是真的零），口径有话
+    要交代的（退回了财年、混着旧口径）也带上。最近八季营收新旧口径混着时单独说一句。"""
+    ttm = facts["ttm"]
+    vals = {k: v["value"] / 1e6 if v.get("value") is not None else "缺" for k, v in ttm.items()}
+    lines = [f"TTM: {vals}"]
+    for k, v in ttm.items():
+        text = v.get("error") if v.get("value") is None else v.get("note") if v.get("caveat") else None
+        if text:
+            lines.append(f"  {k} TTM {'缺' if v.get('value') is None else '口径'}：{text}")
+    split = basis_split(facts.get("revenue_basis"), "quarterly",
+                        list(facts["revenue_quarterly"])[-8:])
+    if split:
+        lines.append(f"  营收口径: {split['filed']} 的申报按新口径（剥离、并入业务后）重述了以前各期，"
+                     f"{'、'.join(split['old'])} 还是原来的口径，不能和其余各季直接比增速、利润率")
+    return lines
+
+
 def _compact_facts(facts: dict) -> str:
     """给判断层的事实摘要：年度尾6 + 季度尾8（含 净利/营业利润 比，暴露一次性项目）
     + 年度 FCF 利润率表 + OI&E 组件与残差行（v4 注入）。"""
@@ -231,18 +250,21 @@ def _compact_facts(facts: dict) -> str:
     lines += _fcf_hist_lines(facts)
     lines.append("季度尾8 (期末: 营收/营业利润/净利 | 净利÷营业利润——比值异常=有一次性项目):")
     qtail = list(facts["revenue_quarterly"])[-8:]
+    mixed = ((facts.get("mixed_basis") or {}).get("quarterly") or {}).get("op_income", ())
     for k in qtail:
         op = facts["op_income_quarterly"].get(k, 0)
         ni = facts["net_income_quarterly"].get(k, 0)
         ratio = f"{ni/op:.2f}" if op else "n/a"
         lines.append(f"  {k}: {facts['revenue_quarterly'][k]/1e6:,.0f} / {op/1e6:,.0f}"
-                     f"{'*' if k in der_q else ''} / {ni/1e6:,.0f} | {ratio}")
+                     f"{'*' if k in der_q else ''}{'†' if k in mixed else ''} / {ni/1e6:,.0f} | {ratio}")
+    if set(mixed) & set(qtail):
+        lines.append("  † = 这一季营收已按新口径重述、营业利润还是原来的口径，两个数不能相除")
     if der_q & set(qtail) or der_a & {k for k, _ in ann}:
         lines.append("  * = 营业利润为推导值（营收−营业成本−研发−销售管理），发行人未申报 "
                      "OperatingIncomeLoss；可能漏掉公式外的营业项（IP 收入、单列摊销/重组），"
                      "比值与下方残差行同样基于推导值，异常时以 SECTIONS 利润表原文为准")
     lines += _oie_lines(facts)
-    lines.append(f"TTM: { {k: (v.get('value') or 0)/1e6 for k, v in facts['ttm'].items()} }")
+    lines += _ttm_lines(facts)
     bs = []
     for label, key in (("现金", "cash_instant"), ("短期证券", "st_securities_instant"),
                        ("长期有价证券", "lt_securities_instant"), ("长期债务", "lt_debt_instant"),
@@ -331,7 +353,7 @@ def _compact_facts_financials(facts: dict) -> str:
         lines.append(f"  {k}: {rev/1e6:,.0f} / "
                      f"{facts['pretax_income_quarterly'].get(k, 0)/1e6:,.0f} / "
                      f"{ni/1e6:,.0f} | {nm}")
-    lines.append(f"TTM: { {k: (v.get('value') or 0)/1e6 for k, v in facts['ttm'].items()} }")
+    lines += _ttm_lines(facts)
     eq = facts.get("equity_instant") or {}
     gw = facts.get("goodwill_instant") or {}
     it = facts.get("intangibles_instant") or {}

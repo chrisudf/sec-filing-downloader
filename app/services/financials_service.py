@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from valuation.fetch_facts import FactsError, build_facts  # noqa: E402
+from valuation.xbrl_basis import (Q_GAP_MAX, basis_split, consecutive,  # noqa: E402
+                                  days_between)
 
 router = APIRouter()
 
@@ -257,9 +259,7 @@ def _finance_lease_status(facts: dict) -> dict | None:
     if cfo.get("value") is None or not end:
         return None
     qs = sorted(k for k in (facts.get("cfo_quarterly") or {}) if k <= end)[-4:]
-    if len(qs) < 4 or qs[-1] != end or not all(
-            80 <= (date.fromisoformat(b) - date.fromisoformat(a)).days <= 100
-            for a, b in zip(qs, qs[1:])):
+    if len(qs) < 4 or qs[-1] != end or not consecutive(qs):
         return None
     flq = facts.get("finance_lease_principal_quarterly") or {}
     have = [e for e in qs if e in flq]
@@ -379,6 +379,79 @@ def _ifrs_gaps(out: dict) -> list[str]:
             if not any(v is not None for v in out[grp][key])]
 
 
+def _ttm_eps(facts: dict) -> dict | None:
+    """TTM 每股收益 = 四季直加（与 净利 ÷ 股本 略有差，注记说明），截止日必须和 TTM 营收、
+    净利同一天。第四季常常推不出每股收益，以前会拿更早的四季顶上，和旁边的净利差着一两个季度，
+    页面也没说。整张 TTM 表退回财年时用年报的每股收益。一期都没有返回 None。"""
+    ttm = facts.get("ttm") or {}
+    lead = next((e for e in (ttm.get("revenue") or {}, ttm.get("net_income") or {})
+                 if e.get("value") is not None), {})
+    end, q = lead.get("end") or "", facts.get("eps_diluted_quarterly") or {}
+    a = facts.get("eps_diluted_annual") or {}
+    if not q and not a:
+        return None
+    if lead.get("fiscal") and end in a:
+        return {"value": round(a[end], 2), "end": end, "fiscal": True, "caveat": True,
+                "note": lead.get("note")}
+    last4 = [k for k in sorted(q) if k <= end][-4:]
+    if len(last4) == 4 and last4[-1] == end and consecutive(last4):
+        return {"value": round(sum(q[k] for k in last4), 2), "end": end, "quarters": last4,
+                "note": "四季 EPS 直加"}
+    if not end:
+        return None
+    if last4 and last4[-1] == end:
+        return {"value": None, "error": "最近四季的每股收益不全"}
+    return {"value": None, "error": f"口径滞后：最新期 {max([*q, *a])}"}
+
+
+def ttm_notes(ttm: dict) -> list[str]:
+    """最近十二个月那几个大数里，没出数的说原因、有话要交代的说清楚。一句话对应几个科目时合成
+    一句。手机上的大数字旁边没有注记的位置，网页是每张卡片自己带。纯函数。"""
+    said: dict = {}
+    for key, label in (("revenue", "营收"), ("net_income", "净利"), ("cfo", "经营现金流"),
+                       ("capex", "资本开支"), ("eps_diluted", "每股收益")):
+        e = ttm.get(key) or {}
+        text = e.get("error") if e.get("value") is None else e.get("note") if e.get("caveat") else None
+        if text:
+            said.setdefault((e.get("value") is None, text), []).append(label)
+    return [f"最近十二个月的{'、'.join(labels)}" + (f"没有给数——{text}" if blank else f"：{text}")
+            for (blank, text), labels in said.items()]
+
+
+def _span(ends: list[str]) -> str:
+    names = [period_label(e) for e in ends]
+    return "、".join(names) if len(names) <= 4 else f"{names[0]} 到 {names[-1]} 这 {len(names)} 期"
+
+
+def _notices(facts: dict, freq: str, ends: list[str], wanted: int) -> list[str]:
+    """页面上那一行提示，每件事一句：缺季度、新旧口径混着、换过申报货币、数字对不上。
+    只说和正在画的这几期有关的，没事就是空列表。纯函数。"""
+    out = []
+    holes = [(a, b) for a, b in zip(ends, ends[1:]) if days_between(a, b) > Q_GAP_MAX] \
+        if freq == "quarterly" else []
+    if holes and (facts.get("annual_form") or "") in FPI_FORMS:
+        # 外国发行人的断档是「只有部分 6-K 带 XBRL」（PBR 近 3 年只有 4 季），
+        # 不是重组——原因说错会把人带去查新旧 CIK
+        out.append("该外国发行人的季度 XBRL 不连续（季报走 6-K，只有部分 6-K 带 "
+                   "XBRL），趋势阅读需谨慎")
+    elif holes:
+        where = "、".join(f"{period_label(a)} 到 {period_label(b)}" for a, b in holes[-2:])
+        out.append(f"{where} 之间缺季度数据"
+                   + ("（可能是重组后的新申报主体）"       # 新控股壳：XOM 换 CIK 后历史很短
+                      if len(facts.get("revenue_annual") or {}) < 4 else "") + "，趋势阅读需谨慎")
+    split = basis_split(facts.get("revenue_basis"), freq, ends)
+    if split:
+        new_first = len(split["new"]) <= len(split["old"])
+        out.append(f"公司在 {split['filed']} 的申报里按新口径重述了以前各期（剥离、并入业务后常见），"
+                   f"图里 {_span(split['new' if new_first else 'old'])} 是"
+                   + ("新口径，其余还是原来的" if new_first
+                      else "原来的口径，其余是新的") + "，前后不能直接比")
+    switch = facts.get("currency_switch")
+    if switch and len(ends) < wanted:
+        out.append(f"{period_label(switch['through'])} 及以前用 {switch['currency']} 申报，没有并进来")
+    return out + list(facts.get("sanity") or ())
+
+
 def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
     if freq == "quarterly":
         why = _annual_only_reason(facts)
@@ -400,9 +473,12 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
     n = years if freq == "annual" else 4 * years
     ends = sorted(rev)[-n:]
 
+    # 营收已按新口径重述、这个科目还没有的期空着：同一根柱子上除出来的利润率是错的
+    mixed = (facts.get("mixed_basis") or {}).get(freq) or {}
+
     def dur(name):
-        d = facts.get(name + suffix) or {}
-        return [d.get(e) for e in ends]
+        d, bad = facts.get(name + suffix) or {}, mixed.get(name, ())
+        return [None if e in bad else d.get(e) for e in ends]
 
     def inst(name):
         return _nearest_instant(facts.get(name + "_instant") or {}, ends)
@@ -410,9 +486,13 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
     revenue = dur("revenue")
     cogs = dur("cogs")
     gross = dur("gross_profit")
-    # GrossProfit 很多公司不标，回退用 营收-营业成本
-    gross = [g if g is not None else (r - c if r is not None and c is not None else None)
-             for g, r, c in zip(gross, revenue, cogs)]
+    # GrossProfit 很多公司不标，回退用 营收-营业成本；反过来，平时标成本的公司缺了哪一期
+    # （HON 2024 年的成本没跟着营收重述，毛利重述了）用 营收-毛利
+    gross, cogs = ([g if g is not None else (r - c if r is not None and c is not None else None)
+                    for g, r, c in zip(gross, revenue, cogs)],
+                   [c if c is not None or g is None or r is None else r - g
+                    for g, r, c in zip(gross, revenue, cogs)]
+                   if any(c is not None for c in cogs) else cogs)
     # 银行报表没有毛利概念：SOFI 恰好有条成本标签，硬算会得出 82% 的
     # 假毛利率（申报里不存在 gross profit 这一行），整列压掉
     if facts.get("bank_format"):
@@ -432,17 +512,10 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
 
     eps = dur("eps_diluted")
     shares = dur("shares_diluted")
-    # TTM EPS：季度频率下最近四季直加（口径=四季 EPS 之和，与净利 TTM/
-    # 股本口径略有差，注记说明）；有空缺不硬给
     ttm = dict(facts.get("ttm") or {})
-    q_eps = facts.get("eps_diluted_quarterly") or {}
-    last4 = sorted(q_eps.items())[-4:]
-    if len(last4) == 4:
-        ends4 = [date.fromisoformat(k) for k, _ in last4]
-        if all(80 <= (b - a).days <= 100 for a, b in zip(ends4, ends4[1:])):
-            ttm["eps_diluted"] = {"value": round(sum(v for _, v in last4), 2),
-                                  "quarters": [k for k, _ in last4],
-                                  "note": "四季 EPS 直加"}
+    ttm_eps = _ttm_eps(facts)
+    if ttm_eps:
+        ttm["eps_diluted"] = ttm_eps
 
     ocf = dur("cfo")
     capex = dur("capex")  # PaymentsToAcquire* 是正数（流出）
@@ -482,24 +555,11 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
                                   inst("securities_unclassified"),
                                   inst("afs_securities_total"))
 
-    # 报告断档警示：新控股壳（XOM 重组后新 CIK）申报历史很短，相邻季度
-    # 间隔超过一个季度说明有断档，前端提示而不是让相隔一年的柱贴着画
-    warning = None
-    if freq == "quarterly" and len(ends) >= 2:
-        gaps = [(date.fromisoformat(b) - date.fromisoformat(a)).days
-                for a, b in zip(ends, ends[1:])]
-        if any(g > 100 for g in gaps):
-            # 外国发行人的断档是「只有部分 6-K 带 XBRL」（PBR 近 3 年只有 4 季），
-            # 不是重组——原因说错会把人带去查新旧 CIK
-            warning = ("该外国发行人的季度 XBRL 不连续（季报走 6-K，只有部分 6-K 带 "
-                       "XBRL），趋势阅读需谨慎"
-                       if (facts.get("annual_form") or "") in FPI_FORMS else
-                       "该主体的季度申报存在断档（可能为重组后的新申报主体），趋势阅读需谨慎")
     out = {
         "ticker": facts["ticker"],
         "cik": facts["cik"],
         "bank_format": bool(facts.get("bank_format")),
-        "warning": warning,
+        "warning": "；".join(_notices(facts, freq, ends, n)) or None,
         "fx": _fx_note(facts),
         "supplement": _supplement_note(facts),
         "name": info.get("name") or "",

@@ -338,9 +338,21 @@ def test_onetime_meta_tax_charge_pushes_pe_up():
 
 def test_onetime_clean_company_not_flagged():
     f = _cf("HD")
-    end = max(pr._quarterly(f, pr.PRETAX_TAGS))
+    end = max(pr._onetime_series(f)[1])
     assert pr.gaap_onetime(f, end) is None
     assert pr.gaap_onetime(f, end, impact=0)["ratio"] == pytest.approx(1, abs=0.01)
+
+
+def test_onetime_does_not_mix_bases_after_a_spinoff():
+    """HON 剥离两次：2025 年报的全年税前（5,476，剥离 Solstice 后）减 2026-10 又重述过的九个月
+    （2,023），第四季成了 3,453，当季净利其实是 −115。凑不出同一口径的就不标。"""
+    keys = ("start", "end", "val", "filed", "form", "fp")
+    raw = json.loads((_FIX.parent / "basis_companyfacts_min.json").read_text(encoding="utf-8"))
+    f = {tag: {"units": {u: [dict(zip(keys, r)) for r in rows] for u, rows in units.items()}}
+         for tag, units in raw["HON"]["facts"].items()}
+    ni, pt, tx, _ = pr._onetime_series(f)
+    assert "2025-12-31" in ni and "2025-12-31" not in pt and "2025-12-31" not in tx
+    assert pr.gaap_onetime(f, "2026-09-30") is None
 
 
 def _syn(n=12, ni_over=None, drop=(), with_op=True):
@@ -431,7 +443,7 @@ def test_onetime_reading_dagger_row_uses_latest_window():
 def test_onetime_reading_falls_back_when_latest_window_clean():
     """最新窗口还原不出偏离（畸变在营业线以内）-> 退回旧点，旧点本身仍可能含一次性项。"""
     f, _ = _syn(ni_over={7: (31.0, 31.0 * 0.15)})       # q7 的一次性：q7~q10 四扇窗含它
-    ends = sorted(pr._quarterly(f, pr.PRETAX_TAGS))
+    ends = sorted(pr._onetime_series(f)[1])
     g = {"fresh": False, "ttm_period": ends[10], "pe": 20.0, "date": ends[10]}
     b10 = {"latest_window": {"period_end": ends[11], "ttm_eps": 5.0, "known_from": ends[11]}}
     px = date.fromisoformat(ends[11]) + timedelta(days=60)
@@ -443,7 +455,7 @@ def test_onetime_reading_falls_back_when_latest_window_clean():
 def test_onetime_reading_skips_loss_rows():
     """COIN 型：最近四季亏损，两季之前那扇窗口含一次性项。以前拿它 × 今天的价格算出 48 倍、不带 †。"""
     f, _ = _syn(ni_over={7: (31.0, 31.0 * 0.15)})
-    ends = sorted(pr._quarterly(f, pr.PRETAX_TAGS))
+    ends = sorted(pr._onetime_series(f)[1])
     g = {"fresh": False, "ttm_period": ends[9], "pe": None, "date": ends[9], "loss_end": ends[11]}
     b10 = {"latest_window": {"period_end": ends[11], "ttm_eps": -2.77, "known_from": ends[11]},
            "anom_windows": [{"period_end": ends[10], "quarter": ends[7], "ttm_eps": 5.0,
@@ -469,7 +481,7 @@ def test_clean_band_ranks_against_restored_history():
 def test_onetime_reading_attaches_clean_band():
     """b10 带 series 时，还原口径的分位一并算好（逐窗 ratio 走 _onetime_at，不偷看未来）。"""
     f, end = _syn(ni_over={11: (31.0, 31.0 * 0.15)})
-    ends = sorted(pr._quarterly(f, pr.PRETAX_TAGS))
+    ends = sorted(pr._onetime_series(f)[1])
     series = [{"date": (TODAY - timedelta(days=300 - i)).isoformat(), KEY: 20.0,
                "ttm_period": ends[11] if i >= 150 else ends[10]} for i in range(300)]
     g = {"fresh": True, "ttm_period": end, "pe": 20.0, "date": TODAY.isoformat()}
