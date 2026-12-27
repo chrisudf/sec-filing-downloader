@@ -546,6 +546,45 @@ def band_lag_warnings(band, span, now_pe, min_lag=270):
                 + "（分母是过去 12 个月，与分位差一个增长率，不可直接比）。")
     return [["yellow", msg]]
 
+def ttm_musd(facts, name):
+    """最近四季合计，$M；凑不齐是 None。facts 存原始美元，cfg 一律 $M。
+    四季要连着、末季离最新数据不超过 120 天，否则不是 TTM（SPCX 缺两季、META 停在 2012 年）"""
+    q = sorted(((facts or {}).get(name + "_quarterly") or {}).items())[-4:]
+    if len(q) != 4 or not all(_isnum(v) for _, v in q) or not consecutive([k for k, _ in q]):
+        return None
+    anchor = (facts or {}).get("data_latest")
+    if anchor and (date.fromisoformat(anchor) - date.fromisoformat(q[-1][0])).days > 120:
+        return None
+    return sum(v for _, v in q) / 1e6
+
+
+def net_interest_check(facts, other_income, eps1, fwd_shares, rel_gate=0.02):
+    """other_income 和净利息（利息收入 − 利息支出）差得多 -> [[level, msg]]。
+
+    正常化后的 other_income 主要就是净利息。other_income_crosscheck 比的是含一次性项目的
+    原始合计，合计本身很大时，猜错的净利息会被它盖住（MSFT 2026-09-30：TTM 净利息
+    −154M，判断层给 +3,000M，而原始合计有 9,773M，看着反而保守）。只提示，不改数。"""
+    ii, ie = ttm_musd(facts, "interest_income"), ttm_musd(facts, "interest_expense_nonop")
+    if ii is None or ie is None or not fwd_shares or not eps1:
+        return []
+    gap = other_income - (ii - ie)
+    if abs(gap / fwd_shares) < rel_gate * abs(eps1):
+        return []
+    return [["yellow", f"other_income={other_income:,.0f}M，而 TTM 净利息是 {ii - ie:+,.0f}M（利息收入 "
+                       f"{ii:,.0f} − 利息支出 {ie:,.0f}），差 {gap:+,.0f}M，占前瞻 EPS "
+                       f"{abs(gap / fwd_shares / eps1):.0%}：请看 other_income_note 有没有说清差在哪"]]
+
+
+def other_income_warnings(facts, other_income, eps1, fwd_shares):
+    """两项核对合在一起：和原始合计已经比出差额时，那句话里有利息收支，不再重复说。"""
+    args = (facts, other_income, eps1, fwd_shares)
+    got = other_income_crosscheck(*args)
+    if got and all(ttm_musd(facts, k) is not None
+                   for k in ("interest_income", "interest_expense_nonop", "other_nonop")):
+        return got
+    return got + net_interest_check(*args)
+
+
 def other_income_crosscheck(facts, other_income, eps1, fwd_shares,
                             rel_gate=0.10, abs_eps_gate=0.05):
     """判断层给的 other_income 与财报原始行的对照 -> [[level, msg], ...]。
@@ -564,20 +603,8 @@ def other_income_crosscheck(facts, other_income, eps1, fwd_shares,
 
     纯函数（TTM 也在函数内算，接线才一起被测到）。
     """
-    def _ttm(name):
-        # facts 存原始美元，cfg / ttm_m 一律 $M —— 与 engine 其余处的 /1e6 同源。
-        # 不换算会把 AMZN 的差额印成 "-81,753,999,000M"（首版实测）。
-        # 四季要连着、末季离最新数据不超过 120 天，否则不是 TTM（SPCX 缺两季、META 停在 2012 年）
-        q = sorted(((facts or {}).get(name + "_quarterly") or {}).items())[-4:]
-        if len(q) != 4 or not all(_isnum(v) for _, v in q) or not consecutive([k for k, _ in q]):
-            return None
-        anchor = (facts or {}).get("data_latest")
-        if anchor and (date.fromisoformat(anchor) - date.fromisoformat(q[-1][0])).days > 120:
-            return None
-        return sum(v for _, v in q) / 1e6
-
-    ii, ie, on = (_ttm("interest_income"), _ttm("interest_expense_nonop"),
-                  _ttm("other_nonop"))
+    ii, ie, on = (ttm_musd(facts, k) for k in
+                  ("interest_income", "interest_expense_nonop", "other_nonop"))
     missing = [n for n, v in (("利息收入", ii), ("利息支出", ie), ("其他非经营", on))
                if v is None]
     if missing:
@@ -1092,6 +1119,56 @@ def net_cash_scale_check(net_cash, facts):
         return []
     return [["yellow", f"净现金 {net_cash:,.4g}M 和 XBRL 的现金与证券 {assets:,.0f}M、债务 {debt:,.0f}M "
                        "差着数量级：请核对单位是不是百万美元"]]
+
+
+def net_cash_ceiling_check(net_cash, facts, events):
+    """净现金高过资产负债表撑得起的上限 -> [[level, msg]]。
+
+    上限 = 现金 + 有价证券 − 长期债务 + 已计入净现金的期后事件。最常见的是附注里的可供出售
+    债券总额含着货币基金这类现金等价物，和现金一加就算了两遍（NVDA 2026-10-25：附注 36,200M，
+    资产负债表上的债券只有 24,423M，多算 11,777M）。只减长期债务，也不管上市股权该不该算
+    进来，都是往宽里放；下限不查，扣掉别的类债务项目是正常的。"""
+    def at(key):
+        v = ((facts or {}).get(key + "_instant") or {}).get(end)
+        return v / 1e6 if _isnum(v) else None
+
+    end = max((facts or {}).get("cash_instant") or {}, default=None)
+    # XBRL 比最新一份财报旧时，判断层用的是更新的余额，没法比
+    if end is None or end != (facts.get("data_latest") or end):
+        return []
+    # NVDA 2026 年起不报有价证券合计，拆成债券、股票两行；报了合计的里面已经含股票
+    st, lt = at("st_securities"), at("lt_securities")
+    if st is None:
+        parts = [v for v in (at("debt_securities_st"), at("equity_securities_st")) if v is not None]
+        st = sum(parts) if parts else None
+    lt = at("debt_securities_lt") if lt is None else lt
+    # MSFT 的 LongTermInvestments 是「权益及其他投资」（OpenAI 等股权），不是有价证券。
+    # 算进上限的话，净现金多算 37,808M 也不响
+    lti = at("inv_long_term")
+    lti = lti if lti and lti == lt else None
+    if lti:
+        lt = None
+    cash = at("cash")
+    if cash is None or (st is None and lt is None):
+        return []                                  # 证券没标或换了标签，上限会偏低，不能比
+    sec = (st or 0.0) + (lt or 0.0)
+    debt = at("lt_debt") or 0.0
+    post = sum(e["net_cash_impact_musd"] for e in events or []
+               if isinstance(e, dict) and e.get("reflected_in_net_cash") is True
+               and _isnum(e.get("net_cash_impact_musd")))
+    cap = cash + sec - debt + post
+    over = net_cash - cap
+    if over <= 0.05 * (cash + sec):
+        return []
+    afs = at("afs_securities_total")
+    why = (f"附注里的可供出售债券总额 {afs:,.0f}M 可能含现金等价物，和现金相加会算两遍"
+           if afs is not None and afs > (at("debt_securities_st") or st or 0.0) + (lt or 0.0)
+           else "请核对有没有重复计算，或算进了非流动的投资")
+    if lti and over >= 0.5 * lti:
+        why = f"长期投资 {lti:,.0f}M 没算进上限，它通常是股权；净现金若含这笔，只有其中的债券该留下"
+    return [["yellow", f"净现金 {net_cash:,.0f}M 比资产负债表（{end}）撑得起的上限 {cap:,.0f}M 多 {over:,.0f}M："
+                       f"现金 {cash:,.0f} + 有价证券 {sec:,.0f} − 长期债务 {debt:,.0f}"
+                       + (f" + 期后事件 {post:,.0f}" if post else "") + f"。{why}"]]
 
 
 def dcf_nm_check(ddiag, dcf_ps, fcf_base, rev0, fcf_floor=None):
@@ -2023,8 +2100,8 @@ if cfg.get("share_basis_note"):
 out["warnings_global"] += seg_share_crosscheck(
     cfg.get("seg1_share"), cfg.get("segment_revenue_share"),
     cfg.get("segment_count"), sotp_in_blend)
-out["scenarios"]["base"]["warnings"] += other_income_crosscheck(
-    facts, cfg["other_income"], out["scenarios"]["base"]["eps1"], cfg["fwd_shares"])
+_OI = (facts, cfg["other_income"], out["scenarios"]["base"]["eps1"], cfg["fwd_shares"])
+out["scenarios"]["base"]["warnings"] += other_income_warnings(*_OI)
 # FCF 口径对照（0024）：走全局通道——它说的是那张历史年度表本身的口径，与情景
 # 假设无关。diag 无条件落盘，"跑过且没找到融资租赁"与"没跑"要能区分。
 _fcfw, _fcfd = fcf_caliber_warnings(facts)
@@ -2035,7 +2112,8 @@ _flw, _fld = finance_lease_check(
     out["scenarios"]["base"]["blend_methods"], BLEND_W)
 out["warnings_global"] += _flw
 out["finance_lease"] = _fld
-out["warnings_global"] += net_cash_scale_check(cfg["net_cash"], facts)
+out["warnings_global"] += net_cash_scale_check(cfg["net_cash"], facts) \
+    or net_cash_ceiling_check(cfg["net_cash"], facts, cfg.get("post_period_capital_events"))
 # 会计估计变更的申报 vs 原文证据（0025）：走全局通道——与情景假设无关
 out["warnings_global"] += estimate_change_evidence(
     SECTIONS_RAW, bool(cfg.get("accounting_estimate_changes")))

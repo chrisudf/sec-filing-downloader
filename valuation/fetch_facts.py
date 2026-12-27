@@ -93,7 +93,13 @@ SPEC = {
     # Q2'26 单季 +99B 把净利率推到 94%——必须单独拆出来标示
     "equity_inv_gain": _item(["EquitySecuritiesFvNiGainLoss",
                               "GainLossOnInvestments"], note=True),
-    "interest_income": _item(["InvestmentIncomeInterest"], note=True),
+    # 三个回退标签只补缺：GOOG 标 InterestIncomeOther，MSFT 的「Interest and dividends income」
+    # 标 InvestmentIncomeNet。之前整列为空，判断层把 MSFT 的净利息猜成 +3,000M（TTM 实际 −154M）。
+    # InvestmentIncomeNet 可能含投资损益（V 是 721M，利息加股息只有 573M），所以排最后。
+    # COST 的 InterestAndOtherIncome 混着汇兑等其他收益，不收
+    "interest_income": _item(["InvestmentIncomeInterest"], note=True,
+                             fill=["InterestIncomeOther", "InvestmentIncomeInterestAndDividend",
+                                   "InvestmentIncomeNet"]),
     "interest_expense_nonop": _item(["InterestExpense",
                                      "InterestExpenseNonoperating"], note=True),
     "fx_gain": _item(["ForeignCurrencyTransactionGainLossBeforeTax"], note=True),
@@ -1316,6 +1322,24 @@ def _derive_op_income_series(out: dict) -> None:
         out["op_income_derived"] = derived
 
 
+def _drop_unsure_interest(out: dict, primary: dict) -> None:
+    """回退标签补的利息收入，和别的行重复、或没法核对的期去掉。primary 是主标签自己的序列，不动。
+
+    V、AVGO 的「其他非经营」本来就含利息收入：V FY2023 税前 − 营业利润 = 37M，正好等于
+    681 − 利息支出 644，再单列 745M 就算了两遍；缺利息支出时看不出来，也不要。没有营业利润的（银行、券商）核不了，那里的
+    InterestIncomeOther 往往只是利息里的一小项（HOOD），也不要。"""
+    for suffix in ("annual", "quarterly"):
+        rows = out.get("interest_income_" + suffix) or {}
+        pre, op, ie, on = (out.get(f"{n}_{suffix}") or {} for n in
+                           ("pretax_income", "op_income", "interest_expense_nonop", "other_nonop"))
+        for k in [k for k in rows if k not in primary[suffix]]:
+            if pre.get(k) is None or op.get(k) is None or (
+                    on.get(k) is not None and (
+                        ie.get(k) is None
+                        or abs(pre[k] - op[k] - on[k] + ie[k]) <= 0.1 * abs(rows[k]))):
+                del rows[k]
+
+
 def classify_core_gaps(out: dict) -> list[str]:
     """核心科目 TTM 缺数的适配性分类（0020）-> problems 行。纯函数可单测。
 
@@ -1614,6 +1638,12 @@ def build_facts(ticker: str, email: str, cik: int | None = None) -> dict:
         # 逐期序列放在 TTM 之后：TTM 仍走上面的推导分支并带 derived 标记，
         # 这里只补历史序列，给 opm 序列/prompt/图表用
         _derive_op_income_series(out)
+    if out.get("interest_income_annual") or out.get("interest_income_quarterly"):
+        # 要用推导补齐后的营业利润，所以排在它后面
+        own = _build_item(facts, "interest_income", {"interest_income": {**spec["interest_income"], "fill": []}},
+                          units, fx, bank=mode == "financials",
+                          hints={b["filed"] for b in items["revenue"]["breaks"]})
+        _drop_unsure_interest(out, own)
     out["ttm"] = ttm
     pref = _preferred_dividends_ttm(items, ttm, out.get("preferred_equity_instant") or {})
     if pref:

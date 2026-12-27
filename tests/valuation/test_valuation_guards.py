@@ -31,10 +31,11 @@ _SEG = [ast.get_source_segment(_SRC, n) for n in ast.parse(_SRC).body
                        "fcf_caliber_warnings", "estimate_change_evidence",
                        "trailing_basis_position", "dual_basis_warning",
                        "_pctile_rank", "steady_thin_margin", "no_fcf_anchor",
-                       "net_cash_scale_check")]
+                       "net_cash_scale_check", "net_cash_ceiling_check",
+                       "ttm_musd", "net_interest_check", "other_income_warnings")]
 # _isnum 是这些函数共用的模块级谓词（排除 bool），必须一起抽——
 # 否则 exec 出来的命名空间里没有它，全部 NameError
-assert len(_SEG) == 21, _SEG
+assert len(_SEG) == 25, _SEG
 # 抽出来的函数在裸命名空间里 exec —— 生产代码里的模块级 import 不会跟着来。
 # estimate_change_evidence 用了 json/re，不喂进去就是 NameError（实测）。
 _NS = {"json": json, "re": re, "date": date, "consecutive": consecutive, "PE_OPM_FLOOR": 0.02}

@@ -101,6 +101,8 @@
 3. **净现金**：优先用 SECTIONS 里最新 10-Q 流动性章节的原文数字（XBRL 时点数据常滞后），
    net_cash = 现金 + 短期证券 + **长期有价证券** - 总债务（**含流动部分/商业票据**）（$M），
    出处写进 net_cash_note；FACTS 里给了各项 XBRL 时点值作参考。
+   证券用**资产负债表各行**的数。附注里的可供出售证券总额常含货币基金等现金等价物，已经在现金里，
+   加上去就算了两遍。
    **融资租赁负债不进 net_cash**：引擎按 FACTS 的余额单独列出「扣掉后每股少多少」。只有发行人把
    融资租赁和借款合并列示、拆不开时才会混进来，这时写 `finance_lease_in_net_cash: true` 并在
    net_cash_note 说明。channel="lease" 的摘录是**已签约但尚未开始的租约**，不是当期负债，也不进
@@ -148,7 +150,8 @@
      必须在 post_period_capital_events 里有对应的一笔 reflected_in_net_cash=true、
      net_cash_impact_musd 为负的事件——引擎只在这个额度内加回，否则期后部分不计入。
    - ⚠ FACTS 的「长期有价证券」若注明取自泛标签 LongTermInvestments（MSFT 型），这一行
-     常含权益法与非上市股权；你的 net_cash 用了它，其中的战略持股就必须标 in_net_cash=true。
+     常含权益法与非上市股权，**不要整笔算进 net_cash**，只算 10-Q 原文写明是债券等有价证券的部分；
+     其中的战略持股照常申报、标 in_net_cash=false，已经算进 net_cash 的才标 true。
    - **引擎怎么用（你不用算）**：非上市打 20% 折价、上市不打折，扣税后**只加进 DCF 与
      SOTP** 的股权价值。**PE 腿不加**——所以 other_income 照旧剔除这些持股的重估收益，
      不要为了"让 PE 腿也算到"把重估收益留在 other_income 里。
