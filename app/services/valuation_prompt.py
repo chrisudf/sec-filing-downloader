@@ -319,7 +319,8 @@ def _compact_facts(facts: dict) -> str:
     _lt, _li = facts.get("lt_securities_instant") or {}, facts.get("inv_long_term_instant") or {}
     if _lt and _li and list(_lt.items())[-1] == list(_li.items())[-1]:
         lines.append("  ⚠ 「长期有价证券」取自泛标签 LongTermInvestments（常含权益法与非上市股权）："
-                     "net_cash 若用了它，其中的战略持股必须标 in_net_cash=true")
+                     "**不要整笔算进 net_cash**，只算 10-Q 原文写明是债券等有价证券的部分；"
+                     "已算进去的战略持股必须标 in_net_cash=true")
     _nb = _nonmarketable_cost(facts)
     if _nb:
         lines.append(f"  非上市股权成本（XBRL 推算，{_nb['end']}）≈ 账面 {_nb['amount']:,.0f} − 累计上调 "

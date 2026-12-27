@@ -38,6 +38,25 @@ def test_a_reported_total_already_contains_the_equity_line():
     assert "多 20,000M" in msg
 
 
+MSFT = dict(cash=20_281, st_securities=44_228, lt_securities=37_808, lt_debt=31_090, afs_securities_total=58_894)
+
+
+def test_long_term_equity_stakes_are_not_securities():
+    """MSFT 的「权益及其他投资」37,808M 主要是 OpenAI：Flash 算进净现金，66,836M。"""
+    f = _bs(**MSFT, inv_long_term=37_808)
+    (_, msg), = ceiling(66_836, f, [])
+    assert "多 33,417M" in msg and "长期投资 37,808M" in msg
+    assert ceiling(29_028, f, []) == ceiling(33_419, f, []) == []
+    (_, msg), = ceiling(43_694, f, [])                       # 用附注总额 58,894 加现金
+    assert "算两遍" in msg
+
+
+def test_real_long_term_securities_still_count():
+    """AAPL 的长期证券有自己的标签，照常算进上限。"""
+    f = _bs(cash=36_305, st_securities=20_417, lt_securities=80_213, lt_debt=68_208)
+    assert ceiling(56_824, f, []) == ceiling(56_824, {**f, **_bs(inv_long_term=500)}, []) == []
+
+
 def test_only_events_already_counted_raise_the_ceiling():
     f = _bs(cash=11_222, st_securities=71_227, lt_debt=80_922)
     ev = {"net_cash_impact_musd": 12_500, "reflected_in_net_cash": True}

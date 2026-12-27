@@ -1142,6 +1142,12 @@ def net_cash_ceiling_check(net_cash, facts, events):
         parts = [v for v in (at("debt_securities_st"), at("equity_securities_st")) if v is not None]
         st = sum(parts) if parts else None
     lt = at("debt_securities_lt") if lt is None else lt
+    # MSFT 的 LongTermInvestments 是「权益及其他投资」（OpenAI 等股权），不是有价证券。
+    # 算进上限的话，净现金多算 37,808M 也不响
+    lti = at("inv_long_term")
+    lti = lti if lti and lti == lt else None
+    if lti:
+        lt = None
     cash = at("cash")
     if cash is None or (st is None and lt is None):
         return []                                  # 证券没标或换了标签，上限会偏低，不能比
@@ -1158,6 +1164,8 @@ def net_cash_ceiling_check(net_cash, facts, events):
     why = (f"附注里的可供出售债券总额 {afs:,.0f}M 可能含现金等价物，和现金相加会算两遍"
            if afs is not None and afs > (at("debt_securities_st") or st or 0.0) + (lt or 0.0)
            else "请核对有没有重复计算，或算进了非流动的投资")
+    if lti and over >= 0.5 * lti:
+        why = f"长期投资 {lti:,.0f}M 没算进上限，它通常是股权；净现金若含这笔，只有其中的债券该留下"
     return [["yellow", f"净现金 {net_cash:,.0f}M 比资产负债表（{end}）撑得起的上限 {cap:,.0f}M 多 {over:,.0f}M："
                        f"现金 {cash:,.0f} + 有价证券 {sec:,.0f} − 长期债务 {debt:,.0f}"
                        + (f" + 期后事件 {post:,.0f}" if post else "") + f"。{why}"]]
