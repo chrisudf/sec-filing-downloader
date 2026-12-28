@@ -21,7 +21,7 @@ import re
 
 from bs4 import BeautifulSoup, NavigableString
 
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "5"
 MAX_DOC_CHARS = 400_000     # 实测 20 只票的新闻稿 1–9 万字符；超过这个数的不是新闻稿，不送模型
 MAX_QUOTE = 300
 
@@ -116,6 +116,10 @@ FIGURE_FIELDS = {
     "net_income_gaap": "本期 GAAP 净利润",
 }
 
+# 每个业务板块的四个数。前两个是营收，后两个可能是负数
+SEGMENT_FIELDS = {"revenue": "营收", "revenue_year_ago": "去年同期营收",
+                  "operating_income": "营业利润", "operating_income_year_ago": "去年同期营业利润"}
+
 # 可能是负数的项：正文里会写成「net loss of $1.23」
 _PROFIT_FIELDS = {"eps_gaap", "eps_gaap_year_ago", "eps_non_gaap", "eps_non_gaap_year_ago",
                   "operating_income_gaap", "net_income_gaap"}
@@ -155,8 +159,9 @@ SCHEMA = {
         },
         "highlights": {
             "type": "array",
-            "description": "这家公司最受关注的 3–6 个经营数字（分部营收、交付量、用户数、回购等），"
-                           "不要重复上面已有的字段",
+            "description": "这家公司最受关注的 3–6 个经营数字（订单、交付量、用户数、可比销售、回购等），"
+                           "优先选能看出这一季变化的；门店总数、员工数这类没说变化的陈列数字不要。"
+                           "不要重复上面已有的字段，也不要重复 segments 里的板块营收",
             "items": {
                 "type": "object",
                 "properties": {
@@ -172,6 +177,48 @@ SCHEMA = {
                     "quote": {"type": "string", "description": "包含这个数字的原文片段，逐字照抄"},
                 },
                 "required": ["label", "raw", "scale", "unit", "quote"],
+                "additionalProperties": False,
+            },
+        },
+        "one_offs": {
+            "type": "array",
+            "description": "只在公司没有给 non-GAAP EPS 时填：文档明确写出影响了本期 GAAP 摊薄 EPS 多少钱"
+                           "（每股金额）的特殊项目，如税收优惠、退款、诉讼、减值。没写每股金额的不填，"
+                           "不要自己拿总额去除股数。每个项目一条；去年同期的项目不单独成条，"
+                           "同类的填在 year_ago_per_share。没有就给空数组",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string", "description": "中文短名，不超过 12 个字，如 关税退款"},
+                    "effect": {"type": "string", "enum": ["gain", "loss"],
+                               "description": "gain=让本期 EPS 变高；loss=让本期 EPS 变低"},
+                    "per_share": {**_FIGURE, "description": "本期每股影响的金额，写正数；"
+                                                            "quote 要带上后面的 per diluted share"},
+                    "year_ago_per_share": {**_NULLABLE_FIGURE,
+                                           "description": "去年同期同一类项目的每股金额；文档没写就填 null"},
+                },
+                "required": ["label", "effect", "per_share", "year_ago_per_share"],
+                "additionalProperties": False,
+            },
+        },
+        "segments": {
+            "type": "array",
+            "description": "本季度总营收由哪些业务板块组成。只填一层、互不重叠、加起来等于总营收的那种拆法："
+                           "有正式的分部表（segment results）就用它；没有就用公司自己的业务或市场平台拆法；"
+                           "再没有就用利润表里总营收的组成（如 净销售额 / 会员费）。不要填地区，"
+                           "不要把合计、小计和下一级的产品混进来。凑不齐总营收就给空数组",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string",
+                              "description": "中文短名；没有通行译名的产品或板块名保留英文"},
+                    "name": {"type": "string", "description": "文档里的原名，逐字照抄"},
+                    **{k: {**_NULLABLE_FIGURE,
+                           "description": f"这个板块的{'本期' if 'year' not in k else ''}{v}"
+                                          "（单季）；文档没给就填 null"}
+                       for k, v in SEGMENT_FIELDS.items()},
+                },
+                "required": ["label", "name", *SEGMENT_FIELDS],
                 "additionalProperties": False,
             },
         },
@@ -195,13 +242,16 @@ SCHEMA = {
             },
         },
         "summary": {"type": "string",
-                    "description": "两三句中文：这份文件说了什么、和去年比怎么样、有没有指引。"
+                    "description": "两三句中文，说清楚这一季的增长或下滑主要靠什么、哪块拖累、有什么不可比的"
+                                   "地方。总营收、EPS、净利润和它们的同比，表里已经有了，不要在这里再报一遍；"
+                                   "没有指引时不用提。"
                                    "只用文档里的事实，不评价好坏，不给买卖建议。里面出现的每个数字都会被"
-                                   "程序拿回原文核对，核对不上整段不显示：数字照文档写（可以换成 亿 / 万，"
+                                   "程序拿回原文核对，核对不上整段不显示：金额换成「亿美元」（不到一亿的用「万美元」），"
+                                   "不要写「百万美元」「十亿美元」（"
                                    "百分比照抄文档里的，不要自己算），拿不准的数字就不写"},
     },
     "required": ["report_type", "fiscal_period", "period_end", "currency", *FIGURE_FIELDS,
-                 "guidance", "highlights", "points", "summary"],
+                 "guidance", "highlights", "one_offs", "segments", "points", "summary"],
     "additionalProperties": False,
 }
 
@@ -469,6 +519,115 @@ def check_summary(summary: str, source_text: str, clean: dict) -> list[str]:
     return bad
 
 
+_ZH_MILLIONS_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(百万|十亿)")
+
+
+def tidy_money(text: str) -> str:
+    """「75,767百万美元」→「757.7 亿美元」。提示词里说了别这么写，模型偶尔还是会照表头写。"""
+    def repl(m):
+        v = float(m.group(1).replace(",", "")) * _SUM_MULT[m.group(2)]
+        n, unit = (v / 1e8, "亿") if v >= 1e8 else (v / 1e4, "万")
+        shown = f"{n:,.1f}" if n >= 100 else f"{n:,.2f}"
+        return f"{shown.rstrip('0').rstrip('.')} {unit}"
+    return _ZH_MILLIONS_RE.sub(repl, text)
+
+
+# 「$0.34 per diluted share」：数字后面紧跟着 per … share 才是每股金额
+_PER_SHARE = r"\s*,?\s*(?:per|a)\s+(?:[a-z-]+\s+){0,3}share"
+
+
+def _check_one_offs(items: list[dict], clean: dict, src: str, dropped: list[dict]) -> list[dict]:
+    """影响本期 EPS 的一次性项目。公司自己给了 non-GAAP 的不用：那边已经剔过了。"""
+    out: list[dict] = []
+    eps = _val(clean.get("eps_gaap"))
+    if eps is None or clean.get("eps_non_gaap") or clean.get("eps_non_gaap_year_ago"):
+        return out
+
+    def per_share(fig):
+        got, why = check_figure(fig, src)
+        if got is None:
+            return None, why
+        text = re.sub(r"\s+", " ", got["quote"].translate(_LOOSE)).lower()
+        if got["scale"] != "units" or not re.search(re.escape(got["raw"].lstrip("$")) + _PER_SHARE, text):
+            return None, "原文片段里它不是每股金额"
+        return got, None
+
+    for it in items:
+        label, effect = _text(it.get("label")).strip()[:20], it.get("effect")
+        fig, why = per_share(it.get("per_share"))
+        if fig is None or fig["value"] <= 0 or effect not in ("gain", "loss") or not label:
+            why = why or "没写清是增加还是减少"
+        elif effect == "gain" and fig["value"] > abs(eps):
+            why = "比每股收益本身还大"       # 「$30 per share special dividend」是股息，不是影响
+        elif any(o["per_share"]["raw"] == fig["raw"] and o["per_share"]["quote"] == fig["quote"]
+                 for o in out):
+            why = "同一个数填了两次"
+        if why:
+            dropped.append({"field": f"一次性·{label}", "reason": why})
+            continue
+        ya, why = per_share(it.get("year_ago_per_share"))
+        if why:
+            # 不知道去年有没有：当成一次性剔掉可能剔错，整条不要
+            dropped.append({"field": f"一次性·{label}（去年）", "reason": why})
+            continue
+        out.append({"label": label, "effect": effect, "per_share": fig, "year_ago_per_share": ya})
+    return out
+
+
+SEGMENT_SUM_PCT = 2.0      # 各板块营收加起来和总营收最多差这么多，超过就不是一套完整的拆法
+
+
+def _check_segments(items: list[dict], clean: dict, src: str, dropped: list[dict]) -> list[dict]:
+    """板块拆分。一套拆法要么整套可信要么不用：少一块、重一块，占比就全错了。"""
+    if not items:
+        return []
+
+    def no(why: str) -> list[dict]:
+        dropped.append({"field": "板块拆分", "reason": why})
+        return []
+
+    names = [_loose(_text(s.get("name"))) for s in items]
+    if len(items) < 2 or not all(names) or len(set(names)) != len(names):
+        return no("板块少于两个，或者名字缺失、重复")
+    if not all(n in src for n in names):
+        return no("板块名在新闻稿里找不到")
+    out = []
+    for s, name in zip(items, names):
+        seg = {"label": _text(s.get("label")).strip()[:30] or _text(s.get("name")).strip()[:30],
+               "name": _text(s.get("name")).strip()}
+        for key, word in SEGMENT_FIELDS.items():
+            fig, why = check_figure(s.get(key), src, loss_words="income" in key)
+            if fig and fig["scale"] == "percent":
+                fig, why = None, "填成了百分比"
+            quote = _loose(fig["quote"]) if fig else ""
+            # 出处那一行写的是别的板块的名字（NVDA 的「Data Center」填成了「Edge Computing」的数）。
+            # 名字互相包含的（Cloud / Cloud Services）只看不被自己名字盖住的
+            if fig and name not in quote and any(o in quote for o in names if o != name):
+                return no(f"{seg['label']}的{word}抄成了别的板块的")
+            if why:
+                dropped.append({"field": f"板块·{seg['label']}{word}", "reason": why})
+            seg[key] = fig
+        out.append(seg)
+
+    def total(key: str) -> float | None:
+        vals = [_val(s[key]) for s in out]
+        return None if any(v is None for v in vals) else sum(vals)
+
+    if total("revenue") is None or not _close(total("revenue"), _val(clean.get("revenue")), SEGMENT_SUM_PCT):
+        return no("各板块营收加起来和总营收对不上")
+    ya = _val(clean.get("revenue_year_ago"))
+    if total("revenue_year_ago") is None or (ya is not None
+                                              and not _close(total("revenue_year_ago"), ya, SEGMENT_SUM_PCT)):
+        for s in out:       # 去年的口径没跟着改（刚重组过分部），同比不可信
+            s["revenue_year_ago"] = s["operating_income_year_ago"] = None
+    # 利润要么每块都有，要么都不用：缺一块占比就没法算
+    if total("operating_income") is None or any(abs(_val(s["operating_income"])) > abs(_val(s["revenue"])) * 5
+                                                  for s in out):
+        for s in out:
+            s["operating_income"] = s["operating_income_year_ago"] = None
+    return out
+
+
 def verify(extraction: dict, source_text: str) -> tuple[dict, list[dict]]:
     """把模型的回答过一遍筛。返回 (只留下过关数字的副本, 被丢掉的清单)。"""
     src = _loose(source_text)
@@ -483,12 +642,16 @@ def verify(extraction: dict, source_text: str) -> tuple[dict, list[dict]]:
     clean = {k: _text(extraction.get(k)).strip() for k in ("fiscal_period", "period_end",
                                                              "currency", "summary")}
     kind = extraction.get("report_type")
+    clean["summary"] = tidy_money(clean["summary"])
     clean["report_type"] = kind if kind in _REPORT_TYPES else "other"
     for name, label in FIGURE_FIELDS.items():
         fig, why = check_figure(extraction.get(name), src, loss_words=name in _PROFIT_FIELDS)
         clean[name] = fig
         if why:
             dropped.append({"field": label, "reason": why})
+
+    clean["one_offs"] = _check_one_offs(items("one_offs"), clean, src, dropped)
+    clean["segments"] = _check_segments(items("segments"), clean, src, dropped)
 
     clean["guidance"] = []
     for g in items("guidance"):
@@ -525,7 +688,7 @@ def verify(extraction: dict, source_text: str) -> tuple[dict, list[dict]]:
     # 要点是模型自己的话，没法逐字核对；能核对的是它给的出处——出处在原文里找不到的整条不要
     clean["points"] = []
     for pt in items("points"):
-        text, quote = _text(pt.get("text")).strip(), _text(pt.get("quote")).strip()
+        text, quote = tidy_money(_text(pt.get("text")).strip()), _text(pt.get("quote")).strip()
         if not text:
             continue
         if not quote or len(quote) > MAX_QUOTE * 2:
@@ -623,6 +786,47 @@ def pick_eps_basis(clean: dict, year_ago_eps: float | None,
     return None, "没有可以核对口径的参照，不比"
 
 
+def core_eps(clean: dict, eps_row: dict) -> dict | None:
+    """公布的 GAAP EPS 里去掉公司写明金额的一次性项目，再和预期比。没有可去的返回 None。
+
+    公司只给 GAAP 时，一笔税收优惠就能让「超预期 2%」看起来像「超预期 14%」（COST 2026-12-10）。
+    去年同期也有的（每年第一季的股权薪酬税收优惠）不去：那是年年有的，预期里多半也算了。"""
+    if eps_row.get("basis") == "non_gaap" or clean.get("eps_non_gaap"):
+        return None
+    eps = _val(clean.get("eps_gaap"))
+    items = [o for o in clean.get("one_offs") or []]
+    once = [o for o in items if not o["year_ago_per_share"]]
+    if eps is None or not once:
+        return None
+    effect = round(sum(_val(o["per_share"]) * (1 if o["effect"] == "gain" else -1) for o in once), 4)
+    row = {"actual": round(eps - effect, 4), "effect": effect, "once": once,
+           "yearly": [o for o in items if o["year_ago_per_share"]],
+           "expected": eps_row.get("expected"), "surprise_pct": None, "verdict": None}
+    if row["expected"] is not None:
+        row["surprise_pct"] = _pct(row["actual"], row["expected"])
+        row["verdict"] = _eps_verdict(row["actual"], row["expected"], row["surprise_pct"], EPS_INLINE_PCT)
+    return row
+
+
+def once_word(core: dict) -> str:
+    kinds = {o["effect"] for o in core["once"]}
+    return "一次性收益" if kinds == {"gain"} else "一次性损失" if kinds == {"loss"} else "一次性项目"
+
+
+def core_note(core: dict, eps: float) -> str:
+    """怎么从公布的 EPS 算到剔除后的，一句话交代清楚。"""
+    def each(o):
+        return f"{o['label']} {'' if o['effect'] == 'gain' else '-'}{_val(o['per_share']):.2f}"
+    out = (f"公布的 EPS {eps:.2f} 里有{once_word(core)}：{'、'.join(each(o) for o in core['once'])}，"
+           f"剔除后是 {core['actual']:.2f}。")
+    if core["yearly"]:
+        out += "、".join(f"{each(o)}（去年同期 {_val(o['year_ago_per_share']):.2f}）"
+                        for o in core["yearly"]) + "去年也有，没有剔除。"
+    if core["expected"] is not None:
+        out += "分析师的预期可能已经算进了其中一部分。"
+    return out
+
+
 def judge(clean: dict, consensus: dict | None) -> dict:
     """算出每一项和预期差多少。consensus 是财报前存下的快照（见 flash_service.snapshot）。"""
     q = (consensus or {}).get("quarter") or {}
@@ -666,6 +870,9 @@ def judge(clean: dict, consensus: dict | None) -> dict:
         row.update(expected=exp, surprise_pct=_pct(eps, exp))
         row["verdict"] = _eps_verdict(eps, exp, row["surprise_pct"], EPS_INLINE_PCT)
     out["eps"] = row      # 下面比 EPS 指引时还要用 row 和 basis
+    out["eps_core"] = core_eps(clean, row)
+    if out["eps_core"]:
+        out["notes"].append(core_note(out["eps_core"], _val(clean["eps_gaap"])))
 
     out["guidance"] = []
     for g in clean.get("guidance") or []:
@@ -736,7 +943,13 @@ def headline(ticker: str, clean: dict, judged: dict) -> tuple[str, str]:
     eps = judged["eps"]
     if eps["actual"] is not None:
         s = f"EPS {eps['actual']:.2f}（{'non-GAAP' if eps['basis'] == 'non_gaap' else 'GAAP'}）"
-        if eps["verdict"]:
+        core = judged.get("eps_core")
+        if core:
+            # 判定跟着剔除后的走：公布的数直接去比，读的人会以为是主业超了预期
+            s += f"，剔除{once_word(core)} {core['actual']:.2f}"
+            if core["verdict"]:
+                s += f" {_VERDICT_ZH[core['verdict']]} {fmt_pct(core['surprise_pct'])}"
+        elif eps["verdict"]:
             s += f" {_VERDICT_ZH[eps['verdict']]} {fmt_pct(eps['surprise_pct'])}"
         parts.append(s)
     for g in judged["guidance"]:
@@ -750,6 +963,19 @@ def headline(ticker: str, clean: dict, judged: dict) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------- 给 app 画的表
+
+def show_highlight(h: dict) -> dict:
+    """「75,767」+「M」读起来费劲，换成「75.77」+「B」。只动金额和大的计数的量级，百分比、
+    原样的数字不动；原文里的写法在出处那一句里看得到。"""
+    v, scale = parse_raw(_text(h.get("raw"))), h.get("scale")
+    if v is None or scale not in ("thousands", "millions", "billions", "trillions"):
+        return h
+    text = fmt_money(v * _SCALE_MULT[scale], "-")          # "-" 不是币种：不带货币符号
+    suffix = _SCALE_SUFFIX[scale]
+    extra = h["unit"][len(suffix):] if h["unit"].startswith(suffix) else h["unit"]
+    num = text.rstrip("TBMK")
+    return {**h, "raw": num, "unit": text[len(num):] + extra}
+
 
 def _fig_text(fig: dict | None, currency: str) -> str | None:
     """一个过了关的数字怎么显示：百分比带 %，每股数据两位小数，金额换成 B / M。"""
@@ -799,7 +1025,7 @@ def metric_rows(clean: dict, judged: dict) -> list[dict]:
         expected=None if rev["expected"] is None else fmt_money(rev["expected"], ccy),
         surprise=rev["surprise_pct"], verdict=rev["verdict"], yoy=rev["yoy_pct"])
 
-    eps = judged["eps"]
+    eps, core = judged["eps"], judged.get("eps_core")
     for basis, name in (("non_gaap", "non-GAAP"), ("gaap", "GAAP")):
         fig = clean.get(f"eps_{basis}")
         if not isinstance(fig, dict):
@@ -810,12 +1036,18 @@ def metric_rows(clean: dict, judged: dict) -> list[dict]:
         add(f"eps_{basis}", f"EPS（{name}）", f"{fig['value']:.2f}",
             expected=f"{eps['expected']:.2f}" if compared and eps["expected"] is not None else None,
             surprise=eps["surprise_pct"] if compared else None,
-            verdict=eps["verdict"] if compared else None, yoy=yoy)
+            verdict=eps["verdict"] if compared and not core else None, yoy=yoy)
+        if compared and core and eps["verdict"]:
+            rows[-1]["verdict_text"] = "含一次性"        # 差多少照列，但不标超没超：那是下面一行的事
     # 和预期比的那个口径排在前面；只有排第一的那个 EPS 默认摆出来
     rows.sort(key=lambda r: r["key"].startswith("eps_") and r["expected"] is None)
     eps_rows = [r for r in rows if r["key"].startswith("eps_")]
     for r in eps_rows[1:]:
         r["primary"] = False
+    if core:
+        add("core_eps", f"EPS（剔除{once_word(core)}）", f"{core['actual']:.2f}",
+            expected=None if core["expected"] is None else f"{core['expected']:.2f}",
+            surprise=core["surprise_pct"], verdict=core["verdict"])
     # 毛利率跟着 EPS 用同一个口径；那个口径没有毛利率就用有的那个
     basis = eps_rows[0]["key"][len("eps_"):] if eps_rows else "non_gaap"
     margins = [b for b in (basis, "non_gaap", "gaap")
