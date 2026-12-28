@@ -1006,10 +1006,12 @@ _OUTFLOW_RE = re.compile(r"支出|流出|回购|返还|派息|股息|分红")
 
 def show_highlight(h: dict) -> dict:
     """「75,767」+「M」读起来费劲，换成「75.77」+「B」。只动金额和大的计数的量级，百分比、
-    原样的数字不动；原文里的写法在出处那一句里看得到。"""
+    原样的数字只把括号换成负号；原文里的写法在出处那一句里看得到。"""
     v, scale = parse_raw(_text(h.get("raw"))), h.get("scale")
     if v is None or scale not in ("thousands", "millions", "billions", "trillions"):
-        return h
+        # 财报里的括号就是负号：「(22)%」写成「-22%」
+        raw = re.sub(r"^\(\s*([\d.,]+)\s*(%?)\s*\)", r"-\1\2", _text(h.get("raw")).strip())
+        return {**h, "raw": raw}
     if _OUTFLOW_RE.search(_text(h.get("label"))):
         v = abs(v)              # 现金流量表里的流出带括号；名字已经说了是支出，再写负号像负负得正
     text = fmt_money(v * _SCALE_MULT[scale], "-")          # "-" 不是币种：不带货币符号

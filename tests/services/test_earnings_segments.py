@@ -129,6 +129,9 @@ def test_show_highlight_uses_readable_magnitude():
     for same in ({**h, "raw": "11.0", "scale": "percent", "unit": "%"},
                  {**h, "raw": "951", "scale": "units", "unit": "家"}):
         assert fx.show_highlight(same) == same
+    drop = {**h, "label": "Windows 营收同比", "scale": "percent"}
+    assert fx.show_highlight({**drop, "raw": "(22)", "unit": "%"})["raw"] == "-22"
+    assert fx.show_highlight({**drop, "raw": "(22)%", "unit": ""})["raw"] == "-22%"
 
 
 # ---------------------------------------------------------------- 新闻稿里的板块
