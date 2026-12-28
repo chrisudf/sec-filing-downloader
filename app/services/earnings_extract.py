@@ -820,8 +820,8 @@ def core_note(core: dict, eps: float) -> str:
     out = (f"公布的 EPS {eps:.2f} 里有{once_word(core)}：{'、'.join(each(o) for o in core['once'])}，"
            f"剔除后是 {core['actual']:.2f}。")
     if core["yearly"]:
-        out += "、".join(f"{each(o)}（去年同期 {_val(o['year_ago_per_share']):.2f}）"
-                        for o in core["yearly"]) + "去年也有，没有剔除。"
+        out += "、".join(f"{each(o)} 去年同期也有（{_val(o['year_ago_per_share']):.2f}）"
+                        for o in core["yearly"]) + "，没有剔除。"
     if core["expected"] is not None:
         out += "分析师的预期可能已经算进了其中一部分。"
     return out
@@ -964,12 +964,17 @@ def headline(ticker: str, clean: dict, judged: dict) -> tuple[str, str]:
 
 # ---------------------------------------------------------------- 给 app 画的表
 
+_OUTFLOW_RE = re.compile(r"支出|流出|回购|返还|派息|股息|分红")
+
+
 def show_highlight(h: dict) -> dict:
     """「75,767」+「M」读起来费劲，换成「75.77」+「B」。只动金额和大的计数的量级，百分比、
     原样的数字不动；原文里的写法在出处那一句里看得到。"""
     v, scale = parse_raw(_text(h.get("raw"))), h.get("scale")
     if v is None or scale not in ("thousands", "millions", "billions", "trillions"):
         return h
+    if _OUTFLOW_RE.search(_text(h.get("label"))):
+        v = abs(v)              # 现金流量表里的流出带括号；名字已经说了是支出，再写负号像负负得正
     text = fmt_money(v * _SCALE_MULT[scale], "-")          # "-" 不是币种：不带货币符号
     suffix = _SCALE_SUFFIX[scale]
     extra = h["unit"][len(suffix):] if h["unit"].startswith(suffix) else h["unit"]

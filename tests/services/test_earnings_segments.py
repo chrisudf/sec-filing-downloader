@@ -68,7 +68,7 @@ def test_core_eps_drives_verdict_title_and_rows():
     assert rows["core_eps"]["primary"] and rows["core_eps"]["label"] == "EPS（剔除一次性收益）"
     note = judged["notes"][-1]
     assert "特别股息税收优惠 0.34、关税退款 0.26，剔除后是 5.06" in note
-    assert "股权薪酬税收优惠 0.13（去年同期 0.16）去年也有，没有剔除" in note
+    assert "股权薪酬税收优惠 0.13 去年同期也有（0.16），没有剔除" in note
 
 
 def test_one_off_loss_adds_back():
@@ -123,6 +123,8 @@ def test_show_highlight_uses_readable_magnitude():
     assert (fx.show_highlight(h)["raw"], fx.show_highlight(h)["unit"]) == ("74.36", "B")
     h = {**h, "raw": "3.5", "unit": "M用户"}
     assert (fx.show_highlight(h)["raw"], fx.show_highlight(h)["unit"]) == ("3.50", "M用户")
+    h = {**h, "label": "回购支出", "raw": "(274)", "unit": "M"}
+    assert (fx.show_highlight(h)["raw"], fx.show_highlight(h)["unit"]) == ("274.0", "M")
     for same in ({**h, "raw": "11.0", "scale": "percent", "unit": "%"},
                  {**h, "raw": "951", "scale": "units", "unit": "家"}):
         assert fx.show_highlight(same) == same
