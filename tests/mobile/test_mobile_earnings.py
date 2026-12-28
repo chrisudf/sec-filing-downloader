@@ -70,6 +70,7 @@ def earn(env, tmp_path, monkeypatch):  # noqa: F811
     me._tasks.clear()
     me._running.clear()
     me._sem[0] = None
+    me._tenq_sem[0] = None
     me._snapshot_day[0] = ""
     me._roster_cache[:] = [0.0, [], {}]
     me._index_cache[:] = [None, None, []]
@@ -1251,3 +1252,13 @@ def test_other_quarters_and_annual_reports_are_ignored(briefed, monkeypatch):
     assert _poll_tenq(monkeypatch, TENQ_NOW, report="2026-07-26") == []
     assert _poll_tenq(monkeypatch, TENQ_NOW, form="10-K") == []
     assert _poll_tenq(monkeypatch, TENQ_NOW + 200 * 86400) == []
+
+
+def test_card_only_promises_a_tenq_that_can_come(briefed):
+    rec = me.load_record(ACC)
+    assert me._awaits_tenq(rec, TENQ_NOW)
+    assert not me._awaits_tenq(rec, TENQ_NOW + 200 * 86400)
+    assert not me._awaits_tenq({**rec, "segments_10q": {"rows": []}}, TENQ_NOW)
+    for changed in ({"fiscal_period": "Q4 FY2027"}, {"fiscal_period": "Fourth quarter 2026"},
+                    {"period_end": ""}, {"report_type": "preliminary_results"}):
+        assert not me._awaits_tenq({**rec, "extraction": {**rec["extraction"], **changed}}, TENQ_NOW)

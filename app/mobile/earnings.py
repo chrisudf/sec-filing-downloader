@@ -108,6 +108,7 @@ _roster_cache: list = [0.0, [], {}]
 _heartbeat: dict = {"at": 0.0, "last_ok": None, "error": None}
 _poll_failures: list[int] = [0]
 _sem: list[asyncio.Semaphore | None] = [None]
+_tenq_sem: list[asyncio.Semaphore | None] = [None]     # 补 10-Q 不急，一次一份，不占新财报的名额
 # (用户 id, accession) -> 已经直发成功的设备。Expo 那边临时失败、下一轮重发时跳过它们（同 mobile_push）
 _direct_sent: dict[tuple[int, str], set[tuple[str, str | None]]] = {}
 
@@ -504,14 +505,24 @@ def _day(text: object):
         return None
 
 
+_Q4_RE = re.compile(r"Q4|4Q|fourth|第四|四季", re.I)
+
+
+def _awaits_tenq(rec: dict, now: float) -> bool:
+    """这份速看还会不会等到 10-Q 来补板块利润。第四季度没有 10-Q，10-K 只给全年数。"""
+    clean = rec.get("extraction") or {}
+    return (rec.get("status") == "complete" and "segments_10q" not in rec
+            and clean.get("report_type") == "quarterly_results" and not seg.has_profit(clean)
+            and _day(clean.get("period_end")) is not None
+            and not _Q4_RE.search(clean.get("fiscal_period") or "")
+            and now - datetime.fromisoformat(rec["accepted_at"]).timestamp() <= TENQ_DAYS * 86400)
+
+
 def _want_tenq(ticker: str, cik: int, subs: dict, now: float) -> None:
     """最近一份速看的新闻稿没给板块利润、而 10-Q 已经到了：起一个后台任务去补。
     不调模型，数字是 10-Q 里公司自己标好的（XBRL）。"""
     rec = latest_record(ticker)
-    if (rec is None or rec.get("status") != "complete" or "segments_10q" in rec
-            or (rec.get("extraction") or {}).get("report_type") != "quarterly_results"
-            or seg.has_profit(rec["extraction"])
-            or now - datetime.fromisoformat(rec["accepted_at"]).timestamp() > TENQ_DAYS * 86400):
+    if rec is None or not _awaits_tenq(rec, now):
         return
     acc = rec["accession"]
     tries, last = _tenq_tries.get(acc, (0, -math.inf))
@@ -524,10 +535,10 @@ def _want_tenq(ticker: str, cik: int, subs: dict, now: float) -> None:
 
 
 async def _fill_tenq(acc: str, cik: int, tenq: dict) -> None:
-    if _sem[0] is None:
-        _sem[0] = asyncio.Semaphore(MAX_PARALLEL)
+    if _tenq_sem[0] is None:
+        _tenq_sem[0] = asyncio.Semaphore(1)
     try:
-        async with _sem[0]:         # 一份 XBRL 几 MB，和取新闻稿共用名额
+        async with _tenq_sem[0]:
             rows = await asyncio.to_thread(seg.fetch, edgar.contact_email(), cik,
                                            tenq["accession"], tenq["period_end"])
     except Exception as e:  # noqa: BLE001 —— 补不上不影响已有的速看，过一小时再试
@@ -806,7 +817,8 @@ def public(rec: dict, ticker: str | None = None) -> dict:
             "rows": fx.metric_rows(clean, judged),
             "points": [{"text": p["text"], "quote": p["quote"]} for p in clean.get("points") or []],
             "highlights": [fx.show_highlight(h) for h in clean.get("highlights") or []],
-            "segments": seg.table(clean, rec.get("segments_10q")),
+            "segments": seg.table(clean, rec.get("segments_10q"),
+                                  waiting=enabled() and _awaits_tenq(rec, time.time())),
             "notes": notes, "sources": _sources(clean),
             "consensus_at": judged.get("consensus_at"),
             "model": (rec.get("usage") or {}).get("model")}

@@ -114,8 +114,9 @@ def _yoy(now: float | None, before: float | None, losses: bool = False) -> str |
     return fx.fmt_pct(fx._pct(now, before))
 
 
-def table(clean: dict, tenq: dict | None) -> dict | None:
-    """给 app 的板块表：数字都排好版，占比另给数值（画条用）。两个来源都没有返回 None。"""
+def table(clean: dict, tenq: dict | None, *, waiting: bool = False) -> dict | None:
+    """给 app 的板块表：数字都排好版，占比另给数值（画条用）。两个来源都没有返回 None。
+    waiting：还会不会等到 10-Q 来补利润。"""
     rows, source = _press(clean), "新闻稿"
     if not has_profit(clean) and (tenq or {}).get("rows"):
         rows, source = tenq["rows"], "10-Q"
@@ -138,15 +139,13 @@ def table(clean: dict, tenq: dict | None) -> dict | None:
             "profit_yoy": _yoy(op, op_ya, losses=True),
             "margin": None if margin is None else f"{margin:.1f}%",
             "margin_change": None if before is None else f"{margin - before:+.1f} 个百分点"})
-    return {"source": source, "rows": out, "note": _note(clean, rows, profit, tenq)}
+    return {"source": source, "rows": out, "note": _note(clean, rows, profit, waiting)}
 
 
-def _note(clean: dict, rows: list[dict], profit: list, tenq: dict | None) -> str:
+def _note(clean: dict, rows: list[dict], profit: list, waiting: bool) -> str:
     parts = []
     ops = [r["operating_income"] for r in rows]
     if any(v is None for v in ops):
-        # 第四季度没有 10-Q，10-K 只给全年数；10-Q 已经看过、没拆出来的也别再说「等」
-        waiting = tenq is None and not (clean.get("fiscal_period") or "").upper().startswith("Q4")
         parts.append("新闻稿没给板块利润" + ("，等 10-Q 出来会补上" if waiting else ""))
     elif any(v is None for v in profit):
         parts.append("有板块亏损，利润不算占比")

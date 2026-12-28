@@ -101,6 +101,13 @@ _FIGURE = {
     "additionalProperties": False,
 }
 _NULLABLE_FIGURE = {"anyOf": [_FIGURE, {"type": "null"}]}
+MAX_UNIONS = 16         # Claude 的结构化输出一张表最多这么多个可以是 null 的字段，超过直接回 400
+
+
+def _blank_to_none(fig: object) -> object:
+    """板块和一次性项目里「没有」写成 raw 为空，不用 null：可以是 null 的字段名额不够（MAX_UNIONS）。"""
+    return None if isinstance(fig, dict) and not _text(fig.get("raw")).strip() else fig
+
 
 # 顺序就是页面上「数字出处」的顺序
 FIGURE_FIELDS = {
@@ -194,8 +201,9 @@ SCHEMA = {
                                "description": "gain=让本期 EPS 变高；loss=让本期 EPS 变低"},
                     "per_share": {**_FIGURE, "description": "本期每股影响的金额，写正数；"
                                                             "quote 要带上后面的 per diluted share"},
-                    "year_ago_per_share": {**_NULLABLE_FIGURE,
-                                           "description": "去年同期同一类项目的每股金额；文档没写就填 null"},
+                    "year_ago_per_share": {**_FIGURE,
+                                           "description": "去年同期同一类项目的每股金额；文档没写时 raw 和 "
+                                                          "quote 留空，scale 填 units"},
                 },
                 "required": ["label", "effect", "per_share", "year_ago_per_share"],
                 "additionalProperties": False,
@@ -213,9 +221,9 @@ SCHEMA = {
                     "label": {"type": "string",
                               "description": "中文短名；没有通行译名的产品或板块名保留英文"},
                     "name": {"type": "string", "description": "文档里的原名，逐字照抄"},
-                    **{k: {**_NULLABLE_FIGURE,
+                    **{k: {**_FIGURE,
                            "description": f"这个板块的{'本期' if 'year' not in k else ''}{v}"
-                                          "（单季）；文档没给就填 null"}
+                                          "（单季）；文档没给时 raw 和 quote 留空"}
                        for k, v in SEGMENT_FIELDS.items()},
                 },
                 "required": ["label", "name", *SEGMENT_FIELDS],
@@ -520,6 +528,8 @@ def check_summary(summary: str, source_text: str, clean: dict) -> list[str]:
 
 
 _ZH_MILLIONS_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(百万|十亿)")
+# 「25-30百万美元」：前一个数也是这个单位，先给它补上再换算
+_ZH_RANGE_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)(\s*(?:[-–—~～至到]|到)\s*[$€£¥]?\s*\d[\d,]*(?:\.\d+)?\s*)(百万|十亿)")
 
 
 def tidy_money(text: str) -> str:
@@ -529,7 +539,7 @@ def tidy_money(text: str) -> str:
         n, unit = (v / 1e8, "亿") if v >= 1e8 else (v / 1e4, "万")
         shown = f"{n:,.1f}" if n >= 100 else f"{n:,.2f}"
         return f"{shown.rstrip('0').rstrip('.')} {unit}"
-    return _ZH_MILLIONS_RE.sub(repl, text)
+    return _ZH_MILLIONS_RE.sub(repl, _ZH_RANGE_RE.sub(r"\1\3\2\3", text))
 
 
 # 「$0.34 per diluted share」：数字后面紧跟着 per … share 才是每股金额
@@ -554,7 +564,7 @@ def _check_one_offs(items: list[dict], clean: dict, src: str, dropped: list[dict
 
     for it in items:
         label, effect = _text(it.get("label")).strip()[:20], it.get("effect")
-        fig, why = per_share(it.get("per_share"))
+        fig, why = per_share(_blank_to_none(it.get("per_share")))
         if fig is None or fig["value"] <= 0 or effect not in ("gain", "loss") or not label:
             why = why or "没写清是增加还是减少"
         elif effect == "gain" and fig["value"] > abs(eps):
@@ -565,7 +575,7 @@ def _check_one_offs(items: list[dict], clean: dict, src: str, dropped: list[dict
         if why:
             dropped.append({"field": f"一次性·{label}", "reason": why})
             continue
-        ya, why = per_share(it.get("year_ago_per_share"))
+        ya, why = per_share(_blank_to_none(it.get("year_ago_per_share")))
         if why:
             # 不知道去年有没有：当成一次性剔掉可能剔错，整条不要
             dropped.append({"field": f"一次性·{label}（去年）", "reason": why})
@@ -577,7 +587,21 @@ def _check_one_offs(items: list[dict], clean: dict, src: str, dropped: list[dict
 SEGMENT_SUM_PCT = 2.0      # 各板块营收加起来和总营收最多差这么多，超过就不是一套完整的拆法
 
 
-def _check_segments(items: list[dict], clean: dict, src: str, dropped: list[dict]) -> list[dict]:
+def _heading_above(quote: str, names: list[str], lines: list[str]) -> str | None:
+    """分块的分部表（MSFT）每一行只写「Operating income | …」，板块名在上面的小标题里。
+    返回这一行上面最近的那个板块名；说不准时（同样的一行出现几次、板块是并排的列）返回 None。"""
+    at = [i for i, line in enumerate(lines) if quote in line]
+    if len(at) != 1:
+        return None
+    for line in reversed(lines[:at[0]]):
+        found = [n for n in names if n in line]
+        if found:
+            return found[0] if len(found) == 1 else None
+    return None
+
+
+def _check_segments(items: list[dict], clean: dict, source_text: str, src: str,
+                    dropped: list[dict]) -> list[dict]:
     """板块拆分。一套拆法要么整套可信要么不用：少一块、重一块，占比就全错了。"""
     if not items:
         return []
@@ -586,6 +610,7 @@ def _check_segments(items: list[dict], clean: dict, src: str, dropped: list[dict
         dropped.append({"field": "板块拆分", "reason": why})
         return []
 
+    lines = [_loose(line) for line in source_text.splitlines()]
     names = [_loose(_text(s.get("name"))) for s in items]
     if len(items) < 2 or not all(names) or len(set(names)) != len(names):
         return no("板块少于两个，或者名字缺失、重复")
@@ -596,13 +621,13 @@ def _check_segments(items: list[dict], clean: dict, src: str, dropped: list[dict
         seg = {"label": _text(s.get("label")).strip()[:30] or _text(s.get("name")).strip()[:30],
                "name": _text(s.get("name")).strip()}
         for key, word in SEGMENT_FIELDS.items():
-            fig, why = check_figure(s.get(key), src, loss_words="income" in key)
+            fig, why = check_figure(_blank_to_none(s.get(key)), src, loss_words="income" in key)
             if fig and fig["scale"] == "percent":
                 fig, why = None, "填成了百分比"
             quote = _loose(fig["quote"]) if fig else ""
-            # 出处那一行写的是别的板块的名字（NVDA 的「Data Center」填成了「Edge Computing」的数）。
-            # 名字互相包含的（Cloud / Cloud Services）只看不被自己名字盖住的
-            if fig and name not in quote and any(o in quote for o in names if o != name):
+            # 出处那一行写的是别的板块的名字，或者那一行没写名字、但它上面最近的小标题是别的板块
+            if fig and (name not in quote if any(o in quote for o in names)
+                        else _heading_above(quote, names, lines) not in (None, name)):
                 return no(f"{seg['label']}的{word}抄成了别的板块的")
             if why:
                 dropped.append({"field": f"板块·{seg['label']}{word}", "reason": why})
@@ -614,7 +639,10 @@ def _check_segments(items: list[dict], clean: dict, src: str, dropped: list[dict
         return None if any(v is None for v in vals) else sum(vals)
 
     if total("revenue") is None or not _close(total("revenue"), _val(clean.get("revenue")), SEGMENT_SUM_PCT):
-        return no("各板块营收加起来和总营收对不上")
+        # 有内部往来的公司加起来会多：占比不能用，但每块的营收本身核对过，放回经营数字里
+        no("各板块营收加起来和总营收对不上")
+        clean["loose_segments"] = [s for s in out if s["revenue"]]
+        return []
     ya = _val(clean.get("revenue_year_ago"))
     if total("revenue_year_ago") is None or (ya is not None
                                               and not _close(total("revenue_year_ago"), ya, SEGMENT_SUM_PCT)):
@@ -651,7 +679,8 @@ def verify(extraction: dict, source_text: str) -> tuple[dict, list[dict]]:
             dropped.append({"field": label, "reason": why})
 
     clean["one_offs"] = _check_one_offs(items("one_offs"), clean, src, dropped)
-    clean["segments"] = _check_segments(items("segments"), clean, src, dropped)
+    clean["one_offs_dropped"] = sum(d["field"].startswith("一次性·") for d in dropped)
+    clean["segments"] = _check_segments(items("segments"), clean, source_text, src, dropped)
 
     clean["guidance"] = []
     for g in items("guidance"):
@@ -684,6 +713,11 @@ def verify(extraction: dict, source_text: str) -> tuple[dict, list[dict]]:
                                         "quote": fig["quote"]})
         elif why:
             dropped.append({"field": f"数字·{label}", "reason": why})
+    for s in clean.pop("loose_segments", [])[:4]:
+        f = s["revenue"]
+        if not any(h["raw"] == f["raw"] for h in clean["highlights"]):
+            clean["highlights"].append({"label": f"{s['label']}营收", "raw": f["raw"], "scale": f["scale"],
+                                        "unit": _SCALE_SUFFIX[f["scale"]], "quote": f["quote"]})
 
     # 要点是模型自己的话，没法逐字核对；能核对的是它给的出处——出处在原文里找不到的整条不要
     clean["points"] = []
@@ -801,6 +835,7 @@ def core_eps(clean: dict, eps_row: dict) -> dict | None:
     effect = round(sum(_val(o["per_share"]) * (1 if o["effect"] == "gain" else -1) for o in once), 4)
     row = {"actual": round(eps - effect, 4), "effect": effect, "once": once,
            "yearly": [o for o in items if o["year_ago_per_share"]],
+           "unchecked": clean.get("one_offs_dropped") or 0,
            "expected": eps_row.get("expected"), "surprise_pct": None, "verdict": None}
     if row["expected"] is not None:
         row["surprise_pct"] = _pct(row["actual"], row["expected"])
@@ -822,6 +857,8 @@ def core_note(core: dict, eps: float) -> str:
     if core["yearly"]:
         out += "、".join(f"{each(o)} 去年同期也有（{_val(o['year_ago_per_share']):.2f}）"
                         for o in core["yearly"]) + "，没有剔除。"
+    if core["unchecked"]:
+        out += f"另有 {core['unchecked']} 项没能和原文核对上，还在里面。"
     if core["expected"] is not None:
         out += "分析师的预期可能已经算进了其中一部分。"
     return out

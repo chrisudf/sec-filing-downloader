@@ -112,7 +112,8 @@ def test_records_from_before_this_version_still_render():
 
 @pytest.mark.parametrize("text, want", [
     ("由67,307百万美元升至75,767百万美元", "由673.1 亿美元升至757.7 亿美元"),
-    ("回购56百万美元", "回购5,600 万美元"), ("1.5十亿美元", "15 亿美元"), ("增长 12%", "增长 12%"),
+    ("回购56百万美元", "回购5,600 万美元"), ("1.5十亿美元", "15 亿美元"),
+    ("预计25-30百万美元", "预计2,500 万-3,000 万美元"), ("90到110百万美元", "9,000 万到1.1 亿美元"), ("增长 12%", "增长 12%"),
 ])
 def test_tidy_money(text, want):
     assert fx.tidy_money(text) == want
@@ -134,7 +135,7 @@ def test_show_highlight_uses_readable_magnitude():
 
 def segment(label, name, rev, ya=None, op=None, op_ya=None):
     def f(raw, row):
-        return None if raw is None else fig(raw, row, "millions")
+        return fig("", "") if raw is None else fig(raw, row, "millions")
     return {"label": label, "name": name, "revenue": f(*rev), "revenue_year_ago": f(*(ya or (None, ""))),
             "operating_income": f(*(op or (None, ""))), "operating_income_year_ago": f(*(op_ya or (None, "")))}
 
@@ -147,13 +148,11 @@ BLOCKS = [segment("净销售额", "Net sales", ("74,355", SALES[0]), ("65,978", 
 def test_press_segments_without_profit():
     clean, dropped = fx.verify(answer(segments=BLOCKS), COST)
     assert dropped == [] and not seg.has_profit(clean)
-    t = seg.table(clean, None)
+    t = seg.table(clean, None, waiting=True)
     assert [r["label"] for r in t["rows"]] == ["净销售额", "会员费"]
     assert round(t["rows"][1]["revenue_share"], 1) == 1.9 and t["rows"][1]["revenue_yoy"] == "+6.2%"
     assert t["rows"][0]["profit"] is None and "等 10-Q 出来会补上" in t["note"]
-    # 第四季度没有 10-Q；10-Q 看过了、没拆出来的，也不再说「等」
-    assert "10-Q" not in seg.table({**clean, "fiscal_period": "Q4 FY2027"}, None)["note"]
-    assert "10-Q" not in seg.table(clean, {"rows": []})["note"]
+    assert "10-Q" not in seg.table(clean, None)["note"]
 
 
 @pytest.mark.parametrize("segments, reason", [
@@ -169,6 +168,46 @@ def test_incomplete_segments_are_dropped_whole(segments, reason):
     clean, dropped = fx.verify(answer(segments=segments), COST)
     assert clean["segments"] == [] and any(reason in d["reason"] for d in dropped)
     assert seg.table(clean, None) is None
+
+
+def test_segment_revenue_survives_as_a_highlight_when_the_sum_is_off():
+    total = fig("100", "Total | $100 | $100", "millions")
+    over = [*blocks()["segments"], segment("会员费", "Membership fees", ("1,412", SALES[1]))]
+    clean, _ = fx.verify(answer(revenue=total, segments=over), COST)
+    assert clean["segments"] == [] and "loose_segments" not in clean
+    assert [(h["label"], h["raw"], h["unit"]) for h in clean["highlights"]] == [
+        ("云营收", "60", "M"), ("设备营收", "40", "M"), ("会员费营收", "1,412", "M")]
+
+
+def blocks(swap=False):
+    """分块的分部表：每一行只写「Operating income」，板块名在上面的小标题。"""
+    ops = [("30", "Operating income | $30 | $20"), ("(5)", "Operating income | $(5) | $4")]
+    if swap:
+        ops.reverse()
+    total = fig("100", "Total | $100 | $100", "millions")
+    return answer(revenue=total, revenue_year_ago=total, segments=[
+        segment("云", "Cloud", ("60", "Revenue | $60 | $50"), op=ops[0]),
+        segment("设备", "Devices", ("40", "Revenue | $40 | $50"), op=ops[1])])
+
+
+def test_swapped_rows_under_block_headings_are_caught():
+    assert len(fx.verify(blocks(), COST)[0]["segments"]) == 2
+    clean, dropped = fx.verify(blocks(swap=True), COST)
+    assert clean["segments"] == [] and "抄成了别的板块" in dropped[-1]["reason"]
+    # 板块并排成列时，上面那一行同时写着几个名字：说不准，不判
+    columns = COST.replace("\nCloud\n", "\n").replace("\nDevices\n", "\n").replace(
+        "Revenue | $60", "Cloud | Devices\nRevenue | $60")
+    assert len(fx.verify(blocks(swap=True), columns)[0]["segments"]) == 2
+
+
+def test_schema_fits_the_null_limit():
+    import json
+    assert json.dumps(fx.SCHEMA).count('"anyOf"') <= fx.MAX_UNIONS
+
+
+def test_note_says_when_an_item_could_not_be_checked():
+    clean, _ = fx.verify(answer(one_offs=[ONE_OFFS[2], one("编的", "0.99", "$0.99 per diluted share")]), COST)
+    assert "另有 1 项没能和原文核对上，还在里面" in fx.judge(clean, EXPECT)["notes"][-1]
 
 
 def test_loss_making_segment_has_no_profit_share():
