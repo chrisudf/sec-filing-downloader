@@ -58,6 +58,8 @@ def test_workbook_table(tmp_path):
     base = out["implied_return"]["rows"][2]["cells"]["base"]["r"]
     assert ws["C68"].value == f"=IF('摘要'!$B$4=24.0,{base!r},\"改价后需重跑\")"
     assert ws["A66"].value.startswith("零增长") and ws["A68"].value.startswith("合理 ")
+    wacc = out["scenarios"]["base"]["assumptions"]["wacc"]
+    assert f"WACC（{wacc:.1%}）" in ws["A71"].value and ws["A73"].value.startswith("③")
     assert "DCF 表第 62 行" in str([c.value for c in wb["摘要"][18]])
 
 

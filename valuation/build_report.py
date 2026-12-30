@@ -643,10 +643,13 @@ for i, (w, row) in enumerate(sorted(sens.items(), key=lambda kv: float(kv[0]))):
 if d.get("implied_return"):
     _ir = d["implied_return"]
     put(ws, "A62", "现价隐含的长期年化回报 = f(营收走势, FCF 利润率)", H2, border=False)
-    for _r, _t in ((63, "读法：现价买入，营收和利润率照这一格走，长期年化大约赚多少。拿它和你要求的回报比；"
-                        "只作参考，不进综合目标价"),
+    for _r, _t in ((63, "每一格：按现价买入并长期持有，营收和利润率照这一格走，平均每年大约赚多少（不是明年涨多少）"),
                    (64, "口径：离线计算，改假设后需重跑。这是整个企业的回报，负债高的公司不等于股东回报；"
-                        "FCF 没扣股权激励，数字偏高")):
+                        "FCF 没扣股权激励，数字偏高"),
+                   (71, f"怎么看：① 先看绿格（合理情景），和你要求的回报比；低于合理情景的 WACC（{S['base']['assumptions']['wacc']:.1%}）"
+                        "就是按 DCF 偏贵"),
+                   (72, "② 再看左上到右下的悲观、合理、乐观三格：悲观那格能不能接受；三格隔得远，说明结果很靠增长判断"),
+                   (73, "③ 摘要的「反向 DCF 隐含增速」是同一件事反过来问：现价要求增长多快。只作参考，不进综合目标价")):
         put(ws, f"A{_r}", _t, GREEN, border=False)
     put(ws, "A65", "营收增速 \\ 第10年利润率", BOLD, fill=HDRFILL)
     for col, (label, _, key, _) in zip("BCD", SCEN):
