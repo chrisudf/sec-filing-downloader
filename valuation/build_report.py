@@ -93,10 +93,10 @@ def calc(expr, *cells):
     return f'=IF(COUNT({",".join(cells)})={len(cells)},{expr},"-")'
 
 
-def at_price(v):
+def at_price(v, cell="$B$4"):
     """只在原来的现价下成立的读数：读者改了摘要的现价，就提示重跑，不留着旧数。"""
     v = '"' + v.replace('"', '""') + '"' if isinstance(v, str) else repr(v)
-    return f'=IF($B$4={d["meta"]["price"]!r},{v},"改价后需重跑")'
+    return f'=IF({cell}={d["meta"]["price"]!r},{v},"改价后需重跑")'
 
 
 S = d["scenarios"]
@@ -639,6 +639,31 @@ for i, (w, row) in enumerate(sorted(sens.items(), key=lambda kv: float(kv[0]))):
     for j, g in enumerate(gs):
         put(ws, f"{'BCDEF'[j]}{55+i}", row[g], BLUE, fmt=FM_PX)
 
+# 现价隐含年化回报：老 valuation.json 没有这个键，不出这张表
+if d.get("implied_return"):
+    _ir = d["implied_return"]
+    put(ws, "A62", "现价隐含的长期年化回报 = f(营收走势, FCF 利润率)", H2, border=False)
+    for _r, _t in ((63, "读法：现价买入，营收和利润率照这一格走，长期年化大约赚多少。拿它和你要求的回报比；"
+                        "只作参考，不进综合目标价"),
+                   (64, "口径：离线计算，改假设后需重跑。这是整个企业的回报，负债高的公司不等于股东回报；"
+                        "FCF 没扣股权激励，数字偏高")):
+        put(ws, f"A{_r}", _t, GREEN, border=False)
+    put(ws, "A65", "营收增速 \\ 第10年利润率", BOLD, fill=HDRFILL)
+    for col, (label, _, key, _) in zip("BCD", SCEN):
+        put(ws, f"{col}65", S[key]["assumptions"]["margins"][-1], BOLD, fill=HDRFILL,
+            fmt=f'"{label.split()[0]} "0.0%')
+    _names = {"zero": "零增长（永续也为 0）", "bear": "悲观", "base": "合理", "bull": "乐观"}
+    for i, row in enumerate(_ir["rows"], 66):
+        _path = "" if row["growth"] == "zero" else f" {row['g0']:.0%} → {row['gN']:.0%}"
+        put(ws, f"A{i}", _names[row["growth"]] + _path, BOLD, fill=HDRFILL)
+        for col, key in zip("BCD", ("bear", "base", "bull")):
+            _c = row["cells"][key]
+            v = {None: _c["r"], "nm": "n.m."}.get(_c["state"])
+            if v is None:
+                v = f"{'低于' if _c['state'] == 'below' else '高于'} {_c['r']:.1%}"
+            put(ws, f"{col}{i}", at_price(v, "'摘要'!$B$4"), BLACK, fmt=FM_PCT,
+                fill=GREENFILL if row["growth"] == key == "base" else None)
+
 # ============================================================ SOTP
 ws = wb.create_sheet("SOTP")
 ws.column_dimensions["A"].width = 30
@@ -788,6 +813,7 @@ metrics = [
               .get(d.get("reverse_dcf_bound"), d["reverse_dcf"])), FM_PCT,
      "现价隐含的 DCF 起始增速（10年线性衰减）——条件于 base 的利润率路径与 WACC，"
      "base 假设错则此值同错；Python 引擎计算"
+     + ("。反过来问「现价买入年化赚多少」见 DCF 表第 62 行" if d.get("implied_return") else "")
      + ("。答案在引擎的搜索范围（−20%~80%）以外" if d.get("reverse_dcf_bound") else "")),
 ]
 # Rule of 40（fetch_facts 计算，engine 透传）：高倍数值不值得给的标尺——

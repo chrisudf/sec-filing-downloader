@@ -840,6 +840,48 @@ def dcf(rev0, g0, gN, margins, wacc, tg, net_cash, shares, years=10):
     return equity / shares, equity, diag
 
 
+IRR_GAP, IRR_HI = 0.01, 0.50     # 隐含回报的搜索范围：永续增速 + 1pp 到 50%
+
+
+def implied_return(rev0, g0, gN, margins, tg, ev):
+    """让十年 DCF 的企业价值正好等于 ev 的折现率 -> (回报, 状态)。
+
+    状态 None = 解出来了；"below"/"above" = 在搜索范围以外，回报给的是那一头的边界；
+    "nm" = 没有意义，回报是 None。终值 = FCF×(1+tg)/(r−tg)，r 贴着 tg 时趋于无穷，所以下界要留 1pp。
+    现金流只许由负转正一次：先正后负再转正时，同一个现价会解出不止一个回报。"""
+    signs = [m > 0 for m in margins if m]
+    if ev <= 0 or margins[-1] <= 0 or signs != sorted(signs):
+        return None, "nm"
+
+    def worth(r):
+        return dcf(rev0, g0, gN, margins, r, tg, 0.0, 1.0)[1]
+    lo, hi = tg + IRR_GAP, IRR_HI
+    if worth(lo) < ev:
+        return lo, "below"
+    if worth(hi) > ev:
+        return hi, "above"
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if worth(mid) > ev else (lo, mid)
+    return (lo + hi) / 2, None
+
+
+def implied_return_table(rev0, scenarios, ev):
+    """现价隐含的长期年化回报：行 = 营收走势（零增长 + 三情景），列 = 三情景的 FCF 利润率路径。
+
+    只作参考，不进综合。零增长那行的永续增速也取 0，回答「市场是不是在押它永远不再增长」。"""
+    growth = [("zero", 0.0, 0.0, 0.0)] + [
+        (n, scenarios[n]["g0"], scenarios[n]["gN"], scenarios[n]["tg"]) for n in ("bear", "base", "bull")]
+    rows = []
+    for name, g0, gN, tg in growth:
+        cells = {}
+        for m in ("bear", "base", "bull"):
+            r, state = implied_return(rev0, g0, gN, scenarios[m]["margins"], tg, ev)
+            cells[m] = {"r": None if r is None else round(r, 4), "state": state}
+        rows.append({"growth": name, "g0": g0, "gN": gN, "tg": tg, "cells": cells})
+    return {"ev": round(ev), "rows": rows}
+
+
 def in_musd(series, keys):
     """各期的值（$M）；没有申报的期是 None，不是 0——写成 0 会把自由现金流算成经营现金流。"""
     return [round(series[k] / 1e6) if _isnum((series or {}).get(k)) else None for k in keys]
@@ -2306,6 +2348,10 @@ for _ in range(60):
     else:
         hi = mid
 out["reverse_dcf"] = round(mid, 4)
+
+# 同一个等式换个未知数：增速、利润率给定，解折现率。扣掉净现金和持股，和 _worth 是同一座桥
+out["implied_return"] = implied_return_table(
+    rev0, cfg["scenarios"], cfg["mcap"] - cfg["net_cash"] - _HOLD)
 
 # base 敏感性 WACC × 永续g
 sens = {}
