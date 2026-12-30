@@ -839,3 +839,34 @@ def test_far_below_the_floor_asks_to_check_for_a_split(phone):
     client, h, sdir, expo = phone
     _quiet(sdir, DAY2, _row("AAA", "UPTREND", 11.0))
     assert _tick(expo) == 1 and expo.sent[-1]["body"] == "跌破价值区下沿" + push.FAR_NOTE
+
+
+# --------------------------------------------------------------------------
+# 点开看哪张卡片
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("row, body, focus", [
+    (_row("AAA", "LEFT_ZONE", 95.0), "趋势上方 → 价值区内(左侧)", "zone"),
+    (_row("AAA", "UPTREND", 85.0), "跌破价值区下沿", "zone"),
+    (_row("AAA", "PULLBACK", 108.0), "趋势上方 → 回调中(20日线下)", None),     # 状态就在页面顶部
+    (_row("AAA", "UPTREND", 110.0, **FILING), "8-K：重述", "events"),
+    (_row("AAA", "UPTREND", 110.0, **INSIDER), "近 180 天 2 名内部人买入，合计 $2.5M", "insider"),
+])
+def test_single_event_says_which_card_to_open(phone, row, body, focus):
+    _, _, sdir, expo = phone
+    _quiet(sdir, DAY2, row, _row("BBB", "TREND", 61.0, prev="TREND"), _row("IDX", "UPTREND", 500.0))
+    assert _tick(expo) == 1
+    (msg,) = expo.sent
+    assert msg["body"] == body
+    assert msg["data"] == ({"url": "/ticker/AAA", "focus": focus} if focus else {"url": "/ticker/AAA"})
+
+
+def test_stop_opens_the_position_card(phone):
+    client, h, sdir, expo = phone
+    _quiet(sdir, DAY2, _row("AAA", "UPTREND", 110.0), _row("BBB", "PULLBACK", 55.0, prev="TREND"),
+           _row("IDX", "UPTREND", 500.0))
+    assert _tick(expo) == 1
+    assert expo.sent[0]["data"] == {"url": "/ticker/BBB", "focus": "tech"}
+    # 动态里的同一件事带同一个 focus
+    assert {i["kind"]: i["focus"] for i in client.get("/api/m/feed", headers=h).json()["items"]
+            if i["ticker"] == "BBB"}["stop"] == "tech"

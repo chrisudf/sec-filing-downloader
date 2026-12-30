@@ -1029,7 +1029,7 @@ def test_feed_carries_recent_briefs(earn, monkeypatch):
     assert items[0] == {"id": f"brief:{ACC}", "kind": "brief", "ticker": "AAA",
                         "date": datetime.fromisoformat(fresh).astimezone(ET).date().isoformat(),
                         "title": rec["title"], "detail": rec["body"], "tier": "important",
-                        "url": rec["urls"]["exhibit"],
+                        "url": rec["urls"]["exhibit"], "focus": "brief",
                         "ts": int(datetime.fromisoformat(fresh).timestamp())}
     theirs = client.get("/api/m/feed", headers=other).json()["items"]
     assert not [i for i in theirs if i["kind"] == "brief"]           # 名单里没有这只票的人看不到

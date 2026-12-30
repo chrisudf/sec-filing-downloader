@@ -217,7 +217,8 @@ CREATE TABLE IF NOT EXISTS alert_outbox (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     ticker  TEXT NOT NULL,
     text    TEXT NOT NULL,
-    created REAL NOT NULL
+    created REAL NOT NULL,
+    focus   TEXT                    -- 点开后滚到哪张卡片：alerts（价格提醒）/ zone（价值区）
 );
 -- 取报价时见过的最近一次拆股 / 合股：价值区是不是拆股前填的要靠它判断，服务重启不能忘
 CREATE TABLE IF NOT EXISTS splits (
@@ -339,6 +340,8 @@ def _migrate(con) -> None:
     _add_column(con, "brief_outbox", "sent", "REAL")
     # Google 邮箱和账号邮箱一样时自动绑上：本人解绑过就关掉，之后要登录进来自己绑
     _add_column(con, "users", "google_auto", "INTEGER NOT NULL DEFAULT 1")
+    # 升级那一刻还没发出去的几条没有这一项：点开停在页面顶部，和以前一样
+    _add_column(con, "alert_outbox", "focus", "TEXT")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) "
                 "WHERE email IS NOT NULL")
 
@@ -1766,7 +1769,8 @@ def trigger_alert(aid: int, ts: float, text: str, *, path: Path | None = None) -
                            "AND triggered_at IS NULL", (ts, aid)).rowcount:
             return False
         row = con.execute("SELECT user_id, ticker FROM price_alerts WHERE id = ?", (aid,)).fetchone()
-        con.execute("INSERT INTO alert_outbox (user_id, ticker, text, created) VALUES (?, ?, ?, ?)",
+        con.execute("INSERT INTO alert_outbox (user_id, ticker, text, created, focus) "
+                    "VALUES (?, ?, ?, ?, 'alerts')",
                     (row["user_id"], row["ticker"], text, ts))
         return True
 
@@ -1793,8 +1797,8 @@ def save_zone_live(uid: int, rows: dict[str, dict], texts: list[tuple[str, str]]
     texts: [(代码, 一句话)] 这一轮要推的，和位置在同一个事务里写进 outbox（理由同 trigger_alert：
     位置记下了、要推的没写进去的话，下一轮看位置没变，这条就丢了）。"""
     with connect(path) as con:
-        con.executemany("INSERT INTO alert_outbox (user_id, ticker, text, created) "
-                        "VALUES (?, ?, ?, ?)", [(uid, t, x, ts) for t, x in texts])
+        con.executemany("INSERT INTO alert_outbox (user_id, ticker, text, created, focus) "
+                        "VALUES (?, ?, ?, ?, 'zone')", [(uid, t, x, ts) for t, x in texts])
         con.executemany(
             "INSERT INTO zone_live (user_id, ticker, pos, lo, hi, in_day, below_day) "
             "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, ticker) DO UPDATE SET "
@@ -1810,7 +1814,7 @@ def get_outbox(*, before: float | None = None, path: Path | None = None) -> dict
         if before is not None:
             con.execute("DELETE FROM alert_outbox WHERE created < ?", (before,))
         out: dict[int, list[dict]] = {}
-        for r in con.execute("SELECT id, user_id, ticker, text, created FROM alert_outbox "
+        for r in con.execute("SELECT id, user_id, ticker, text, created, focus FROM alert_outbox "
                              "ORDER BY created, id"):
             out.setdefault(r["user_id"], []).append(dict(r))
         return out

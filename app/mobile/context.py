@@ -456,8 +456,16 @@ def usd_short(v: float) -> str:
     return f"${v / 1e3:.0f}K" if v >= 1000 else f"${v:.0f}"
 
 
+def state_focus(state: str | None) -> str | None:
+    """状态变化要看个股页的哪张卡片：和价值区有关的看价值区；别的状态和它的说明就在页面顶部。"""
+    return "zone" if state in ZONE_STATES else None
+
+
 def feed_items(ctx: Ctx) -> list[dict]:
     """最近一份扫描里和这个用户名单有关的事。不存历史：换一份扫描就换一批。
+
+    focus 是点开以后要滚到个股页的哪张卡片（取值见 docs/mobile-api.md「推送」）；要看的就在页面
+    顶部的（财报日、除息日、多数状态）是 None。推送用的也是它。
 
     「进入价值区」这类要和上一次比的事件，只有默认区间能给（scanner 存了 prev_state）；
     用户自己填的区间没有上一次的位置可比，只报不依赖价值区的状态变化。"""
@@ -470,11 +478,11 @@ def feed_items(ctx: Ctx) -> list[dict]:
     items: list[dict] = []
 
     def add(kind, ticker, day, title, *, detail=None, tier="headline", url=None, key="",
-            ident=None):
+            ident=None, focus=None):
         # id 对同一件事要跨扫描不变 —— 推送靠它判断「这件事报过没有」
         items.append({"id": ident or f"{kind}:{ticker}:{day}:{key}", "kind": kind,
                       "ticker": ticker, "date": day, "title": title, "detail": detail,
-                      "tier": tier, "url": url})
+                      "tier": tier, "url": url, "focus": focus})
 
     for t in ctx.tickers:
         res = ctx.results.get(t)
@@ -488,30 +496,32 @@ def feed_items(ctx: Ctx) -> list[dict]:
         # 状态机只在尾盘扫描推进；开盘那份的 state 是盘中价算的，不当成状态变化报
         closing = scan.get("mode") == "close"
         if closing and prev in RIGHT_SIDE and res.get("state") == "PULLBACK":
-            add("stop", t, day, "收盘跌破 20 日线，右侧状态结束", tier="urgent")
+            add("stop", t, day, "收盘跌破 20 日线，右侧状态结束", tier="urgent",
+                focus="tech")
         elif closing and prev and cur:
             by_default = bool(zone) and zone["source"] == "default"
             changed = (prev != cur) if by_default else (base_state(prev) != base_state(cur))
             if changed:
                 shown_prev = prev if by_default else base_state(prev)
                 add("state", t, day, f"{label(shown_prev, shown_prev)} → {label(cur, cur)}",
-                    tier="important" if cur in ZONE_STATES + RIGHT_SIDE else "headline")
+                    tier="important" if cur in ZONE_STATES + RIGHT_SIDE else "headline",
+                    focus=state_focus(cur))
 
         if zone and zone.get("split"):
             add("floor", t, day, f"价值区是拆股前填的（{zone['split']}），请重新设",
                 detail=f"价值区 {zone['lo']:g}–{zone['hi']:g}", tier="important",
-                ident=f"floor:{t}:split:{zone['split']}")
+                ident=f"floor:{t}:split:{zone['split']}", focus="zone")
         elif row["below_floor"]:
             add("floor", t, day, f"低于价值区下沿 {-row['zone_pos']['pct']:.0f}%",
                 detail=f"价值区 {zone['lo']:g}–{zone['hi']:g}"
                        f"（{'自己填的' if zone['source'] == 'user' else '默认'}）",
-                tier="important")
+                tier="important", focus="zone")
 
         for e in (res.get("8k") or {}).get("events", []):
             labels = " · ".join(f"{i} {n}".strip() for i, n, _l in e.get("labels", []))
             add("filing", t, e.get("filed") or day, f"{e.get('form') or '申报'}：{labels}",
                 detail=e.get("snippet"), tier=e.get("tier") or "headline", url=e.get("url"),
-                key=e.get("url") or labels)
+                key=e.get("url") or labels, focus="events")
 
         ins = (res.get("insider") or {}).get("summary") or {}
         if ins.get("n"):
@@ -521,7 +531,7 @@ def feed_items(ctx: Ctx) -> list[dict]:
                 + (f"，合计 {usd_short(value)}" if value else ""),
                 tier="important" if ins.get("cluster") else "headline",
                 # 汇总是滚动窗口，天天都在；有新报上来的买入才算新的一件事
-                ident=insider_keys(ctx, t)[0])
+                ident=insider_keys(ctx, t)[0], focus="insider")
 
         if _soon(row["earnings"], today):
             add("earnings", t, row["earnings"], "财报")
