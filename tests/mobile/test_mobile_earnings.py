@@ -1099,7 +1099,8 @@ def test_push_goes_to_users_who_watch_the_ticker(phones):
     assert [(p["user"]["name"], p["accession"]) for p in store.pending_briefs()] == [("alice", ACC)]
     assert _flush(expo) == 1
     assert expo.sent == [{"to": TOKEN_A, "title": rec["title"], "body": rec["body"],
-                          "data": {"url": "/ticker/AAA"}, "sound": "default",
+                          # 地址必须还是老格式：旧版 app 只认它，定位放在 focus 里
+                          "data": {"url": "/ticker/AAA", "focus": "brief"}, "sound": "default",
                           "channelId": "default", "priority": "high"}]
     assert _flush(expo) == 0 and len(expo.calls) == 1                # 只发一次
     assert store.pending_briefs() == []
