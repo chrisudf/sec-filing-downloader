@@ -70,6 +70,7 @@ def earn(env, tmp_path, monkeypatch):  # noqa: F811
     me._tasks.clear()
     me._running.clear()
     me._sem[0] = None
+    me._tenq_sem[0] = None
     me._snapshot_day[0] = ""
     me._roster_cache[:] = [0.0, [], {}]
     me._index_cache[:] = [None, None, []]
@@ -1176,3 +1177,89 @@ def test_outbox_goes_with_the_account(phones):
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("DELETE FROM users WHERE name = 'alice'")
     assert store.pending_briefs() == []
+
+
+# ---------------------------------------------------------------- 从 10-Q 补板块利润
+
+TENQ = "0000000001-26-000101"
+TENQ_ROWS = [{"key": k, "label": k, "revenue": r, "revenue_year_ago": r / 2, "operating_income": r / 4,
+              "operating_income_year_ago": r / 8} for k, r in (("A", 40e9), ("B", 17.006e9))]
+
+
+def _poll_tenq(monkeypatch, now, *, report="2026-10-25", form="10-Q", fetch=None):
+    calls = []
+
+    def fake(email, cik, acc, end):
+        calls.append((cik, acc, end))
+        if isinstance(fetch, Exception):
+            raise fetch
+        return TENQ_ROWS if fetch is None else fetch
+
+    monkeypatch.setattr(me.seg, "fetch", fake)
+    s = subs(row(ACC), row(TENQ, form=form, items="", accepted="2026-11-18T21:00:00.000Z"))
+    s["filings"]["recent"]["reportDate"] = ["2026-11-17", report]
+    fake_edgar(monkeypatch, submissions=s)
+
+    async def go():
+        await me.poll_ticker(None, "AAA", now)
+        while me._tasks:
+            await asyncio.gather(*me._tasks)
+    asyncio.run(go())
+    return calls
+
+
+@pytest.fixture
+def briefed(earn, monkeypatch):
+    me._tenq_tries.clear()
+    fake_edgar(monkeypatch)
+    fake_llm(monkeypatch)
+    assert run_one()["status"] == "complete"
+    return earn
+
+
+TENQ_NOW = utc("2026-11-19T00:00:00").timestamp()
+
+
+def test_tenq_fills_segment_profit_once_without_a_model(briefed, monkeypatch):
+    client, login, _ = briefed
+    monkeypatch.setattr(llm, "fill", None)                     # 调到就会炸
+    assert _poll_tenq(monkeypatch, TENQ_NOW) == [(1, TENQ, "2026-10-25")]
+    b = client.get("/api/m/earnings/AAA", headers=login("a")).json()["brief"]
+    assert b["segments"]["source"] == "10-Q" and b["segments"]["rows"][0]["profit"] == "$10.00B"
+    assert _poll_tenq(monkeypatch, TENQ_NOW + 60) == []             # 补过了
+    # 管理员重跑模型：补来的板块还在
+    fake_edgar(monkeypatch)
+    fake_llm(monkeypatch)
+    run_one()
+    assert me.load_record(ACC)["segments_10q"]["accession"] == TENQ
+
+
+def test_tenq_without_segments_is_not_asked_again(briefed, monkeypatch):
+    assert len(_poll_tenq(monkeypatch, TENQ_NOW, fetch=[])) == 1
+    assert _poll_tenq(monkeypatch, TENQ_NOW + 7200, fetch=[]) == []
+    assert me.public(me.load_record(ACC))["segments"] is None
+
+
+def test_tenq_failure_waits_an_hour_and_gives_up(briefed, monkeypatch):
+    boom = ValueError("SEC 503")
+    assert len(_poll_tenq(monkeypatch, TENQ_NOW, fetch=boom)) == 1
+    assert _poll_tenq(monkeypatch, TENQ_NOW + 60, fetch=boom) == []
+    tried = sum(len(_poll_tenq(monkeypatch, TENQ_NOW + 3700 * i, fetch=boom)) for i in range(1, 9))
+    assert tried == me.TENQ_MAX_TRIES - 1
+    assert me.load_record(ACC)["status"] == "complete"
+
+
+def test_other_quarters_and_annual_reports_are_ignored(briefed, monkeypatch):
+    assert _poll_tenq(monkeypatch, TENQ_NOW, report="2026-07-26") == []
+    assert _poll_tenq(monkeypatch, TENQ_NOW, form="10-K") == []
+    assert _poll_tenq(monkeypatch, TENQ_NOW + 200 * 86400) == []
+
+
+def test_card_only_promises_a_tenq_that_can_come(briefed):
+    rec = me.load_record(ACC)
+    assert me._awaits_tenq(rec, TENQ_NOW)
+    assert not me._awaits_tenq(rec, TENQ_NOW + 200 * 86400)
+    assert not me._awaits_tenq({**rec, "segments_10q": {"rows": []}}, TENQ_NOW)
+    for changed in ({"fiscal_period": "Q4 FY2027"}, {"fiscal_period": "Fourth quarter 2026"},
+                    {"period_end": ""}, {"report_type": "preliminary_results"}):
+        assert not me._awaits_tenq({**rec, "extraction": {**rec["extraction"], **changed}}, TENQ_NOW)

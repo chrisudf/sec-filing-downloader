@@ -25,7 +25,7 @@ MEMBER_ZH = {
     "LaunchServices": "发射服务", "SpaceSystems": "空间系统",
     "US": "美国", "CN": "中国", "TW": "台湾", "JP": "日本", "KR": "韩国",
     "DE": "德国", "GB": "英国", "IE": "爱尔兰", "SG": "新加坡", "IL": "以色列",
-    "UnitedStates": "美国", "China": "中国", "ChinaIncludingHongKong": "中国(含香港)",
+    "UnitedStates": "美国", "Canada": "加拿大", "OtherInternational": "其他国际地区", "China": "中国", "ChinaIncludingHongKong": "中国(含香港)",
     "NonUs": "美国以外", "OtherCountries": "其他国家/地区",
     "AllOtherCountries": "其他国家/地区", "International": "国际",
     "Domestic": "本土", "Foreign": "海外",

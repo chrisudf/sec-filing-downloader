@@ -64,6 +64,7 @@ from app.mobile import store
 from app.mobile.context import Ctx, Shared, mobile_default_tickers
 from app.mobile.deps import current_user, owner_confirmed, owner_user, throttle
 from app.services import earnings_extract as fx
+from app.services import earnings_segments as seg
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +83,9 @@ SNAPSHOT_HOUR_ET = 12
 MAX_PARALLEL = 3             # 同一时刻最多几份在抽（财报季 16:05 会同时到好几家）
 FETCH_WAITS = (5.0, 15.0, 45.0)   # 取新闻稿失败（SEC 忙、断线）隔这么多秒各再试一次
 MAX_RESTARTS = 1             # 处理到一半服务重启，自动重来几次。这份文件自己就能撑爆内存时不会没完没了
+TENQ_RETRY = 3600           # 10-Q 的板块数没取成，隔这么久再试
+TENQ_MAX_TRIES = 5
+TENQ_DAYS = 100             # 新闻稿出来这么多天以后就不再等它的 10-Q
 KEEP_COMPLETE_DAYS = 10      # 后来的更正件没抽出数字时，这么多天内的完整速看优先
 UNSUPPORTED_RETRY = 24 * 3600     # SEC 代码表里没有的代码多久再问一次（代码表一天刷新一次）
 HEARTBEAT_SECONDS = 5 * 60   # 多久向心跳服务报一次平安
@@ -96,6 +100,7 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 _next_poll: dict[str, float] = {}
 _unsupported: dict[str, float] = {}     # SEC 查不到的代码（ETF、刚上市的新股）-> 哪一刻问的
 _tasks: set[asyncio.Task] = set()
+_tenq_tries: dict[str, tuple[int, float]] = {}     # 速看的 accession -> (试过几次, 上次哪一刻)
 _running: set[str] = set()         # 这个进程正在处理的 accession
 _status: dict = {}
 _snapshot_day: list[str] = [""]
@@ -103,6 +108,7 @@ _roster_cache: list = [0.0, [], {}]
 _heartbeat: dict = {"at": 0.0, "last_ok": None, "error": None}
 _poll_failures: list[int] = [0]
 _sem: list[asyncio.Semaphore | None] = [None]
+_tenq_sem: list[asyncio.Semaphore | None] = [None]     # 补 10-Q 不急，一次一份，不占新财报的名额
 # (用户 id, accession) -> 已经直发成功的设备。Expo 那边临时失败、下一轮重发时跳过它们（同 mobile_push）
 _direct_sent: dict[tuple[int, str], set[tuple[str, str | None]]] = {}
 
@@ -474,7 +480,76 @@ async def poll_ticker(client, ticker: str, now: float | None = None) -> list[dic
     for f in mine:
         _spawn(process(ticker, cik, company, f, push=push_ok(f)))
     await _share(ticker, filings, {f["accession"] for f in todo if push_ok(f)})
+    _want_tenq(ticker, cik, subs, now)
     return mine
+
+
+# ---------------------------------------------------------------- 10-Q 里的板块利润
+
+def _tenq_of(rec: dict, subs: dict) -> dict | None:
+    """这份速看对应的那份 10-Q：报告期末相同（差几天算同一个，新闻稿有时写的是月底）。"""
+    end = _day((rec.get("extraction") or {}).get("period_end"))
+    r = (subs.get("filings") or {}).get("recent") or {}
+    for form, acc, report in zip(r.get("form") or [], r.get("accessionNumber") or [],
+                                 r.get("reportDate") or []):
+        day = _day(report)
+        if form == "10-Q" and _ACC_RE.match(acc or "") and end and day and abs((day - end).days) <= 7:
+            return {"accession": acc, "period_end": report}
+    return None
+
+
+def _day(text: object):
+    try:
+        return datetime.strptime(str(text or "")[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+_Q4_RE = re.compile(r"Q4|4Q|fourth|第四|四季", re.I)
+
+
+def _awaits_tenq(rec: dict, now: float) -> bool:
+    """这份速看还会不会等到 10-Q 来补板块利润。第四季度没有 10-Q，10-K 只给全年数。"""
+    clean = rec.get("extraction") or {}
+    return (rec.get("status") == "complete" and "segments_10q" not in rec
+            and clean.get("report_type") == "quarterly_results" and not seg.has_profit(clean)
+            and _day(clean.get("period_end")) is not None
+            and not _Q4_RE.search(clean.get("fiscal_period") or "")
+            and now - datetime.fromisoformat(rec["accepted_at"]).timestamp() <= TENQ_DAYS * 86400)
+
+
+def _want_tenq(ticker: str, cik: int, subs: dict, now: float) -> None:
+    """最近一份速看的新闻稿没给板块利润、而 10-Q 已经到了：起一个后台任务去补。
+    不调模型，数字是 10-Q 里公司自己标好的（XBRL）。"""
+    rec = latest_record(ticker)
+    if rec is None or not _awaits_tenq(rec, now):
+        return
+    acc = rec["accession"]
+    tries, last = _tenq_tries.get(acc, (0, -math.inf))
+    if tries >= TENQ_MAX_TRIES or now - last < TENQ_RETRY:
+        return
+    tenq = _tenq_of(rec, subs)
+    if tenq:
+        _tenq_tries[acc] = (tries + 1, now)
+        _spawn(_fill_tenq(acc, cik, tenq))
+
+
+async def _fill_tenq(acc: str, cik: int, tenq: dict) -> None:
+    if _tenq_sem[0] is None:
+        _tenq_sem[0] = asyncio.Semaphore(1)
+    try:
+        async with _tenq_sem[0]:
+            rows = await asyncio.to_thread(seg.fetch, edgar.contact_email(), cik,
+                                           tenq["accession"], tenq["period_end"])
+    except Exception as e:  # noqa: BLE001 —— 补不上不影响已有的速看，过一小时再试
+        log.warning("财报速看 %s 读 10-Q %s 的板块失败：%s: %s", acc, tenq["accession"], type(e).__name__, e)
+        return
+    rec = load_record(acc)          # 取的时候记录可能被重跑改过
+    if rec is None or rec.get("status") != "complete":
+        return
+    rec["segments_10q"] = {**tenq, "rows": rows}      # 没拆板块的公司记空的，不再问
+    _write_json(_record_file(acc), rec)
+    _tenq_tries.pop(acc, None)
 
 
 async def _share(ticker: str, filings: list[dict], push: set[str]) -> None:
@@ -536,6 +611,8 @@ def _save(rec: dict) -> dict:
     rec["tickers"] = list(dict.fromkeys([*tickers_of(was), *tickers_of(rec)]))
     rec["push"] = bool(rec.get("push") or was.get("push"))
     rec["queued"] = bool(rec.get("queued") or was.get("queued"))
+    if "segments_10q" in was:                # 从 10-Q 补来的，和重跑模型无关
+        rec["segments_10q"] = was["segments_10q"]
     if was.get("status") == "complete" and rec["status"] != "complete":
         rec = {**was, **{k: rec[k] for k in ("tickers", "push", "queued")},
                "rerun": {k: rec.get(k) for k in ("status", "error", "completed_at")}}
@@ -700,6 +777,14 @@ def _sources(clean: dict) -> list[dict]:
             if isinstance(fig, dict):
                 out.append({"label": f"指引·{g.get('label') or g.get('metric')}{word}",
                             "raw": fig["raw"], "quote": fig["quote"]})
+    for o in clean.get("one_offs") or []:
+        out.append({"label": f"一次性·{o['label']}", "raw": o["per_share"]["raw"],
+                    "quote": o["per_share"]["quote"]})
+    for s in clean.get("segments") or []:
+        for key in ("revenue", "operating_income"):
+            if isinstance(s.get(key), dict):
+                out.append({"label": f"{s['label']}·{fx.SEGMENT_FIELDS[key]}", "raw": s[key]["raw"],
+                            "quote": s[key]["quote"]})
     return out
 
 
@@ -721,7 +806,7 @@ def public(rec: dict, ticker: str | None = None) -> dict:
     clean, judged = rec.get("extraction"), rec.get("judged")
     if rec.get("status") != "complete" or not isinstance(clean, dict) or not isinstance(judged, dict):
         return {**out, "report_type": None, "fiscal_period": None, "summary": None, "rows": [],
-                "points": [], "highlights": [], "notes": [], "sources": [],
+                "points": [], "highlights": [], "segments": None, "notes": [], "sources": [],
                 "consensus_at": (rec.get("consensus") or {}).get("taken_at"), "model": None}
     notes = list(judged.get("notes") or [])
     if judged["eps"].get("basis_note") and judged["eps"].get("actual") is None:
@@ -731,7 +816,9 @@ def public(rec: dict, ticker: str | None = None) -> dict:
             "summary": clean.get("summary") or None,
             "rows": fx.metric_rows(clean, judged),
             "points": [{"text": p["text"], "quote": p["quote"]} for p in clean.get("points") or []],
-            "highlights": clean.get("highlights") or [],
+            "highlights": [fx.show_highlight(h) for h in clean.get("highlights") or []],
+            "segments": seg.table(clean, rec.get("segments_10q"),
+                                  waiting=enabled() and _awaits_tenq(rec, time.time())),
             "notes": notes, "sources": _sources(clean),
             "consensus_at": judged.get("consensus_at"),
             "model": (rec.get("usage") or {}).get("model")}
