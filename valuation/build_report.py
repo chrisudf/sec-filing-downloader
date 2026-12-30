@@ -663,6 +663,11 @@ if d.get("implied_return"):
                 v = f"{'低于' if _c['state'] == 'below' else '高于'} {_c['r']:.1%}"
             put(ws, f"{col}{i}", at_price(v, "'摘要'!$B$4"), BLACK, fmt=FM_PCT,
                 fill=GREENFILL if row["growth"] == key == "base" else None)
+    if _ir.get("dcf_nm"):
+        _who = "、".join(_names[k] for k in ("bear", "base", "bull") if k in _ir["dcf_nm"])
+        put(ws, "A70", f"⚠ {_who}情景的 DCF 没有现金流依据（{next(iter(_ir['dcf_nm'].values()))}），已剔出综合；"
+                       "上面的回报全靠利润率假设，不要拿来做判断", Font(name="Arial", bold=True, color="C00000", size=10),
+            border=False)
 
 # ============================================================ SOTP
 ws = wb.create_sheet("SOTP")

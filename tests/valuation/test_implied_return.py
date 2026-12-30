@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """现价隐含年化回报：引擎解得对不对，Excel 里那张表写得对不对。"""
+import json
+
 import pytest
 
 from tests.valuation.test_engine_legs import workbook
@@ -64,8 +66,18 @@ def test_workbook_says_so_when_out_of_range(tmp_path):
     assert "低于 " in workbook(tmp_path, verify=False)["DCF"]["B66"].value
 
 
+def test_table_warns_when_the_dcf_leg_has_no_cash_flow_behind_it(tmp_path):
+    """DCF 腿因为 TTM 自由现金流为负被剔出综合：回报表用的是同一条利润率路径，不能不提。"""
+    assert _run_engine(tmp_path, _std_cfg(), _std_facts())["implied_return"]["dcf_nm"] == {}
+    assert workbook(tmp_path)["DCF"]["A70"].value is None
+    f = _std_facts()
+    f["ttm"]["capex"]["value"] = f["ttm"]["cfo"]["value"] * 1.5
+    out = _run_engine(tmp_path, _std_cfg(), f)
+    assert "dcf" not in out["scenarios"]["base"]["blend_methods"]
+    assert "不要拿来做判断" in workbook(tmp_path)["DCF"]["A70"].value
+
+
 def test_old_result_without_the_table_still_builds(tmp_path):
-    import json
     out = _run_engine(tmp_path, _std_cfg(), _std_facts())
     del out["implied_return"]
     (tmp_path / "out.json").write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")

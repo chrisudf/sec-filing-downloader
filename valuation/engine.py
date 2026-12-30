@@ -1979,6 +1979,7 @@ out = dict(
     warnings_global=[],
 )
 
+_dcf_nm = {}        # 哪些情景的 DCF 腿没有现金流锚（已剔出综合），值是原因
 _eps1_raw = {}      # 未取整的前瞻 EPS；out 里的 eps1 只有两位小数，不能再拿去乘倍数
 for name, s in cfg["scenarios"].items():
     rev1 = rev0 * (1 + s["g"])
@@ -2040,6 +2041,7 @@ for name, s in cfg["scenarios"].items():
                                    f"参与综合的腿落在 {blend_range[0]:.1f}~{blend_range[1]:.1f}，"
                                    "综合值请按区间读，不要当点估计"])
     if dcf_nm:
+        _dcf_nm[name] = dcf_nm_reason
         warnings.append(["yellow",
                          f"{name} DCF 腿 n.m.（{dcf_nm_reason}）——现金流锚缺失时"
                          "十年 FCFF 的每一分钱都来自 margins 路径与终值假设，已剔出综合；"
@@ -2352,6 +2354,7 @@ out["reverse_dcf"] = round(mid, 4)
 # 同一个等式换个未知数：增速、利润率给定，解折现率。扣掉净现金和持股，和 _worth 是同一座桥
 out["implied_return"] = implied_return_table(
     rev0, cfg["scenarios"], cfg["mcap"] - cfg["net_cash"] - _HOLD)
+out["implied_return"]["dcf_nm"] = _dcf_nm      # DCF 腿没有依据时，这张表同样没有
 
 # base 敏感性 WACC × 永续g
 sens = {}
