@@ -414,6 +414,18 @@ def _note(job: dict, msg: str) -> None:
     job["detail"] = "；".join(x for x in (job.get("detail"), msg) if x)
 
 
+def _review_prompt(prompt: str, judgment: dict, reds: list) -> str:
+    """引擎判红后请模型改一次假设用的提示。"""
+    return (prompt + "\n\n# 你上一次的输出（在此基础上最小修改，其余字段保持原值）\n"
+            + json.dumps(judgment, ensure_ascii=False)
+            + "\n\n# 估值引擎对上述假设的经济合理性红旗\n- "
+            + "\n- ".join(reds)
+            + "\n\n只调整导致红旗的假设（DCF 增速路径/margins/wacc-tg/倍数/战略持股申报），"
+              "其余保持原值，重新只输出完整 JSON。若你坚持某项红旗假设，"
+              "必须在 notes 里给出财报原文依据（红旗会随报告展示）。"
+              "改完是否回到界内由引擎重算，你看不到结果：notes 里不要写红旗已解决、已回到范围内。")
+
+
 def _periodic_end(rows: list[dict]) -> str:
     """最新一份定期报告讲的那一期的期末。8-K 的 reportDate 是公布日；外国公司的 6-K 也常填提交日，
     那种看不出它讲到哪一季，不算。"""
@@ -871,17 +883,12 @@ async def _pipeline(job: dict, ticker: str, email: str, choice: dict | None = No
                    for lv, msg in (val["scenarios"].get(sc) or {}).get("warnings", [])
                    if lv == "red"])
         if not reds or gate_attempt == 1 or mode != "standard":
+            if reds:
+                _note(job, f"还有 {len(reds)} 项红旗没解决，对应情景的数字要打折看（见报告摘要）")
             break
         job["step"] = "review"
-        retry_p = (prompt + "\n\n# 你上一次的输出（在此基础上最小修改，其余字段保持原值）\n"
-                   + json.dumps(judgment, ensure_ascii=False)
-                   + "\n\n# 估值引擎对上述假设的经济合理性红旗\n- "
-                   + "\n- ".join(reds)
-                   + "\n\n只调整导致红旗的假设（DCF 增速路径/margins/wacc-tg/倍数/战略持股申报），"
-                     "其余保持原值，重新只输出完整 JSON。若你坚持某项红旗假设，"
-                     "必须在 notes 里给出财报原文依据（红旗会随报告展示）。")
         try:
-            revised = _parse_json(await _claude(retry_p))
+            revised = _parse_json(await _claude(_review_prompt(prompt, judgment, reds)))
             _check(revised)
             judgment = revised
             cfg = _build_cfg(judgment)

@@ -40,6 +40,31 @@ SP = os.path.dirname(os.path.abspath(__file__))
 d = _plain(json.load(open(sys.argv[1], encoding="utf-8")))
 if isinstance(d.get("notes"), str):     # 写成一整段时别拆成一字一行
     d["notes"] = [d["notes"]]
+
+
+def unresolved_reds(d):
+    """引擎最后一次计算仍判红的项 -> [(情景, 说明)]。"""
+    return [(sc, msg) for sc, ws_ in
+            [("全局", d.get("warnings_global") or [])]
+            + [(s, d["scenarios"][s].get("warnings", [])) for s in ("bear", "base", "bull")]
+            for lv, msg in ws_ if lv == "red"]
+
+
+def put_notes(ws, row):
+    """判断层注记。仍有红旗时先写明没解决：注记是模型写的，它看不到改完假设后的重算结果，
+    TSLA 2026-12-31 写了「bull 已回到 [5,90] 内」，引擎算出来是 90.4。"""
+    put(ws, f"A{row}", "判断层注记（均有财报原文出处）：", H2, border=False)
+    reds = unresolved_reds(d)
+    if reds:
+        row += 1
+        where = "、".join(dict.fromkeys(sc for sc, _ in reds))
+        put(ws, f"A{row}", f"⛔ 未解决的红旗 {len(reds)} 项（{where}），以上面引擎算的为准；"
+                           "下面注记里若说已解决、已回到范围内，不算数。",
+            Font(name="Arial", color="CC0000", bold=True, size=10), border=False)
+    for j, note in enumerate(d["notes"]):
+        put(ws, f"A{row+1+j}", note, GREEN, border=False)
+
+
 T = d["ticker"]
 OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
     os.path.dirname(SP), "reports", f"{T}_valuation_{d['date']}.xlsx")
@@ -430,9 +455,7 @@ if MODE == "financials":
                 Font(name="Arial", color="CC0000" if lv == "red" else "B8860B", size=10),
                 border=False)
             _row += 1
-    put(ws, f"A{_row}", "判断层注记（均有财报原文出处）：", H2, border=False)
-    for j, note in enumerate(d["notes"]):
-        put(ws, f"A{_row+1+j}", note, GREEN, border=False)
+    put_notes(ws, _row)
 
     # ---------- 出处 ----------
     ws = wb.create_sheet("出处")
@@ -1068,7 +1091,7 @@ _flags = ([("全局", lv, msg) for lv, msg in d.get("warnings_global") or []]
           + [(sc, lv, msg) for sc in ("bear", "base", "bull")
              for lv, msg in d["scenarios"][sc].get("warnings", [])])
 if _flags:
-    put(ws, f"A{_row}", "合理性红旗（engine v2 diagnostics——red 项判断层已复审一次，仍越界则代表其坚持该假设）：",
+    put(ws, f"A{_row}", "合理性红旗（engine v2 diagnostics——⛔ 项请判断层改过一次后仍没解决）：",
         Font(name="Arial", color="CC0000", bold=True, size=10), border=False)
     _row += 1
     for sc, lv, msg in _flags:
@@ -1077,9 +1100,7 @@ if _flags:
             border=False)
         _row += 1
 
-put(ws, f"A{_row}", "判断层注记（均有财报原文出处）：", H2, border=False)
-for j, note in enumerate(d["notes"]):
-    put(ws, f"A{_row+1+j}", note, GREEN, border=False)
+put_notes(ws, _row)
 
 # ============================================================ 出处
 ws = wb.create_sheet("出处")
