@@ -639,38 +639,101 @@ for i, (w, row) in enumerate(sorted(sens.items(), key=lambda kv: float(kv[0]))):
     for j, g in enumerate(gs):
         put(ws, f"{'BCDEF'[j]}{55+i}", row[g], BLUE, fmt=FM_PX)
 
-# 现价隐含年化回报：老 valuation.json 没有这个键，不出这张表
+# ============================================================ 现价回报
+def _ret_text(c):
+    """隐含回报的一格 -> 数，或「低于 4.0%」「算不出」这样的文字。"""
+    if c["state"] == "nm":
+        return "算不出"
+    return c["r"] if c["state"] is None else f"{'低于' if c['state'] == 'below' else '高于'} {c['r']:.1%}"
+
+
+def _verdict(cell, c, need="$B$4"):
+    """这一格够不够你要求的回报。只知道上界或下界时，判得出才判。"""
+    if c["state"] is None:
+        return f'=IF(ISNUMBER({cell}),IF({cell}>={need},"达到","不够"),"-")'
+    if c["state"] == "nm":
+        return "-"
+    ok, word = (">=", "不够") if c["state"] == "below" else ("<=", "达到")
+    return at_price_f(f'IF({need}{ok}{c["r"]!r},"{word}","-")')
+
+
+def at_price_f(expr):
+    return f'=IF(\'摘要\'!$B$4={d["meta"]["price"]!r},{expr},"-")'
+
+
+# 老 valuation.json 没有这个键，不出这张表
 if d.get("implied_return"):
-    _ir = d["implied_return"]
-    put(ws, "A62", "现价隐含的长期年化回报 = f(营收走势, FCF 利润率)", H2, border=False)
-    for _r, _t in ((63, "每一格：按现价买入并长期持有，营收和利润率照这一格走，平均每年大约赚多少（不是明年涨多少）"),
-                   (64, "口径：离线计算，改假设后需重跑。这是整个企业的回报，负债高的公司不等于股东回报；"
-                        "FCF 没扣股权激励，数字偏高"),
-                   (71, f"怎么看：① 先看绿格（合理情景），和你要求的回报比；低于合理情景的 WACC（{S['base']['assumptions']['wacc']:.1%}）"
-                        "就是按 DCF 偏贵"),
-                   (72, "② 再看左上到右下的悲观、合理、乐观三格：悲观那格能不能接受；三格隔得远，说明结果很靠增长判断"),
-                   (73, "③ 摘要的「反向 DCF 隐含增速」是同一件事反过来问：现价要求增长多快。只作参考，不进综合目标价")):
-        put(ws, f"A{_r}", _t, GREEN, border=False)
-    put(ws, "A65", "营收增速 \\ 第10年利润率", BOLD, fill=HDRFILL)
-    for col, (label, _, key, _) in zip("BCD", SCEN):
-        put(ws, f"{col}65", S[key]["assumptions"]["margins"][-1], BOLD, fill=HDRFILL,
-            fmt=f'"{label.split()[0]} "0.0%')
-    _names = {"zero": "零增长（永续也为 0）", "bear": "悲观", "base": "合理", "bull": "乐观"}
-    for i, row in enumerate(_ir["rows"], 66):
-        _path = "" if row["growth"] == "zero" else f" {row['g0']:.0%} → {row['gN']:.0%}"
-        put(ws, f"A{i}", _names[row["growth"]] + _path, BOLD, fill=HDRFILL)
-        for col, key in zip("BCD", ("bear", "base", "bull")):
-            _c = row["cells"][key]
-            v = {None: _c["r"], "nm": "n.m."}.get(_c["state"])
-            if v is None:
-                v = f"{'低于' if _c['state'] == 'below' else '高于'} {_c['r']:.1%}"
-            put(ws, f"{col}{i}", at_price(v, "'摘要'!$B$4"), BLACK, fmt=FM_PCT,
-                fill=GREENFILL if row["growth"] == key == "base" else None)
-    if _ir.get("dcf_nm"):
-        _who = "、".join(_names[k] for k in ("bear", "base", "bull") if k in _ir["dcf_nm"])
-        put(ws, "A70", f"⚠ {_who}情景的 DCF 没有现金流依据（{next(iter(_ir['dcf_nm'].values()))}），已剔出综合；"
-                       "上面的回报全靠利润率假设，不要拿来做判断", Font(name="Arial", bold=True, color="C00000", size=10),
-            border=False)
+    from openpyxl.formatting.rule import CellIsRule, FormulaRule
+    _ir, _px = d["implied_return"], "'摘要'!$B$4"
+    _rows, _nm = {r["growth"]: r for r in _ir["rows"]}, _ir.get("dcf_nm") or {}
+    _names = {"zero": "零增长", "bear": "悲观", "base": "合理", "bull": "乐观"}
+    _path = {k: "一直不增长" if k == "zero" else f"{r['g0']:.0%} → {r['gN']:.0%}" for k, r in _rows.items()}
+    CENTER = Alignment(horizontal="center", vertical="center")
+    WARN = Font(name="Arial", bold=True, color="C00000", size=10)
+
+    def cell(ref, v, font=BLACK, **kw):
+        put(ws, ref, v, font, **kw).alignment = CENTER
+
+    ws = wb.create_sheet("现价回报")
+    ws.sheet_view.showGridLines = False
+    for col, w in zip("ABCDE", (26, 22, 20, 16, 16)):
+        ws.column_dimensions[col].width = w
+    put(ws, "A1", f"{T}：现价买入，长期平均每年赚多少", TITLE, border=False)
+    _b = _rows["base"]["cells"]["base"]
+    if "base" in _nm:
+        put(ws, "A2", "⚠ 自由现金流太低或为负，下面的回报全靠利润率假设，不要拿来做判断", WARN, border=False)
+    elif _b["state"] is None:
+        put(ws, "A2", f'=IF(ISNUMBER($D$9),"按 ${d["meta"]["price"]:,.2f} 买入，合理情景下平均每年约赚 "&TEXT($D$9,"0.0%")'
+                      '&IF($D$9>=$B$4,"，达到","，不够")&"你要求的 "&TEXT($B$4,"0.0%"),"改价后需重跑")', H2, border=False)
+    else:
+        put(ws, "A2", f"合理情景下的年化回报：{_ret_text(_b)}", H2, border=False)
+    put(ws, "A4", "你要求的年化回报", BOLD)
+    cell("B4", S["base"]["assumptions"]["wacc"], BLUE, fmt=FM_PCT, fill=YELLOW)
+    put(ws, "C4", "← 可以改，判断和颜色跟着变（默认 = 合理情景的 WACC）", GREEN, border=False)
+
+    put(ws, "A6", "一、三种情景各赚多少", H2, border=False)
+    for col, t in zip("ABCDE", ("情景", "营收增速 第1年→第10年", "第10年 FCF 利润率", "年化回报", "够不够")):
+        cell(f"{col}7", t, BOLD, fill=HDRFILL)
+    for i, key in enumerate(("bear", "base", "bull"), 8):
+        _c, _f = _rows[key]["cells"][key], BOLD if key == "base" else BLACK
+        cell(f"A{i}", {"bear": "悲观（看错了）", "base": "合理（我们的估计）", "bull": "乐观"}[key], _f)
+        cell(f"B{i}", _path[key], _f)
+        cell(f"C{i}", S[key]["assumptions"]["margins"][-1], _f, fmt=FM_PCT)
+        cell(f"D{i}", at_price(_ret_text(_c), _px), _f, fmt=FM_PCT)
+        cell(f"E{i}", "没有依据" if key in _nm else _verdict(f"$D${i}", _c), _f)
+
+    put(ws, "A12", "二、反过来问：现价要求增长多快", H2, border=False)
+    for col, t in zip("ABC", ("现价要求的起始增速", "我们估计的起始增速", "说明")):
+        cell(f"{col}13", t, BOLD, fill=HDRFILL)
+    _g, _bound = d["reverse_dcf"], d.get("reverse_dcf_bound")
+    cell("A14", at_price({"above": f"高于 {_g:.0%}", "below": f"低于 {_g:.0%}"}.get(_bound, _g), _px), fmt=FM_PCT)
+    cell("B14", S["base"]["assumptions"]["g0"], fmt=FM_PCT)
+    cell("C14", "没有依据" if "base" in _nm else
+         at_price("要求更高，偏贵" if _g > S["base"]["assumptions"]["g0"] else "要求更低，偏便宜", _px))
+
+    put(ws, "A16", "三、增长和利润率分开看" + ("" if _nm else "（绿 = 达到要求，红 = 不够）"), H2, border=False)
+    cell("A17", "营收增速 ↓  /  利润率 →", BOLD, fill=HDRFILL)
+    for col, key in zip("BCD", ("bear", "base", "bull")):
+        cell(f"{col}17", f"{_names[key]} {S[key]['assumptions']['margins'][-1]:.1%}", BOLD, fill=HDRFILL)
+    for i, key in enumerate(("zero", "bear", "base", "bull"), 18):
+        cell(f"A{i}", f"{_names[key]}（{_path[key]}）" if key != "zero" else "一直不增长", BOLD, fill=HDRFILL)
+        for col, m in zip("BCD", ("bear", "base", "bull")):
+            cell(f"{col}{i}", at_price(_ret_text(_rows[key]["cells"][m]), _px), fmt=FM_PCT)
+    if not _nm:
+        # 条件格式的底色认 bgColor，用 GREENFILL 那种 fgColor 会一片白。文字格（「低于 4.0%」）不落在区间里，单独一条规则
+        _ok, _no = PatternFill(bgColor="C6E7B8"), PatternFill(bgColor="F8CFCF")
+        for rule in (CellIsRule(operator="between", formula=["$B$4", "10"], fill=_ok),
+                     CellIsRule(operator="between", formula=["-1", "$B$4"], fill=_no),
+                     FormulaRule(formula=['AND(LEFT(B18,2)="低于",VALUE(MID(B18,4,9))<=$B$4)'], fill=_no)):
+            ws.conditional_formatting.add("B18:D21", rule)
+        for word, fill in (("达到", _ok), ("不够", _no)):
+            ws.conditional_formatting.add("E8:E10", CellIsRule(operator="equal", formula=[f'"{word}"'], fill=fill))
+
+    for i, t in enumerate(("看的时候记住",
+                           "· 是长期平均，不是明年涨多少；假设错了，回报跟着错",
+                           "· 负债高的公司，不等于股东回报；没扣股权激励，数字偏高",
+                           "· 只作参考，不影响目标价；改了现价或假设要重跑"), 23):
+        put(ws, f"A{i}", t, BOLD if i == 23 else GREEN, border=False)
 
 # ============================================================ SOTP
 ws = wb.create_sheet("SOTP")
@@ -759,6 +822,8 @@ for j in range(nq):
 put(ws, "A21", "注：期末日为各自财年/财季末；Q4 为年度减前三季推算。异常项见「摘要」注记。", GREEN, border=False)
 
 # ============================================================ 摘要
+if "现价回报" in wb.sheetnames:                 # 紧跟在摘要后面
+    wb.move_sheet("现价回报", -wb.sheetnames.index("现价回报"))
 ws = wb.create_sheet("摘要", 0)
 ws.column_dimensions["A"].width = 27
 for col in "BCDEFG":
@@ -821,7 +886,7 @@ metrics = [
               .get(d.get("reverse_dcf_bound"), d["reverse_dcf"])), FM_PCT,
      "现价隐含的 DCF 起始增速（10年线性衰减）——条件于 base 的利润率路径与 WACC，"
      "base 假设错则此值同错；Python 引擎计算"
-     + ("。反过来问「现价买入年化赚多少」见 DCF 表第 62 行" if d.get("implied_return") else "")
+     + ("。反过来问「现价买入年化赚多少」见「现价回报」表" if d.get("implied_return") else "")
      + ("。答案在引擎的搜索范围（−20%~80%）以外" if d.get("reverse_dcf_bound") else "")),
 ]
 # Rule of 40（fetch_facts 计算，engine 透传）：高倍数值不值得给的标尺——

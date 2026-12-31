@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """现价隐含年化回报：引擎解得对不对，Excel 里那张表写得对不对。"""
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
-from tests.valuation.test_engine_legs import workbook
+from tests.valuation.test_engine_legs import VAL, workbook
 from tests.valuation.test_note_global_warnings import _run_engine, _std_cfg, _std_facts
 from tests.valuation.test_valuation_guards import _NS, dcf
 
@@ -51,36 +54,53 @@ def test_table_agrees_with_the_dcf_leg(tmp_path):
         assert eq == pytest.approx(cfg["mcap"], rel=0.005)
 
 
-def test_workbook_table(tmp_path):
+def test_workbook_page(tmp_path):
     out = _run_engine(tmp_path, _std_cfg(), _std_facts())
     wb = workbook(tmp_path)
-    ws = wb["DCF"]
+    assert wb.sheetnames[:2] == ["摘要", "现价回报"]
+    ws = wb["现价回报"]
     base = out["implied_return"]["rows"][2]["cells"]["base"]["r"]
-    assert ws["C68"].value == f"=IF('摘要'!$B$4=24.0,{base!r},\"改价后需重跑\")"
-    assert ws["A66"].value.startswith("零增长") and ws["A68"].value.startswith("合理 ")
-    wacc = out["scenarios"]["base"]["assumptions"]["wacc"]
-    assert f"WACC（{wacc:.1%}）" in ws["A71"].value and ws["A73"].value.startswith("③")
-    assert "DCF 表第 62 行" in str([c.value for c in wb["摘要"][18]])
+    assert ws["D9"].value == ws["C20"].value == f"=IF('摘要'!$B$4=24.0,{base!r},\"改价后需重跑\")"
+    assert ws["B4"].value == out["scenarios"]["base"]["assumptions"]["wacc"]
+    rules = [r for rng in ws.conditional_formatting for r in rng.rules]
+    assert len(rules) == 5 and all(r.dxf.fill.bgColor.rgb != "00000000" for r in rules)
+    want = "偏贵" if out["reverse_dcf"] > out["scenarios"]["base"]["assumptions"]["g0"] else "偏便宜"
+    assert want in ws["C14"].value
+    assert "「现价回报」表" in str([c.value for c in wb["摘要"][18]])
+
+
+def test_verify_catches_a_wrong_return(tmp_path):
+    out = _run_engine(tmp_path, _std_cfg(), _std_facts())
+    workbook(tmp_path)
+    out["implied_return"]["rows"][2]["cells"]["base"]["r"] += 0.005
+    (tmp_path / "out.json").write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    r = subprocess.run([sys.executable, str(VAL / "verify_report.py"), str(tmp_path / "out.json"),
+                        str(tmp_path / "r.xlsx")], capture_output=True, text=True, encoding="utf-8",
+                       env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    assert r.returncode == 1 and "base 现价回报" in r.stdout
 
 
 def test_workbook_says_so_when_out_of_range(tmp_path):
     _run_engine(tmp_path, _std_cfg(mcap=900_000), _std_facts())
-    assert "低于 " in workbook(tmp_path, verify=False)["DCF"]["B66"].value
+    ws = workbook(tmp_path)["现价回报"]
+    assert "低于 " in ws["D9"].value and "低于 " in ws["A2"].value
+    assert '"不够"' in ws["E9"].value and "偏贵" in ws["C14"].value
 
 
-def test_table_warns_when_the_dcf_leg_has_no_cash_flow_behind_it(tmp_path):
-    """DCF 腿因为 TTM 自由现金流为负被剔出综合：回报表用的是同一条利润率路径，不能不提。"""
+def test_page_warns_when_the_dcf_leg_has_no_cash_flow_behind_it(tmp_path):
+    """DCF 腿因为 TTM 自由现金流为负被剔出综合：回报用的是同一条利润率路径，不能给「达到 / 不够」。"""
     assert _run_engine(tmp_path, _std_cfg(), _std_facts())["implied_return"]["dcf_nm"] == {}
-    assert workbook(tmp_path)["DCF"]["A70"].value is None
+    assert "⚠" not in workbook(tmp_path)["现价回报"]["A2"].value
     f = _std_facts()
     f["ttm"]["capex"]["value"] = f["ttm"]["cfo"]["value"] * 1.5
     out = _run_engine(tmp_path, _std_cfg(), f)
     assert "dcf" not in out["scenarios"]["base"]["blend_methods"]
-    assert "不要拿来做判断" in workbook(tmp_path)["DCF"]["A70"].value
+    ws = workbook(tmp_path)["现价回报"]
+    assert "不要拿来做判断" in ws["A2"].value and ws["E9"].value == ws["C14"].value == "没有依据"
 
 
 def test_old_result_without_the_table_still_builds(tmp_path):
     out = _run_engine(tmp_path, _std_cfg(), _std_facts())
     del out["implied_return"]
     (tmp_path / "out.json").write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-    assert workbook(tmp_path)["DCF"]["A62"].value is None
+    assert "现价回报" not in workbook(tmp_path).sheetnames

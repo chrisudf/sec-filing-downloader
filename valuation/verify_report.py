@@ -119,6 +119,12 @@ checks = [
 _sh = (d.get("meta") or {}).get("strategic_holdings") or {}
 if _sh.get("status") == "counted" and (_sh.get("value_musd") or 0) > 0:
     checks.append(("战略持股", ("情景假设", "B29"), _sh["value_musd"], None))
+# 现价回报表的三种情景：超出搜索范围的格子是文字，不比
+for _r in (d.get("implied_return") or {}).get("rows", []):
+    _k = _r["growth"]
+    if _k in S and _r["cells"][_k]["state"] is None:
+        checks.append((f"{_k} 现价回报", ("现价回报", f"D{8 + ('bear', 'base', 'bull').index(_k)}"),
+                       _r["cells"][_k]["r"], 0.0001))
 _tr = d.get("trading_range") or {}
 if (_tr.get("px") or {}).get("50") is not None:
     from openpyxl.utils import get_column_letter
