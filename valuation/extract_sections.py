@@ -221,7 +221,8 @@ _HOLD_LISTED = re.compile(
 # 自己的股票、别人投自己、损益和现金流的变动说明都不是「持有什么」
 _HOLD_NOT = re.compile(
     r"repurchase|per\s+share|stock-based|compensation|dividend|\bour\s+(?:IPO|initial|common|preferred|Class)|"
-    r"invest(?:ed|ments?)\s+in\s+(?:the\s+Company|us)\b|(?:increased?|decreased?|offset)\b.{0,80}\b(?:due|driven|by)\b|"
+    r"invest(?:ed|ments?)\s+in\s+(?:the\s+Company|us)\b|"
+    r"(?:increased?(?!\s+(?:our|its)\s+(?:\w+\s+)?(?:investment|stake|ownership|interest))|decreased?|offset)\b.{0,80}\b(?:due|driven|by)\b|"
     r"hypothetical|mostly\s+consisted|debt\s+securities\s+(?:by|and)\b|depositary|unrecognized\s+tax|"
     r"Company(?:[’']s)?\s+Common\s+Stock|we\s+disposed", re.I)
 

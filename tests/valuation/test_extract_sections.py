@@ -514,6 +514,11 @@ def test_holding_notes_leave_out_what_is_not_a_stake(text):
     assert holding_notes(text) == ""
 
 
+def test_adding_to_a_stake_is_not_a_cash_flow_explanation():
+    text = "In Q3 2026, we increased our equity investment in OpenAI by $ 5.0 billion through preferred stock."
+    assert holding_notes(text) == text
+
+
 def test_holding_notes_keep_the_purchases_when_space_runs_out():
     filler = " ".join(f"The carrying value of equity investments in group {i} was $ {i}.5 billion as of "
                       f"September 30, 2026 {'and so on ' * 20}." for i in range(1, 30))
