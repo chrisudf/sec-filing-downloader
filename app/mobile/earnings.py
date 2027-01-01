@@ -861,20 +861,19 @@ def feed_items(tickers: list[str], now: float | None = None) -> list[dict]:
                     "title": title_for(rec, ticker),
                     "detail": rec.get("body") or None, "tier": "important",
                     "url": (rec.get("urls") or {}).get("exhibit")
-                           or (rec.get("urls") or {}).get("index")})
+                           or (rec.get("urls") or {}).get("index"),
+                    "focus": "brief"})
     return out
 
 
 # ---------------------------------------------------------------- 推送
 
 def message(rec: dict, ticker: str | None = None) -> dict:
-    """ticker：收件人自己名单里的那个代码，标题和点进去的页面都用它。
-
-    focus：点开后滚到个股页的哪张卡片。单独一个字段，别接在 url 后面（/ticker/X?focus=…）：
-    app 只认固定格式的地址，装着旧版的手机点了会完全没反应。"""
+    """ticker：收件人自己名单里的那个代码，标题和点进去的页面都用它。"""
+    from app.mobile.push import link
     ticker = ticker or rec["ticker"]
     return {"title": title_for(rec, ticker),
-            "body": rec.get("body") or "", "data": {"url": f"/ticker/{ticker}", "focus": "brief"},
+            "body": rec.get("body") or "", "data": link(f"/ticker/{ticker}", "brief"),
             "sound": "default", "channelId": "default", "priority": "high"}
 
 

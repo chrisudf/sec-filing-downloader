@@ -25,7 +25,8 @@ MOBILE_ALERTS=1 才起（发送、回执都复用 mobile_push，那边没开就�
      每次拆股只说一次，默认区间不出声，等 scanner 作废它）。拆股当天开盘前 Yahoo 还没登记时看不出来，
      这时靠跳变认：比上一轮的价或昨收高出 / 低出近一倍的照常推，后面加一句先核对。
   7. 发：要发的先写进 alert_outbox，再按用户合成一条发出去。一个用户这一轮只有一只票的事，
-     点开是那只票（/ticker/XXX）；好几只票，点开是动态页（/feed）—— app 只认这两种跳转。
+     点开是那只票（/ticker/XXX），滚到价格提醒或价值区那张卡片；好几只票，点开是动态页
+     （/feed）—— app 只认这两种跳转。
      静音时段里不发，留在 outbox 里，静音一结束的那一轮合成一条补推（价格提醒照样已经记成
      触发了：价格是那时候到的，不是静音结束时）。推送服务暂时不通也留着下一轮再发。
      留了超过 24 小时还没发出去的丢掉。发不依赖开盘：静音在收盘后才结束也照常补推。
@@ -141,17 +142,21 @@ def zone_split(was: dict | None, zone: dict, split: dict) -> tuple[dict, str | N
 
 
 def digest(rows: list[dict]) -> dict:
-    """一个用户待发的几件事合成一条通知。只有一只票：点开是那只票；好几只：点开是动态页。"""
+    """一个用户待发的几件事合成一条通知。只有一只票：点开是那只票；好几只：点开是动态页。
+    同一只票既有价格提醒又有价值区的：滚到价值区，价格提醒那张卡片就挨在它下面。"""
+    focus = None
     tickers = list(dict.fromkeys(r["ticker"] for r in rows))
     if len(tickers) == 1:
         title, url = tickers[0], f"/ticker/{tickers[0]}"
         lines = [r["text"] for r in rows[:DIGEST_LINES]]
+        kinds = {r["focus"] for r in rows}
+        focus = kinds.pop() if len(kinds) == 1 else "zone"
     else:
         title, url = f"{len(rows)} 条盘中提醒", "/feed"
         lines = [f"{r['ticker']} {r['text']}" for r in rows[:DIGEST_LINES]]
     if len(rows) > DIGEST_LINES:
         lines.append(f"…还有 {len(rows) - DIGEST_LINES} 条")
-    return {"title": title, "body": "\n".join(lines), "data": {"url": url},
+    return {"title": title, "body": "\n".join(lines), "data": mobile_push.link(url, focus),
             "sound": "default", "channelId": "default", "priority": "high"}
 
 

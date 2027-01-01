@@ -56,7 +56,7 @@ from app.core import tls
 from app.mobile import fcm
 from app.mobile import store
 from app.mobile.context import (Ctx, Shared, feed_items, insider_count_key, insider_keys,
-                                snapshot_row)
+                                snapshot_row, state_focus)
 from app.mobile.view import RIGHT_SIDE, ZONE_STATES, base_state
 from app.services import ticker_card_service as tc
 
@@ -186,9 +186,10 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
                       if t in known_tickers[key] or checked(t, key)}
     stopped: set[str] = set()
 
-    def push(category, ticker, title, tier):
+    def push(category, ticker, title, tier, focus):
         if not baseline and prefs.get(category):
-            events.append({"category": category, "ticker": ticker, "title": title, "tier": tier})
+            events.append({"category": category, "ticker": ticker, "title": title, "tier": tier,
+                           "focus": focus})
 
     for i in feed_items(ctx):
         kind, known = i["kind"], i["id"] in st["seen"]
@@ -198,12 +199,13 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
             stopped.add(i["ticker"])
             seen.add(i["id"])
             if not known:
-                push("state", i["ticker"], "收盘跌破 20 日线，右侧状态结束", "urgent")
+                push("state", i["ticker"], "收盘跌破 20 日线，右侧状态结束", "urgent",
+                     i["focus"])
         elif kind == "filing":
             seen.add(i["id"])
             old = i["ticker"] not in known_tickers["8k"] and (i["date"] or "") < today.isoformat()
             if not known and not old and i["tier"] in ("urgent", "important"):
-                push("filing", i["ticker"], i["title"], i["tier"])
+                push("filing", i["ticker"], i["title"], i["tier"], i["focus"])
         elif kind == "insider":
             keys = insider_keys(ctx, i["ticker"])
             seen.update(keys)
@@ -212,7 +214,7 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
                         and insider_count_key(ctx, i["ticker"]) in st["seen"])
             if (not upgraded and i["ticker"] in known_tickers["insider"]
                     and any(k not in st["seen"] for k in keys)):
-                push("insider", i["ticker"], i["title"], i["tier"])
+                push("insider", i["ticker"], i["title"], i["tier"], i["focus"])
         elif kind in ("earnings", "exdiv"):
             try:
                 due = date.fromisoformat(i["date"] or "") <= today + timedelta(days=CALENDAR_DAYS)
@@ -221,7 +223,8 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
             if due:                     # 还没到提醒窗口的先不记，到了再报
                 seen.add(i["id"])
                 if not known:
-                    push("calendar", i["ticker"], f"{i['title']} {i['date'][5:]}", "headline")
+                    push("calendar", i["ticker"], f"{i['title']} {i['date'][5:]}", "headline",
+                         i["focus"])
 
     snapshot = None
     if closing:
@@ -243,13 +246,14 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
             if changed and t not in stopped:
                 push("state", t, f"{label(was['state'], was['state'])} → "
                                  f"{label(now['state'], now['state'])}",
-                     "important" if now["state"] in ZONE_STATES + RIGHT_SIDE else "headline")
+                     "important" if now["state"] in ZONE_STATES + RIGHT_SIDE else "headline",
+                     state_focus(now["state"]))
             # 位置变化只在「上一次也有价值区」时才算：区间是刚填 / 刚改的不算行情变化
             if now["where"] == "below" and was["where"] in ("above", "in"):
                 far = row["close"] * FAR <= row["zone"]["lo"]
-                push("state", t, "跌破价值区下沿" + (FAR_NOTE if far else ""), "important")
+                push("state", t, "跌破价值区下沿" + (FAR_NOTE if far else ""), "important", "zone")
             elif now["where"] == "in" and was["where"] == "above" and not changed:
-                push("state", t, "进入价值区", "important")
+                push("state", t, "进入价值区", "important", "zone")
 
     events.sort(key=lambda e: TIER_ORDER.get(e["tier"], 3))
     return {"cursor": key, "events": events, "snapshot": snapshot, "seen": seen,
@@ -257,11 +261,19 @@ def plan(ctx: Ctx, prefs: dict[str, bool], st: dict) -> dict | None:
                        for t in known_tickers[key] if t not in ctx.tickers}}
 
 
+def link(url: str, focus: str | None = None) -> dict:
+    """通知的 data。focus 是打开个股页后滚到哪张卡片，没有就停在顶部。单独一个字段，别接在 url
+    后面（/ticker/X?focus=…）：app 只认固定格式的地址，装着旧版的手机点了会完全没反应。"""
+    return {"url": url, "focus": focus} if focus else {"url": url}
+
+
 def digest(events: list[dict], scan: dict) -> dict:
-    """多件事合成一条通知。一件事点进去是那只票，多件事点进去是动态页。"""
+    """多件事合成一条通知。一件事点进去是那只票（滚到说这件事的卡片），多件事点进去是动态页。"""
+    focus = None
     if len(events) == 1:
         e = events[0]
         title, body, url = e["ticker"], e["title"], f"/ticker/{e['ticker']}"
+        focus = e["focus"]
     else:
         mode = "尾盘" if scan.get("mode") == "close" else "开盘"
         title = f"{mode}扫描：{len(events)} 件新事"
@@ -269,7 +281,7 @@ def digest(events: list[dict], scan: dict) -> dict:
         if len(events) > DIGEST_LINES:
             lines.append(f"…还有 {len(events) - DIGEST_LINES} 件")
         body, url = "\n".join(lines), "/feed"
-    msg = {"title": title, "body": body, "data": {"url": url},
+    msg = {"title": title, "body": body, "data": link(url, focus),
            "sound": "default", "channelId": "default"}
     if any(e["tier"] == "urgent" for e in events):
         msg["priority"] = "high"
