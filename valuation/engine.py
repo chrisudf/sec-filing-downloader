@@ -835,9 +835,52 @@ def dcf(rev0, g0, gN, margins, wacc, tg, net_cash, shares, years=10):
     tv_pv = tv / (1 + wacc) ** years
     equity = pv + tv_pv + net_cash
     diag = dict(yrN_rev_multiple=round(rev / rev0, 2) if rev0 else None,
+                yrN_rev_multiple_exact=rev / rev0 if rev0 else None,      # 卡线判断用，不取整
                 tv_pv_share=round(tv_pv / (pv + tv_pv), 4) if pv + tv_pv > 0 else None,
                 pv_explicit=round(pv), tv_pv=round(tv_pv))
     return equity / shares, equity, diag
+
+
+IRR_GAP, IRR_HI = 0.01, 0.50     # 隐含回报的搜索范围：永续增速 + 1pp 到 50%
+
+
+def implied_return(rev0, g0, gN, margins, tg, ev):
+    """让十年 DCF 的企业价值正好等于 ev 的折现率 -> (回报, 状态)。
+
+    状态 None = 解出来了；"below"/"above" = 在搜索范围以外，回报给的是那一头的边界；
+    "nm" = 没有意义，回报是 None。终值 = FCF×(1+tg)/(r−tg)，r 贴着 tg 时趋于无穷，所以下界要留 1pp。
+    现金流只许由负转正一次：先正后负再转正时，同一个现价会解出不止一个回报。"""
+    signs = [m > 0 for m in margins if m]
+    if ev <= 0 or margins[-1] <= 0 or signs != sorted(signs):
+        return None, "nm"
+
+    def worth(r):
+        return dcf(rev0, g0, gN, margins, r, tg, 0.0, 1.0)[1]
+    lo, hi = tg + IRR_GAP, IRR_HI
+    if worth(lo) < ev:
+        return lo, "below"
+    if worth(hi) > ev:
+        return hi, "above"
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if worth(mid) > ev else (lo, mid)
+    return (lo + hi) / 2, None
+
+
+def implied_return_table(rev0, scenarios, ev):
+    """现价隐含的长期年化回报：行 = 营收走势（零增长 + 三情景），列 = 三情景的 FCF 利润率路径。
+
+    只作参考，不进综合。零增长那行的永续增速也取 0，回答「市场是不是在押它永远不再增长」。"""
+    growth = [("zero", 0.0, 0.0, 0.0)] + [
+        (n, scenarios[n]["g0"], scenarios[n]["gN"], scenarios[n]["tg"]) for n in ("bear", "base", "bull")]
+    rows = []
+    for name, g0, gN, tg in growth:
+        cells = {}
+        for m in ("bear", "base", "bull"):
+            r, state = implied_return(rev0, g0, gN, scenarios[m]["margins"], tg, ev)
+            cells[m] = {"r": None if r is None else round(r, 4), "state": state}
+        rows.append({"growth": name, "g0": g0, "gN": gN, "tg": tg, "cells": cells})
+    return {"ev": round(ev), "rows": rows}
 
 
 def in_musd(series, keys):
@@ -1381,6 +1424,30 @@ def dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, ocf, fcf_floor=None):
                          + (f"；改用 OCF 锚 = {_p_ocf:.1f}x" if _p_ocf is not None
                             else "；TTM OCF 亦非正，无备用锚")])
     return warnings
+
+
+# 营收起点（$M，含）-> base / bull 的十年年均增速上限。来自 growth_base_rates.py 对 SEC 申报的统计
+# （2009–2015 起步、十年后仍在申报的公司）：起点 ≥$10B 的约 2% 做到 15%、约 1% 做到 20%；
+# $2–10B 的约 2% 做到 20%。更小的公司仍只看上面的 8 倍线。
+GROWTH_BASE_RATES = ((10_000, {"base": 0.15, "bull": 0.20}), (2_000, {"base": 0.20}))
+
+
+def growth_base_rate_warnings(scen_name, rev0, mult, years=10):
+    """按公司规模查十年增速 -> [[level, msg]]。
+
+    8 倍那条线不看规模：NVDA 从 $362B 起步、十年 5.6 倍（年均 19%）一声不吭地进了「合理」情景，
+    而历史上 $50B 以上起步做到 15% 的只有亚马逊、Alphabet、苹果。用户指出后才发现（2027-01-02）。"""
+    if not mult or mult <= 0 or round(mult, 2) > 8:      # >8 倍已经有红旗（按两位小数判），不重复
+        return []
+    limit = next((lim.get(scen_name) for floor, lim in GROWTH_BASE_RATES if rev0 >= floor), None)
+    cagr = mult ** (1 / years) - 1
+    if limit is None or cagr <= limit:
+        return []
+    rare = "约 1%" if scen_name == "bull" else "约 2%"
+    return [["red", f"DCF 第10年营收为 TTM 的 {mult:.1f} 倍（年均 {cagr:.0%}），以 ${rev0 / 1000:,.0f}B 的起点，"
+                    f"历史上只有{rare}的公司十年年均超过 {limit:.0%}——这不是「{'乐观' if scen_name == 'bull' else '合理'}」情景该有的"
+                    "增速，请下调 g0/gN；终值利润率和目标 PE 也要按同一个前景一起看。"
+                    "例外：TTM 还没含完整并购时，按并表后的年化营收重算，并在 rationale.g 写明"]]
 
 
 def ps_reference(psb, rev1, fwd_shares, scen_name, ddiag):
@@ -1937,6 +2004,7 @@ out = dict(
     warnings_global=[],
 )
 
+_dcf_nm = {}        # 哪些情景的 DCF 腿没有现金流锚（已剔出综合），值是原因
 _eps1_raw = {}      # 未取整的前瞻 EPS；out 里的 eps1 只有两位小数，不能再拿去乘倍数
 for name, s in cfg["scenarios"].items():
     rev1 = rev0 * (1 + s["g"])
@@ -1987,6 +2055,7 @@ for name, s in cfg["scenarios"].items():
     # DCF 三道巡航护栏抽成 dcf_diag_warnings（0009）：TV 占比对 pre-FCF 发行人
     # 降级 yellow、pv_explicit<=0 的 None 逃逸补检、OCF 兜底措辞如实反映闸门
     warnings = dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, _cfo_base, _fcf_floor)
+    warnings += growth_base_rate_warnings(name, rev0, ddiag.pop("yrN_rev_multiple_exact"))
     if cfg["adj_ni"] > 0:
         p_ni = blend * cfg["shares"] / cfg["adj_ni"]
         ddiag["blend_p_adjni"] = round(p_ni, 1)
@@ -1998,6 +2067,7 @@ for name, s in cfg["scenarios"].items():
                                    f"参与综合的腿落在 {blend_range[0]:.1f}~{blend_range[1]:.1f}，"
                                    "综合值请按区间读，不要当点估计"])
     if dcf_nm:
+        _dcf_nm[name] = dcf_nm_reason
         warnings.append(["yellow",
                          f"{name} DCF 腿 n.m.（{dcf_nm_reason}）——现金流锚缺失时"
                          "十年 FCFF 的每一分钱都来自 margins 路径与终值假设，已剔出综合；"
@@ -2306,6 +2376,11 @@ for _ in range(60):
     else:
         hi = mid
 out["reverse_dcf"] = round(mid, 4)
+
+# 同一个等式换个未知数：增速、利润率给定，解折现率。扣掉净现金和持股，和 _worth 是同一座桥
+out["implied_return"] = implied_return_table(
+    rev0, cfg["scenarios"], cfg["mcap"] - cfg["net_cash"] - _HOLD)
+out["implied_return"]["dcf_nm"] = _dcf_nm      # DCF 腿没有依据时，这张表同样没有
 
 # base 敏感性 WACC × 永续g
 sens = {}
