@@ -528,6 +528,11 @@ def _backlog(facts: dict, freq: str, ends: list[str], revenue: list) -> dict | N
         # NVDA 10-Q 原文：只含「contracts greater than one year in length」，芯片订单多在一年内
         notes.append(f"别用它判断需求：在手订单只有近 12 个月营收的 {rpo_rev * 100:.1f}%。会计准则允许"
                      "公司不披露一年以内的合同，大部分订单很可能没算进来")
+    gaps = [i for i, v in enumerate(rpo) if v is None]
+    if has_rpo and gaps and gaps[-1] + 1 < len(ends):
+        # MU 型：2026-05 才第一次报总额（此前 10-Q 只写「不重大」或一年以上那一小块）
+        notes.append(f"在手订单从 {period_label(ends[gaps[-1] + 1])} 起才有连续数据，"
+                     "空着的期是 SEC 数据里没有总额，不是 0")
     rev_all = facts.get("revenue_annual" if freq == "annual" else "revenue_quarterly") or {}
     return {"rpo": rpo, "deferred": liab, "deferred_basis": basis,
             "rpo_yoy": _yoy(rpo_all, ends, rpo), "deferred_yoy": _yoy(liab_all, ends, liab),

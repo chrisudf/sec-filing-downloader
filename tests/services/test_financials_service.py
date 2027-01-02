@@ -747,6 +747,12 @@ def test_backlog_ratio_and_thin_note():
     assert thin["thin"] is True and "别用它判断需求" in thin["note"]
 
 
+def test_backlog_says_when_disclosure_started():
+    out = _bk({BQ[3]: 500.0, BQ[4]: 600.0})                             # MU 型：窗口中途才开始报
+    assert out["rpo"][:3] == [None] * 3 and out["thin"] is False
+    assert fs.period_label(BQ[3]) in out["note"] and "不是 0" in out["note"]
+
+
 def test_backlog_yoy_uses_history_before_window():
     out = _bk({"2024-06-30": 400.0} | {e: 800.0 for e in BQ})
     assert out["rpo_yoy"] == [1.0, None, None, None, 0.0]

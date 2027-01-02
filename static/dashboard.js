@@ -1364,7 +1364,8 @@ function renderBacklog(d, labels) {
   opt.tooltip.formatter = (ps) => {
     const i = ps[0].dataIndex;
     const row = (name, v, g) => v == null ? "" : `<br>${name}: ${fmtUSD(v)}${fmtYoY(g)}`;
-    return `<b>${ps[0].axisValue}</b>` + row("在手订单", b.rpo[i], b.rpo_yoy[i])
+    return `<b>${ps[0].axisValue}</b>`
+      + (has(b.rpo) && b.rpo[i] == null ? "<br>在手订单: 没有数据" : row("在手订单", b.rpo[i], b.rpo_yoy[i]))
       + row(deferredName(b), b.deferred[i], b.deferred_yoy[i])
       + row("营收", d.income.revenue[i], b.revenue_yoy[i]);
   };
