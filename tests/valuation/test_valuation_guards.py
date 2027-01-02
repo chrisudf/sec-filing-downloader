@@ -27,6 +27,7 @@ _SEG = [ast.get_source_segment(_SRC, n) for n in ast.parse(_SRC).body
                        "other_income_crosscheck", "hist_fcf_margins",
                        "terminal_margin_warnings", "terminal_sensitivity",
                        "dcf", "implied_return", "dcf_diag_warnings", "ps_reference",
+                       "growth_base_rate_warnings",
                        "dcf_nm_check", "leg_multiple_crosscheck", "blend_legs",
                        "fcf_caliber_warnings", "estimate_change_evidence",
                        "trailing_basis_position", "dual_basis_warning",
@@ -35,11 +36,13 @@ _SEG = [ast.get_source_segment(_SRC, n) for n in ast.parse(_SRC).body
                        "ttm_musd", "net_interest_check", "other_income_warnings")]
 # _isnum 是这些函数共用的模块级谓词（排除 bool），必须一起抽——
 # 否则 exec 出来的命名空间里没有它，全部 NameError
-assert len(_SEG) == 26, _SEG
+assert len(_SEG) == 27, _SEG
 # 抽出来的函数在裸命名空间里 exec —— 生产代码里的模块级 import 不会跟着来。
 # estimate_change_evidence 用了 json/re，不喂进去就是 NameError（实测）。
 _NS = {"json": json, "re": re, "date": date, "consecutive": consecutive, "PE_OPM_FLOOR": 0.02,
-       "IRR_GAP": 0.01, "IRR_HI": 0.50}
+       "IRR_GAP": 0.01, "IRR_HI": 0.50,
+       "GROWTH_BASE_RATES": next(ast.literal_eval(n.value) for n in ast.parse(_SRC).body
+                                 if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "GROWTH_BASE_RATES")}
 exec(chr(10).join(_SEG), _NS)
 _isnum = _NS["_isnum"]
 vintage_warnings = _NS["vintage_warnings"]
@@ -2217,3 +2220,17 @@ def test_dual_basis_warning_silent_without_both_sides():
     assert dual_basis_warning(None, 423, {"current": 1, "position": "x"}) == []
     assert dual_basis_warning("带内第 85 百分位", None, {"current": 1, "position": "x"}) == []
     assert dual_basis_warning("带内第 85 百分位", 423, None) == []
+
+
+@pytest.mark.parametrize("scen, rev0, mult, red", [
+    ("base", 361_807, 5.64, True),      # NVDA 2026-12-10 的「合理」：年均 19%，当时没有任何提醒
+    ("base", 361_807, 3.97, False),     # 调低后 14.8%
+    ("bull", 361_807, 5.64, False), ("bull", 361_807, 7.14, True),
+    ("base", 10_000, 4.2, True), ("base", 9_999, 4.2, False), ("base", 9_999, 6.5, True),
+    ("bull", 5_000, 7.9, False), ("base", 1_999, 7.9, False),
+    ("base", 361_807, 9.0, False),      # >8 倍由原来那条报，不重复
+    ("bear", 361_807, 7.0, False), ("base", 361_807, None, False),
+])
+def test_growth_limit_depends_on_company_size(scen, rev0, mult, red):
+    out = _NS["growth_base_rate_warnings"](scen, rev0, mult)
+    assert [lv for lv, _ in out] == (["red"] if red else [])

@@ -1425,6 +1425,30 @@ def dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, ocf, fcf_floor=None):
     return warnings
 
 
+# 营收起点（$M，含）-> base / bull 的十年年均增速上限。来自 growth_base_rates.py 对 SEC 申报的统计
+# （2009–2015 起步、十年后仍在申报的公司）：起点 ≥$10B 的约 2% 做到 15%、约 1% 做到 20%；
+# $2–10B 的约 2% 做到 20%。更小的公司仍只看上面的 8 倍线。
+GROWTH_BASE_RATES = ((10_000, {"base": 0.15, "bull": 0.20}), (2_000, {"base": 0.20}))
+
+
+def growth_base_rate_warnings(scen_name, rev0, mult, years=10):
+    """按公司规模查十年增速 -> [[level, msg]]。
+
+    8 倍那条线不看规模：NVDA 从 $362B 起步、十年 5.6 倍（年均 19%）一声不吭地进了「合理」情景，
+    而历史上 $50B 以上起步做到 15% 的只有亚马逊、Alphabet、苹果。用户指出后才发现（2027-01-02）。"""
+    if not mult or mult <= 0 or mult > 8:      # >8 倍已经有红旗，不重复
+        return []
+    limit = next((lim.get(scen_name) for floor, lim in GROWTH_BASE_RATES if rev0 >= floor), None)
+    cagr = mult ** (1 / years) - 1
+    if limit is None or cagr <= limit:
+        return []
+    rare = "约 1%" if scen_name == "bull" else "约 2%"
+    return [["red", f"DCF 第10年营收为 TTM 的 {mult:.1f} 倍（年均 {cagr:.0%}），以 ${rev0 / 1000:,.0f}B 的起点，"
+                    f"历史上只有{rare}的公司十年年均超过 {limit:.0%}——这不是「{'乐观' if scen_name == 'bull' else '合理'}」情景该有的"
+                    "增速，请下调 g0/gN；终值利润率和目标 PE 也要按同一个前景一起看。"
+                    "例外：TTM 还没含完整并购时，按并表后的年化营收重算，并在 rationale.g 写明"]]
+
+
 def ps_reference(psb, rev1, fwd_shares, scen_name, ddiag):
     """近零利润守卫的 P/S 参考价片段（不入综合）-> 追加进黄旗文案的字符串。
 
@@ -2030,6 +2054,7 @@ for name, s in cfg["scenarios"].items():
     # DCF 三道巡航护栏抽成 dcf_diag_warnings（0009）：TV 占比对 pre-FCF 发行人
     # 降级 yellow、pv_explicit<=0 的 None 逃逸补检、OCF 兜底措辞如实反映闸门
     warnings = dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, _cfo_base, _fcf_floor)
+    warnings += growth_base_rate_warnings(name, rev0, ddiag["yrN_rev_multiple"])
     if cfg["adj_ni"] > 0:
         p_ni = blend * cfg["shares"] / cfg["adj_ni"]
         ddiag["blend_p_adjni"] = round(p_ni, 1)

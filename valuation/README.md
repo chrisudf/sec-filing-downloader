@@ -81,7 +81,7 @@ bear \$37-\$87，根因是判断层对连续参数的独立采样叠加"情景�
   + `impairment_note` 可豁免（永久受损判断下低盈利×低倍数自洽）
 - **SOTP 降级**（engine）：seg1_share >= 0.85 时 SOTP 只作参考不入综合
   （与 PE 法同一笔盈利计两次），综合 = PE/DCF 均值
-- **诊断红旗**（engine 输出 diagnostics/warnings）：DCF 第10年营收 >8×TTM、
+- **诊断红旗**（engine 输出 diagnostics/warnings）：DCF 第10年营收 >8×TTM（起点 ≥$10B 时 base 年均 >15%、bull >20%，$2–10B 时 base >20% 也算）、
   终值占 EV >75%、隐含 P/FCF 界外 [5,90] 为 red（服务层打回判断层一次）；
   隐含 P/adj_ni 界外 [6,60]、方法离散 >2x、base 偏离现价 >±35% 为 yellow（报告红旗区展示）
 - 引擎输出增加顶层 `semantics_version` 与 meta.sotp_in_blend；v1/v2 config 的
