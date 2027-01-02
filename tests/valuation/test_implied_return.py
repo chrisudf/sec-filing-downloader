@@ -60,9 +60,17 @@ def test_workbook_page(tmp_path):
     assert wb.sheetnames[:2] == ["摘要", "现价回报"]
     ws = wb["现价回报"]
     base = out["implied_return"]["rows"][2]["cells"]["base"]["r"]
-    assert ws["D9"].value == ws["C20"].value == f"=IF('摘要'!$B$4=24.0,{base!r},\"改价后需重跑\")"
+    assert ws["E9"].value == ws["C20"].value == f"=IF('摘要'!$B$4=24.0,{base!r},\"改价后需重跑\")"
+    a = out["scenarios"]["bear"]["assumptions"]
+    assert ws["B8"].value == f"第 1 年 {a['g0'] * 100:.3g}%，第 10 年 {a['gN'] * 100:.3g}%"
+    growth = 1.0
+    for i in range(10):
+        growth *= 1 + a["g0"] + (a["gN"] - a["g0"]) * i / 9
+    assert ws["C8"].value == pytest.approx(growth, abs=0.006)
+    assert "个百分点" in ws["F8"].value and "不够" not in ws["F8"].value
     assert ws["B4"].value == out["scenarios"]["base"]["assumptions"]["wacc"]
     rules = [r for rng in ws.conditional_formatting for r in rng.rules]
+    assert sum("ROUND(B18-$B$4,3)" in r.formula[0] for r in rules) == 2     # 和 F 列同一个取整
     assert len(rules) == 5 and all(r.dxf.fill.bgColor.rgb != "00000000" for r in rules)
     want = "偏贵" if out["reverse_dcf"] > out["scenarios"]["base"]["assumptions"]["g0"] else "偏便宜"
     assert want in ws["C14"].value
@@ -83,12 +91,12 @@ def test_verify_catches_a_wrong_return(tmp_path):
 def test_workbook_says_so_when_out_of_range(tmp_path):
     _run_engine(tmp_path, _std_cfg(mcap=900_000), _std_facts())
     ws = workbook(tmp_path)["现价回报"]
-    assert "低于 " in ws["D9"].value and "低于 " in ws["A2"].value
-    assert '"不够"' in ws["E9"].value and "偏贵" in ws["C14"].value
+    assert "低于 " in ws["E9"].value and "低于 " in ws["A2"].value
+    assert "至少低 " in ws["F9"].value and "偏贵" in ws["C14"].value
 
 
 def test_page_warns_when_the_dcf_leg_has_no_cash_flow_behind_it(tmp_path):
-    """DCF 腿因为 TTM 自由现金流为负被剔出综合：回报用的是同一条利润率路径，不能给「达到 / 不够」。"""
+    """DCF 腿因为 TTM 自由现金流为负被剔出综合：回报用的是同一条利润率路径，不能拿去和要求比。"""
     assert _run_engine(tmp_path, _std_cfg(), _std_facts())["implied_return"]["dcf_nm"] == {}
     assert "⚠" not in workbook(tmp_path)["现价回报"]["A2"].value
     f = _std_facts()
@@ -96,7 +104,7 @@ def test_page_warns_when_the_dcf_leg_has_no_cash_flow_behind_it(tmp_path):
     out = _run_engine(tmp_path, _std_cfg(), f)
     assert "dcf" not in out["scenarios"]["base"]["blend_methods"]
     ws = workbook(tmp_path)["现价回报"]
-    assert "不要拿来做判断" in ws["A2"].value and ws["E9"].value == ws["C14"].value == "没有依据"
+    assert "不要拿来做判断" in ws["A2"].value and ws["F9"].value == ws["C14"].value == "没有依据"
 
 
 def test_old_result_without_the_table_still_builds(tmp_path):

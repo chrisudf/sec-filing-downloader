@@ -671,13 +671,18 @@ def _ret_text(c):
 
 
 def _verdict(cell, c, need="$B$4"):
-    """这一格够不够你要求的回报。只知道上界或下界时，判得出才判。"""
+    """这一格比你要求的回报高还是低、差几个百分点。只知道上界或下界时，判得出才判。
+
+    不写「达到 / 不够」：年化 9.2% 标「不够」会被读成坏结果，差多少才是有用的。"""
     if c["state"] is None:
-        return f'=IF(ISNUMBER({cell}),IF({cell}>={need},"达到","不够"),"-")'
+        gap = f"ROUND(({cell}-{need})*100,1)"
+        return (f'=IF(ISNUMBER({cell}),IF({gap}=0,"刚好达到",IF({gap}>0,"高 ","低 ")'
+                f'&TEXT(ABS({gap}),"0.0")&" 个百分点"),"-")')
     if c["state"] == "nm":
         return "-"
-    ok, word = (">=", "不够") if c["state"] == "below" else ("<=", "达到")
-    return at_price_f(f'IF({need}{ok}{c["r"]!r},"{word}","-")')
+    ok, word, a, b = (">=", "低", need, repr(c["r"])) if c["state"] == "below" else (
+        "<=", "高", repr(c["r"]), need)
+    return at_price_f(f'IF({need}{ok}{c["r"]!r},"至少{word} "&TEXT(({a}-{b})*100,"0.0")&" 个百分点","-")')
 
 
 def at_price_f(expr):
@@ -686,11 +691,11 @@ def at_price_f(expr):
 
 # 老 valuation.json 没有这个键，不出这张表
 if d.get("implied_return"):
-    from openpyxl.formatting.rule import CellIsRule, FormulaRule
+    from openpyxl.formatting.rule import FormulaRule
     _ir, _px = d["implied_return"], "'摘要'!$B$4"
     _rows, _nm = {r["growth"]: r for r in _ir["rows"]}, _ir.get("dcf_nm") or {}
     _names = {"zero": "零增长", "bear": "悲观", "base": "合理", "bull": "乐观"}
-    _path = {k: "一直不增长" if k == "zero" else f"{r['g0']:.0%} → {r['gN']:.0%}" for k, r in _rows.items()}
+    _path = {k: "一直不增长" if k == "zero" else f"第 1 年 {r['g0'] * 100:.3g}%，第 10 年 {r['gN'] * 100:.3g}%" for k, r in _rows.items()}
     CENTER = Alignment(horizontal="center", vertical="center")
     WARN = Font(name="Arial", bold=True, color="C00000", size=10)
 
@@ -699,15 +704,15 @@ if d.get("implied_return"):
 
     ws = wb.create_sheet("现价回报")
     ws.sheet_view.showGridLines = False
-    for col, w in zip("ABCDE", (26, 22, 20, 16, 16)):
+    for col, w in zip("ABCDEF", (36, 26, 22, 20, 16, 22)):
         ws.column_dimensions[col].width = w
     put(ws, "A1", f"{T}：现价买入，长期平均每年赚多少", TITLE, border=False)
     _b = _rows["base"]["cells"]["base"]
     if "base" in _nm:
         put(ws, "A2", "⚠ 自由现金流太低或为负，下面的回报全靠利润率假设，不要拿来做判断", WARN, border=False)
     elif _b["state"] is None:
-        put(ws, "A2", f'=IF(ISNUMBER($D$9),"按 ${d["meta"]["price"]:,.2f} 买入，合理情景下平均每年约赚 "&TEXT($D$9,"0.0%")'
-                      '&IF($D$9>=$B$4,"，达到","，不够")&"你要求的 "&TEXT($B$4,"0.0%"),"改价后需重跑")', H2, border=False)
+        put(ws, "A2", f'=IF(ISNUMBER($E$9),"按 ${d["meta"]["price"]:,.2f} 买入，合理情景下平均每年约赚 "&TEXT($E$9,"0.0%")'
+                      '&"；你要求 "&TEXT($B$4,"0.0%")&"，"&$F$9,"改价后需重跑")', H2, border=False)
     else:
         put(ws, "A2", f"合理情景下的年化回报：{_ret_text(_b)}", H2, border=False)
     put(ws, "A4", "你要求的年化回报", BOLD)
@@ -715,15 +720,17 @@ if d.get("implied_return"):
     put(ws, "C4", "← 可以改，判断和颜色跟着变（默认 = 合理情景的 WACC）", GREEN, border=False)
 
     put(ws, "A6", "一、三种情景各赚多少", H2, border=False)
-    for col, t in zip("ABCDE", ("情景", "营收增速 第1年→第10年", "第10年 FCF 利润率", "年化回报", "够不够")):
+    for col, t in zip("ABCDEF", ("情景", "营收增速（逐年变化）", "10 年后营收",
+                                 "第 10 年 FCF 利润率", "年化回报", "和你的要求比")):
         cell(f"{col}7", t, BOLD, fill=HDRFILL)
     for i, key in enumerate(("bear", "base", "bull"), 8):
         _c, _f = _rows[key]["cells"][key], BOLD if key == "base" else BLACK
-        cell(f"A{i}", {"bear": "悲观（看错了）", "base": "合理（我们的估计）", "bull": "乐观"}[key], _f)
+        cell(f"A{i}", {"bear": "悲观（不是最坏情况）", "base": "合理（我们的估计）", "bull": "乐观"}[key], _f)
         cell(f"B{i}", _path[key], _f)
-        cell(f"C{i}", S[key]["assumptions"]["margins"][-1], _f, fmt=FM_PCT)
-        cell(f"D{i}", at_price(_ret_text(_c), _px), _f, fmt=FM_PCT)
-        cell(f"E{i}", "没有依据" if key in _nm else _verdict(f"$D${i}", _c), _f)
+        cell(f"C{i}", S[key]["diagnostics"]["yrN_rev_multiple"] or "-", _f, fmt='"现在的 "0.0" 倍"')
+        cell(f"D{i}", S[key]["assumptions"]["margins"][-1], _f, fmt=FM_PCT)
+        cell(f"E{i}", at_price(_ret_text(_c), _px), _f, fmt=FM_PCT)
+        cell(f"F{i}", "没有依据" if key in _nm else _verdict(f"$E${i}", _c), _f)
 
     put(ws, "A12", "二、反过来问：现价要求增长多快", H2, border=False)
     for col, t in zip("ABC", ("现价要求的起始增速", "我们估计的起始增速", "说明")):
@@ -734,7 +741,7 @@ if d.get("implied_return"):
     cell("C14", "没有依据" if "base" in _nm else
          at_price("要求更高，偏贵" if _g > S["base"]["assumptions"]["g0"] else "要求更低，偏便宜", _px))
 
-    put(ws, "A16", "三、增长和利润率分开看" + ("" if _nm else "（绿 = 达到要求，红 = 不够）"), H2, border=False)
+    put(ws, "A16", "三、增长和利润率分开看" + ("" if _nm else "（绿 = 达到你的要求，红 = 低于要求）"), H2, border=False)
     cell("A17", "营收增速 ↓  /  利润率 →", BOLD, fill=HDRFILL)
     for col, key in zip("BCD", ("bear", "base", "bull")):
         cell(f"{col}17", f"{_names[key]} {S[key]['assumptions']['margins'][-1]:.1%}", BOLD, fill=HDRFILL)
@@ -745,15 +752,17 @@ if d.get("implied_return"):
     if not _nm:
         # 条件格式的底色认 bgColor，用 GREENFILL 那种 fgColor 会一片白。文字格（「低于 4.0%」）不落在区间里，单独一条规则
         _ok, _no = PatternFill(bgColor="C6E7B8"), PatternFill(bgColor="F8CFCF")
-        for rule in (CellIsRule(operator="between", formula=["$B$4", "10"], fill=_ok),
-                     CellIsRule(operator="between", formula=["-1", "$B$4"], fill=_no),
+        # 和上面「和你的要求比」一样按 0.1 个百分点取整，否则同一个 8.0% 上表「刚好达到」、下表标红
+        for rule in (FormulaRule(formula=["AND(ISNUMBER(B18),ROUND(B18-$B$4,3)>=0)"], fill=_ok),
+                     FormulaRule(formula=["AND(ISNUMBER(B18),ROUND(B18-$B$4,3)<0)"], fill=_no),
                      FormulaRule(formula=['AND(LEFT(B18,2)="低于",VALUE(MID(B18,4,9))<=$B$4)'], fill=_no)):
             ws.conditional_formatting.add("B18:D21", rule)
-        for word, fill in (("达到", _ok), ("不够", _no)):
-            ws.conditional_formatting.add("E8:E10", CellIsRule(operator="equal", formula=[f'"{word}"'], fill=fill))
+        for test, fill in (('OR(ISNUMBER(FIND("高",F8)),F8="刚好达到")', _ok), ('ISNUMBER(FIND("低",F8))', _no)):
+            ws.conditional_formatting.add("F8:F10", FormulaRule(formula=[test], fill=fill))
 
     for i, t in enumerate(("看的时候记住",
                            "· 是长期平均，不是明年涨多少；假设错了，回报跟着错",
+                           "· 悲观情景不是最坏情况，实际可能更差",
                            "· 负债高的公司，不等于股东回报；没扣股权激励，数字偏高",
                            "· 只作参考，不影响目标价；改了现价或假设要重跑"), 23):
         put(ws, f"A{i}", t, BOLD if i == 23 else GREEN, border=False)
