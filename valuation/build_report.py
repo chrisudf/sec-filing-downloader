@@ -685,6 +685,16 @@ def _verdict(cell, c, need="$B$4"):
     return at_price_f(f'IF({need}{ok}{c["r"]!r},"至少{word} "&TEXT(({a}-{b})*100,"0.0")&" 个百分点","-")')
 
 
+def _growth_note(need, bound, ours):
+    """现价要求的起始增速比我们估计的高还是低。need 只是搜索边界时，判得出方向才判。"""
+    if bound:
+        sure = need >= ours if bound == "above" else need <= ours
+        return ("要求更高，偏贵" if bound == "above" else "要求更低，偏便宜") if sure else "超出计算范围，判断不了"
+    if abs(need - ours) <= 0.01:        # 差 1 个百分点以内，小于增速假设本身的误差
+        return "差不多"
+    return "要求更高，偏贵" if need > ours else "要求更低，偏便宜"
+
+
 def at_price_f(expr):
     return f'=IF(\'摘要\'!$B$4={d["meta"]["price"]!r},{expr},"-")'
 
@@ -714,7 +724,7 @@ if d.get("implied_return"):
         put(ws, "A2", f'=IF(ISNUMBER($E$9),"按 ${d["meta"]["price"]:,.2f} 买入，合理情景下平均每年约赚 "&TEXT($E$9,"0.0%")'
                       '&"；你要求 "&TEXT($B$4,"0.0%")&"，"&$F$9,"改价后需重跑")', H2, border=False)
     else:
-        put(ws, "A2", f"合理情景下的年化回报：{_ret_text(_b)}", H2, border=False)
+        put(ws, "A2", at_price(f"合理情景下的年化回报：{_ret_text(_b)}", _px), H2, border=False)
     put(ws, "A4", "你要求的年化回报", BOLD)
     cell("B4", S["base"]["assumptions"]["wacc"], BLUE, fmt=FM_PCT, fill=YELLOW)
     put(ws, "C4", "← 可以改，判断和颜色跟着变（默认 = 合理情景的 WACC）", GREEN, border=False)
@@ -739,7 +749,7 @@ if d.get("implied_return"):
     cell("A14", at_price({"above": f"高于 {_g:.0%}", "below": f"低于 {_g:.0%}"}.get(_bound, _g), _px), fmt=FM_PCT)
     cell("B14", S["base"]["assumptions"]["g0"], fmt=FM_PCT)
     cell("C14", "没有依据" if "base" in _nm else
-         at_price("要求更高，偏贵" if _g > S["base"]["assumptions"]["g0"] else "要求更低，偏便宜", _px))
+         at_price(_growth_note(_g, _bound, S["base"]["assumptions"]["g0"]), _px))
 
     put(ws, "A16", "三、增长和利润率分开看" + ("" if _nm else "（绿 = 达到你的要求，红 = 低于要求）"), H2, border=False)
     cell("A17", "营收增速 ↓  /  利润率 →", BOLD, fill=HDRFILL)
@@ -755,7 +765,8 @@ if d.get("implied_return"):
         # 和上面「和你的要求比」一样按 0.1 个百分点取整，否则同一个 8.0% 上表「刚好达到」、下表标红
         for rule in (FormulaRule(formula=["AND(ISNUMBER(B18),ROUND(B18-$B$4,3)>=0)"], fill=_ok),
                      FormulaRule(formula=["AND(ISNUMBER(B18),ROUND(B18-$B$4,3)<0)"], fill=_no),
-                     FormulaRule(formula=['AND(LEFT(B18,2)="低于",VALUE(MID(B18,4,9))<=$B$4)'], fill=_no)):
+                     FormulaRule(formula=['AND(LEFT(B18,2)="低于",VALUE(MID(B18,4,9))<=$B$4)'], fill=_no),
+                     FormulaRule(formula=['AND(LEFT(B18,2)="高于",VALUE(MID(B18,4,9))>=$B$4)'], fill=_ok)):
             ws.conditional_formatting.add("B18:D21", rule)
         for test, fill in (('OR(ISNUMBER(FIND("高",F8)),F8="刚好达到")', _ok), ('ISNUMBER(FIND("低",F8))', _no)):
             ws.conditional_formatting.add("F8:F10", FormulaRule(formula=[test], fill=fill))

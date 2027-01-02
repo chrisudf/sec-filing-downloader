@@ -71,7 +71,7 @@ def test_workbook_page(tmp_path):
     assert ws["B4"].value == out["scenarios"]["base"]["assumptions"]["wacc"]
     rules = [r for rng in ws.conditional_formatting for r in rng.rules]
     assert sum("ROUND(B18-$B$4,3)" in r.formula[0] for r in rules) == 2     # 和 F 列同一个取整
-    assert len(rules) == 5 and all(r.dxf.fill.bgColor.rgb != "00000000" for r in rules)
+    assert len(rules) == 6 and all(r.dxf.fill.bgColor.rgb != "00000000" for r in rules)
     want = "偏贵" if out["reverse_dcf"] > out["scenarios"]["base"]["assumptions"]["g0"] else "偏便宜"
     assert want in ws["C14"].value
     assert "「现价回报」表" in str([c.value for c in wb["摘要"][18]])
@@ -105,6 +105,20 @@ def test_page_warns_when_the_dcf_leg_has_no_cash_flow_behind_it(tmp_path):
     assert "dcf" not in out["scenarios"]["base"]["blend_methods"]
     ws = workbook(tmp_path)["现价回报"]
     assert "不要拿来做判断" in ws["A2"].value and ws["F9"].value == ws["C14"].value == "没有依据"
+
+
+@pytest.mark.parametrize("need, bound, ours, word", [
+    (0.13, None, 0.26, "偏便宜"), (0.40, None, 0.26, "偏贵"), (0.268, None, 0.26, "差不多"),
+    (0.80, "above", 0.85, "判断不了"), (0.80, "above", 0.40, "偏贵"),
+    (-0.20, "below", 0.05, "偏便宜"), (-0.20, "below", -0.30, "判断不了"),
+])
+def test_growth_note_only_judges_when_the_bound_settles_it(need, bound, ours, word):
+    import ast
+    src = (VAL / "build_report.py").read_text(encoding="utf-8")
+    ns = {}
+    exec(next(ast.get_source_segment(src, n) for n in ast.parse(src).body
+              if getattr(n, "name", "") == "_growth_note"), ns)
+    assert word in ns["_growth_note"](need, bound, ours)
 
 
 def test_old_result_without_the_table_still_builds(tmp_path):
