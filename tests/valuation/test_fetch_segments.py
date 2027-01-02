@@ -512,7 +512,7 @@ def test_build_segments_all_skipped_raises_true_cause(monkeypatch):
         {"acc": "a1", "filed": "2026-08-26", "report": "2026-07-26"},
         {"acc": "a2", "filed": "2026-05-20", "report": "2026-04-26"}])
     monkeypatch.setattr(fs, "_sweep_stale_cache", lambda: None)
-    monkeypatch.setattr(fs, "_collect_versions", lambda c, k, p: (
+    monkeypatch.setattr(fs, "_collect_versions", lambda *_: (
         {}, {}, {}, [("a1", "申报 a1 里找不到 XBRL instance", False),
                      ("a2", "申报 a2 里找不到 XBRL instance", False)], {}))
     # 文案在 PR #16 评审后合并了两种成因，不再写死「全部」（混合批次里那是
@@ -579,7 +579,7 @@ def test_build_segments_all_dropped_raises(monkeypatch):
     monkeypatch.setattr(fs, "_list_filings", lambda c, k, cut: [
         {"acc": "a1", "filed": "2026-08-26", "report": "2026-07-26"}])
     monkeypatch.setattr(fs, "_sweep_stale_cache", lambda: None)
-    monkeypatch.setattr(fs, "_collect_versions", lambda c, k, p: (
+    monkeypatch.setattr(fs, "_collect_versions", lambda *_: (
         {}, {}, {}, [], {"num-comma-decimal": 40}))
     with pytest.raises(SegmentsError, match="transform"):
         fs.build_segments("XXXX", "t@e.st", cik=1)
@@ -611,7 +611,7 @@ def test_zero_period_error_carries_both_causes(monkeypatch):
         {"acc": "a1", "filed": "2026-08-26", "report": "2026-07-26"},
         {"acc": "a2", "filed": "2026-05-20", "report": "2026-04-26"}])
     monkeypatch.setattr(fs, "_sweep_stale_cache", lambda: None)
-    monkeypatch.setattr(fs, "_collect_versions", lambda c, k, p: (
+    monkeypatch.setattr(fs, "_collect_versions", lambda *_: (
         {}, {}, {}, [("a1", "申报 a1 里找不到 XBRL instance", False)],
         {"num-comma-decimal": 7}))
     with pytest.raises(SegmentsError) as e:
@@ -659,7 +659,7 @@ def test_nothing_readable_because_of_truncated_files_is_transient(monkeypatch):
     monkeypatch.setattr(fs, "_list_filings", lambda c, k, cut: [
         {"acc": "a1", "filed": "2026-08-26", "report": "2026-07-26"}])
     monkeypatch.setattr(fs, "_sweep_stale_cache", lambda: None)
-    monkeypatch.setattr(fs, "_collect_versions", lambda c, k, p: (
+    monkeypatch.setattr(fs, "_collect_versions", lambda *_: (
         {}, {}, {}, [("a1", "XBRL 文件不完整，读不了", True)], {}))
     with pytest.raises(SegmentsError) as e:
         fs.build_segments("XXXX", "t@e.st", cik=1)

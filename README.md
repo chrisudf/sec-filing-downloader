@@ -85,6 +85,7 @@ sec-filing-downloader/
 │   │   ├── valuation_prompt.py    # 判断层 prompt 的事实块和 PE 带元信息（纯函数）
 │   │   ├── valuation_adr.py       # ADR 比例和股数口径校准（纯函数）
 │   │   ├── financials_service.py  # 财务图表：/api/financials
+│   │   ├── backlog_service.py     # 在手订单 / 预收款从各期申报补缺：/api/backlog
 │   │   ├── segments_service.py    # 分部营收 / 客户集中度：/api/segments
 │   │   ├── insider_service.py     # 内部人交易：/api/insider
 │   │   ├── offering_service.py    # 最近定价增发 + ATM：/api/offering/{ticker}，财务图表页顶部一行

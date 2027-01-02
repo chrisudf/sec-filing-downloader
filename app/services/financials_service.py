@@ -453,7 +453,9 @@ def _notices(facts: dict, freq: str, ends: list[str], wanted: int) -> list[str]:
 
 
 RPO_STALE_DAYS = 200        # 在手订单比最新一期旧这么多天 = 公司不再单独标总额（AMZN 停在 2020-06）
-RPO_THIN = 0.10             # 在手订单不到近 12 个月营收的一成：大部分订单不在这个口径里（NVDA 约 1%）
+# 在手订单不到近 12 个月营收的 15%：大部分生意不在这个口径里（NVDA 约 1%；TSLA 10% 只有储能；
+# V 12% 只有增值服务，支付网络按准则豁免）
+RPO_THIN = 0.15
 DEFERRED_MIN = 0.01         # 没有在手订单时，预收款至少占营收 1% 才值得单独画一张卡
 
 
@@ -496,8 +498,18 @@ def _contract_liability(facts: dict, ends: list[str]) -> tuple[dict, list, str |
     return best if score[0] else ({}, [None] * len(ends), None)
 
 
-def _backlog(facts: dict, freq: str, ends: list[str], revenue: list) -> dict | None:
-    """在手订单（RPO）与预收款。没有可画的就返回 None，页面不显示这张卡——不能画成 0。"""
+def _backlog_incomplete(facts: dict, ends: list[str]) -> bool:
+    """companyfacts 里在手订单或预收款有缺：值得再翻各期申报（带维度的数它不收）。"""
+    if facts.get("bank_format") or (facts.get("taxonomy") or "us-gaap") != "us-gaap":
+        return False
+    rpo = _nearest_instant(facts.get("rpo_instant") or {}, ends)
+    return None in rpo or _contract_liability(facts, ends)[1][-1] is None
+
+
+def _backlog(facts: dict, freq: str, ends: list[str], revenue: list,
+             searched: bool = False) -> dict | None:
+    """在手订单（RPO）与预收款。没有可画的就返回 None，页面不显示这张卡——不能画成 0。
+    searched：各期申报也翻过了（backlog_service），说明文字据此区分「汇总没有」和「真没有」。"""
     if facts.get("bank_format"):
         return None
     rpo_all = facts.get("rpo_instant") or {}
@@ -521,13 +533,15 @@ def _backlog(facts: dict, freq: str, ends: list[str], revenue: list) -> dict | N
     notes = []
     thin = has_rpo and rpo_rev is not None and rpo_rev < RPO_THIN
     if stopped:
-        notes.append(f"在手订单：公司自 {last} 之后不再单独标注总额，这里不画")
+        notes.append(f"在手订单：SEC 汇总数据停在 {last}"
+                     + ("，之后的申报里也没找到总额，这里不画" if searched else "，这里不画"))
     elif not has_rpo:
-        notes.append("SEC 数据里没有这家公司的在手订单总额，只画预收款")
+        notes.append(("SEC 汇总数据和各期申报的标签里都没有" if searched else "SEC 汇总数据里没有")
+                     + "这家公司的在手订单总额，只画预收款")
     elif thin:
         # NVDA 10-Q 原文：只含「contracts greater than one year in length」，芯片订单多在一年内
         notes.append(f"别用它判断需求：在手订单只有近 12 个月营收的 {rpo_rev * 100:.1f}%。会计准则允许"
-                     "公司不披露一年以内的合同，大部分订单很可能没算进来")
+                     "公司不披露一部分合同（比如一年以内的），大部分生意很可能没算进来")
     gaps = [i for i, v in enumerate(rpo) if v is None]
     if has_rpo and gaps and gaps[-1] + 1 < len(ends):
         # MU 型：2026-05 才第一次报总额（此前 10-Q 只写「不重大」或一年以上那一小块）
@@ -685,6 +699,7 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
         "balance": {"cash": cash, "securities": securities,
                     "total_debt": _total_debt(inst, _st_borrowings_is_full_line(facts))},
         "backlog": _backlog(facts, freq, ends, revenue),
+        "backlog_incomplete": _backlog_incomplete(facts, ends),
         # 营业外/一次性组件：前端拆解瀑布图的营业外损益并标记一次性主导的期
         "oneoff": {k: dur(k) for k in
                    ("equity_inv_gain", "interest_income", "interest_expense_nonop",

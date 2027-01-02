@@ -1323,6 +1323,30 @@ const gapName = (d, name, label) =>
 
 // ---- 在手订单与预收款：上栏余额、下栏同比（同比由服务端按全部历史算，窗口第一年也有数）----
 const fmtSignPct = (v) => `${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)}%`;
+// companyfacts 不收带维度的数（AMZN、ISRG 的在手订单、MA 的预收款），缺了就去各期申报里补。
+// 和分部营收共用同一批申报，服务端按 ticker 加锁，不会重复下载
+async function loadBacklog(d, labels, ticker, freq, years) {
+  const card = $("backlogCard");
+  if (!card || !d.backlog_incomplete) return;
+  const mark = (msg) => {
+    if (!d.backlog) return;        // 卡片本来就没显示，不为一句提示把它撑出来
+    const el = $("backlogNote");
+    el.textContent = [d.backlog.note, msg].filter(Boolean).join("。");
+    el.style.display = "block";
+  };
+  mark("正在翻各期申报原文找缺的数…");
+  try {
+    const res = await fetch(`/api/backlog/${encodeURIComponent(ticker)}?freq=${freq}&years=${years}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = await res.json();
+    if (state.data !== d) return;  // 已经切到别的票
+    d.backlog = body.backlog;      // CSV 也读这里
+    renderBacklog(d, labels);
+    if (state.charts.cBacklog) { state.charts.cBacklog.group = "sync"; echarts.connect("sync"); }
+  } catch (e) {
+    if (state.data === d) mark("各期申报原文没读到，缺的数可能其实有披露");
+  }
+}
 const deferredName = (b) => b.deferred_basis === "current" ? "预收款(仅一年内)" : "预收款";
 function renderBacklog(d, labels) {
   const card = $("backlogCard");
@@ -1827,6 +1851,7 @@ async function load({ ticker = $("ticker").value.trim().toUpperCase(), keepCards
       if (state.charts[id]) state.charts[id].group = "sync";
     echarts.connect("sync");
     loadSegments(d.ticker, freq, years);  // 独立异步，不阻塞主图状态
+    loadBacklog(d, labels, d.ticker, freq, years);
     if (!keepCards || state.cardsFor !== d.ticker) {   // 这三张不随季度/年度与年数变
       state.cardsFor = d.ticker;
       loadInsider(d.ticker);              // 失败各自显示，不影响别的卡
