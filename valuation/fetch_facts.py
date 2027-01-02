@@ -255,6 +255,15 @@ SPEC = {
                             "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
                             "DebtAndCapitalLeaseObligations", "NotesPayable"],
                            i=True),
+    # 在手订单（剩余履约义务 RPO）与预收款（合同负债）：只给图表用，不喂判断层。
+    # 预收款四个口径分开给，整段窗口只用其中一个（financials_service._contract_liability）：
+    # TSLA 的总口径标签只含一部分（3.87B，流动+非流动是 7.05B），混着补会画出假跳变；
+    # COST 的会员费至今用老标签 DeferredRevenueCurrent
+    "rpo": _item(["RevenueRemainingPerformanceObligation"], i=True),
+    "contract_liab_total": _item(["ContractWithCustomerLiability"], i=True),
+    "contract_liab_current": _item(["ContractWithCustomerLiabilityCurrent"], i=True),
+    "contract_liab_noncurrent": _item(["ContractWithCustomerLiabilityNoncurrent"], i=True),
+    "deferred_revenue_current": _item(["DeferredRevenueCurrent"], i=True),
     # 加权平均股本是均值不可加减：Q4=年度-前三季 会推出 -30B 的负股数
     # （原仓库就有的 bug，估值管道取序列末值时可能踩中）
     "shares_diluted": _item(["WeightedAverageNumberOfDilutedSharesOutstanding"],

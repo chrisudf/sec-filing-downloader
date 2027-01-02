@@ -452,6 +452,88 @@ def _notices(facts: dict, freq: str, ends: list[str], wanted: int) -> list[str]:
     return out + list(facts.get("sanity") or ())
 
 
+RPO_STALE_DAYS = 200        # 在手订单比最新一期旧这么多天 = 公司不再单独标总额（AMZN 停在 2020-06）
+RPO_THIN = 0.10             # 在手订单不到近 12 个月营收的一成：大部分订单不在这个口径里（NVDA 约 1%）
+DEFERRED_MIN = 0.01         # 没有在手订单时，预收款至少占营收 1% 才值得单独画一张卡
+
+
+def _year_ago(series: dict, end: str, tol: int = 20):
+    """一年前那一期的值：按日期找（±20 天，容得下 52/53 周），不按位置往前数。"""
+    t = date.fromisoformat(end) - timedelta(days=365)
+    gap, key = min(((abs((date.fromisoformat(k) - t).days), k) for k in series), default=(999, None))
+    return series[key] if gap <= tol else None
+
+
+def _yoy(series: dict, ends: list[str], values: list) -> list:
+    """逐期同比。拿全部历史找去年同期，所以窗口的第一年也有数；负基数和 0 基数不算。"""
+    out = []
+    for e, v in zip(ends, values):
+        base = _year_ago(series, e)
+        out.append(round(v / base - 1, 4) if v is not None and base is not None and base > 0 else None)
+    return out
+
+
+def _contract_liability(facts: dict, ends: list[str]) -> tuple[dict, list, str | None]:
+    """预收款：四个口径里挑一个用到底，返回（全部历史, 窗口内逐期, 口径名）。
+
+    先要最新一期有数，再比窗口里覆盖几期；打平时按下面的顺序。不逐期互补：
+    总额和「仅一年内」差着非流动那一块，拼在一起会多出一个假台阶。"""
+    def raw(name):
+        return facts.get(name + "_instant") or {}
+
+    cur, non = raw("contract_liab_current"), raw("contract_liab_noncurrent")
+    options = [("total", {e: cur[e] + non[e] for e in cur if e in non}),
+               ("total", raw("contract_liab_total")),
+               ("current", cur),
+               ("current", raw("deferred_revenue_current"))]
+    best = ({}, [None] * len(ends), None)
+    score = (False, 0)
+    for basis, series in options:
+        vals = _nearest_instant(series, ends)
+        s = (vals[-1] is not None, _coverage(vals))
+        if s > score:
+            best, score = (series, vals, basis), s
+    return best if score[0] else ({}, [None] * len(ends), None)
+
+
+def _backlog(facts: dict, freq: str, ends: list[str], revenue: list) -> dict | None:
+    """在手订单（RPO）与预收款。没有可画的就返回 None，页面不显示这张卡——不能画成 0。"""
+    if facts.get("bank_format"):
+        return None
+    rpo_all = facts.get("rpo_instant") or {}
+    last = max(rpo_all, default=None)
+    stopped = last is not None and (
+        date.fromisoformat(ends[-1]) - date.fromisoformat(last)).days > RPO_STALE_DAYS
+    rpo = [None] * len(ends) if stopped else _nearest_instant(rpo_all, ends)
+    has_rpo = any(v is not None for v in rpo)
+    liab_all, liab, basis = _contract_liability(facts, ends)
+
+    # 近 12 个月营收：对齐到图上最新一期，不用 ttm（年度视图里两者差几个季度）
+    tail = revenue[-1:] if freq == "annual" else revenue[-4:]
+    ttm = sum(tail) if len(tail) == (1 if freq == "annual" else 4) and None not in tail else None
+
+    def to_rev(v):
+        return round(v / ttm, 4) if v is not None and ttm and ttm > 0 else None
+
+    rpo_rev, liab_rev = to_rev(rpo[-1]), to_rev(liab[-1])
+    if not has_rpo and (liab_rev is None or liab_rev < DEFERRED_MIN):
+        return None
+    notes = []
+    if stopped:
+        notes.append(f"在手订单：公司自 {last} 之后不再单独标注总额，这里不画")
+    elif not has_rpo:
+        notes.append("SEC 数据里没有这家公司的在手订单总额，只画预收款")
+    elif rpo_rev is not None and rpo_rev < RPO_THIN:
+        notes.append(f"在手订单只相当于近 12 个月营收的 {rpo_rev * 100:.1f}%，"
+                     "大部分订单不在这个口径里，不能代表需求")
+    rev_all = facts.get("revenue_annual" if freq == "annual" else "revenue_quarterly") or {}
+    return {"rpo": rpo, "deferred": liab, "deferred_basis": basis,
+            "rpo_yoy": _yoy(rpo_all, ends, rpo), "deferred_yoy": _yoy(liab_all, ends, liab),
+            "revenue_yoy": _yoy(rev_all, ends, revenue),
+            "rpo_to_revenue": rpo_rev, "deferred_to_revenue": liab_rev,
+            "note": "；".join(notes) or None}
+
+
 def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
     if freq == "quarterly":
         why = _annual_only_reason(facts)
@@ -595,6 +677,7 @@ def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:
                      "fcf_less_finance_lease": fcf_less_fl},
         "balance": {"cash": cash, "securities": securities,
                     "total_debt": _total_debt(inst, _st_borrowings_is_full_line(facts))},
+        "backlog": _backlog(facts, freq, ends, revenue),
         # 营业外/一次性组件：前端拆解瀑布图的营业外损益并标记一次性主导的期
         "oneoff": {k: dur(k) for k in
                    ("equity_inv_gain", "interest_income", "interest_expense_nonop",

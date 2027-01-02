@@ -1321,6 +1321,78 @@ function renderConcentration(c) {
 const gapName = (d, name, label) =>
   (d.gaps || []).includes(label) ? `${name}（缺：IFRS 无对应科目）` : name;
 
+// ---- 在手订单与预收款：上栏余额、下栏同比（同比由服务端按全部历史算，窗口第一年也有数）----
+const fmtSignPct = (v) => `${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)}%`;
+const deferredName = (b) => b.deferred_basis === "current" ? "预收款(仅一年内)" : "预收款";
+function renderBacklog(d, labels) {
+  const card = $("backlogCard");
+  if (!card) return;               // 部署过渡期：旧缓存的 HTML 配新 JS
+  const b = d.backlog;
+  if (!b) {
+    card.style.display = "none";
+    if (state.charts.cBacklog) { state.charts.cBacklog.dispose(); delete state.charts.cBacklog; }
+    return;
+  }
+  card.style.display = "block";
+  const has = (a) => a.some((v) => v != null);
+  const last = labels.length - 1;
+  const box = $("backlogTiles");
+  box.textContent = "";
+  const tile = (k, v, n) => {
+    const el = tEl("div", "", "tile");
+    el.append(tEl("div", k, "k"), tEl("div", v, "v"));
+    if (n) el.append(tEl("div", n, "n"));
+    box.append(el);
+  };
+  const yoyNote = (v) => v == null ? "" : `同比 ${fmtSignPct(v)}`;
+  if (b.rpo[last] != null) {
+    tile(`在手订单 ${labels[last]}`, fmtUSD(b.rpo[last]), yoyNote(b.rpo_yoy[last]));
+    if (b.rpo_to_revenue != null)
+      tile("相当于近 12 个月营收", `${b.rpo_to_revenue.toFixed(2)} 倍`, "在手订单 ÷ 营收");
+  }
+  if (b.deferred[last] != null)
+    tile(`${deferredName(b)} ${labels[last]}`, fmtUSD(b.deferred[last]), yoyNote(b.deferred_yoy[last]));
+  if (b.revenue_yoy[last] != null)
+    tile(`营收同比 ${labels[last]}`, fmtSignPct(b.revenue_yoy[last]), "对照");
+  $("backlogNote").textContent = b.note ? `⚠ ${b.note}` : "";
+  $("backlogNote").style.display = b.note ? "block" : "none";
+
+  const opt = baseOpt();
+  opt.axisPointer = { link: [{ xAxisIndex: "all" }] };
+  opt.tooltip.formatter = (ps) => {
+    const i = ps[0].dataIndex;
+    const row = (name, v, g) => v == null ? "" : `<br>${name}: ${fmtUSD(v)}${fmtYoY(g)}`;
+    return `<b>${ps[0].axisValue}</b>` + row("在手订单", b.rpo[i], b.rpo_yoy[i])
+      + row(deferredName(b), b.deferred[i], b.deferred_yoy[i])
+      + row("营收", d.income.revenue[i], b.revenue_yoy[i]);
+  };
+  opt.grid = [
+    { left: 56, right: 20, top: 24, height: "44%" },
+    { left: 56, right: 20, top: "60%", height: "24%" },
+  ];
+  opt.xAxis = [
+    Object.assign(catAxis(labels), { gridIndex: 0, axisLabel: { show: false } }),
+    Object.assign(catAxis(labels), { gridIndex: 1 }),
+  ];
+  opt.yAxis = [
+    Object.assign(usdAxis(), { gridIndex: 0 }),
+    { type: "value", gridIndex: 1, splitNumber: 3,
+      splitLine: { lineStyle: { color: C.border, opacity: .6 } },
+      axisLabel: { color: C.muted, fontSize: 11, formatter: (v) => (v * 100).toFixed(0) + "%" } },
+  ];
+  const line = (name, data, color, type = "solid") => ({
+    name, type: "line", data, xAxisIndex: 1, yAxisIndex: 1, connectNulls: false,
+    lineStyle: { width: 2, color, type }, itemStyle: { color }, symbol: "circle", symbolSize: 5 });
+  opt.series = [
+    bar("在手订单", b.rpo, C.s1),
+    bar(deferredName(b), b.deferred, C.s3),
+    // 有在手订单时下栏只比它和营收；没有才改比预收款，三条线挤在一起看不清
+    has(b.rpo) ? line("在手订单同比", b.rpo_yoy, C.s1) : line("预收款同比", b.deferred_yoy, C.s3),
+    line("营收同比", b.revenue_yoy, C.s2, "dashed"),
+  ].filter((s) => has(s.data));
+  mount("cBacklog", opt);
+}
+
 // ---- 图 3：现金与债务 ----
 function renderBalance(d, labels) {
   const b = d.balance;
@@ -1737,6 +1809,7 @@ async function load({ ticker = $("ticker").value.trim().toUpperCase(), keepCards
     renderTtm(d);
     renderIncome(d, labels);
     renderEps(d, labels);
+    renderBacklog(d, labels);
     renderBalance(d, labels);
     renderCashflow(d, labels);
     // 点损益柱直接驱动利润瀑布（下拉保留作回退）
@@ -1746,8 +1819,8 @@ async function load({ ticker = $("ticker").value.trim().toUpperCase(), keepCards
       $("wfPeriod").value = p.dataIndex;
       renderWaterfall(state.data, p.dataIndex);
     });
-    // 同 labels 的四张卡十字线联动（分部/集中度期间轴不同，不入组）
-    for (const id of ["cIncome", "cEps", "cBalance", "cCashflow"])
+    // 同 labels 的五张卡十字线联动（分部/集中度期间轴不同，不入组）
+    for (const id of ["cIncome", "cEps", "cBacklog", "cBalance", "cCashflow"])
       if (state.charts[id]) state.charts[id].group = "sync";
     echarts.connect("sync");
     loadSegments(d.ticker, freq, years);  // 独立异步，不阻塞主图状态
@@ -1850,6 +1923,14 @@ function csvCashflow(d) {
     (d.cashflow.fcf_less_finance_lease || [])[i]]));
   return L;
 }
+function csvBacklog(d) {
+  const b = d.backlog;
+  if (!b) return null;
+  const L = [["期间", "在手订单", deferredName(b), "营收", "在手订单同比", "预收款同比", "营收同比"]];
+  d.periods.forEach((p, i) => L.push([p.label, b.rpo[i], b.deferred[i], d.income.revenue[i],
+    b.rpo_yoy[i], b.deferred_yoy[i], b.revenue_yoy[i]]));
+  return L;
+}
 function csvConc() {
   const c = state.segData && state.segData.concentration;
   if (!c) return null;
@@ -1876,6 +1957,7 @@ document.addEventListener("click", async (e) => {
   const d = state.data;
   const table = kind === "income" ? (d && csvIncome(d))
     : kind === "cashflow" ? (d && csvCashflow(d))
+    : kind === "backlog" ? (d && csvBacklog(d))
     : kind === "insider" ? csvInsider() : csvConc();
   if (!table) return;
   // RFC4180：含逗号/引号/换行的字段包引号并把引号加倍
