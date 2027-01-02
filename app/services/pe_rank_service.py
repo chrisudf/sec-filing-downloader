@@ -113,8 +113,7 @@ async def _refresh(state: dict, cmd: list[str] | None = None,
 
 @router.get("/api/pe_rank")
 async def pe_rank_latest(add: str = "", remove: str = ""):
-    # 超过上限的不报错、只截断：默认名单以后变长，不能让存过增删的浏览器打不开页面
-    names = pe_watchlist.personal(add, remove)[:pe_watchlist.MAX_TICKERS]
+    names = pe_watchlist.fitted(add, remove)
     f = latest_file()
     if f is None:
         raise edgar.EdgarError(404, "还没有结果——点「刷新」生成第一份（约 5 分钟）")
@@ -171,8 +170,10 @@ def by_watchlist(table: dict, names: list[str], others: list[dict | None]) -> tu
 
 @router.get("/api/pe_rank/watchlist")
 async def pe_watchlist_get(add: str = "", remove: str = ""):
-    return {"default": pe_watchlist.tickers(),
-            "tickers": pe_watchlist.check(pe_watchlist.personal(add, remove))}
+    names = pe_watchlist.personal(add, remove)
+    if add or remove:           # 只读默认名单时不检查：默认名单再长，编辑框也要打得开，才能删
+        pe_watchlist.check(names)
+    return {"default": pe_watchlist.tickers(), "tickers": names}
 
 
 def etf_doc(out_dir: Path | None = None) -> dict | None:

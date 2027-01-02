@@ -66,6 +66,14 @@ def personal(add: str = "", remove: str = "") -> list[str]:
     return [t for t in default if t not in gone or t in added] + [t for t in added if t not in default]
 
 
+def fitted(add: str = "", remove: str = "") -> list[str]:
+    """看表用：超过上限不报错，从默认名单的末尾去掉，自己加的留着。默认名单以后变长，
+    不能让存过增删的浏览器打不开页面、也不能悄悄丢掉自己加的票。"""
+    names, default = personal(add, remove), set(tickers())
+    own = [t for t in names if t not in default][:MAX_TICKERS]
+    return [t for t in names if t in default][:MAX_TICKERS - len(own)] + own
+
+
 def check(names: list[str]) -> list[str]:
     if not names:
         raise edgar.EdgarError(400, "名单不能是空的")

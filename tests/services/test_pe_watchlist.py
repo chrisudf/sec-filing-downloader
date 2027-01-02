@@ -62,7 +62,18 @@ def test_too_many_is_refused_but_the_table_still_opens(files, monkeypatch):
     asked = []
     monkeypatch.setattr(pe_ondemand, "request", asked.append)
     assert c.get("/api/pe_rank", params={"add": ",".join(names)}).status_code == 200
-    assert len(asked[0]) == wl.MAX_TICKERS - 1
+    assert asked[0] == names[:wl.MAX_TICKERS]                    # 自己加的优先，默认的让位
+
+
+def test_a_longer_default_never_pushes_out_my_own_tickers(files):
+    files.mkdir()
+    default = [f"{a}{b}" for a in "ABCDEFGHI" for b in "ABCDEFGHI"]                  # 81 只
+    wl.LIVE.write_text("\n".join(default), encoding="utf-8")
+    assert wl.fitted("PLTR") == default[:wl.MAX_TICKERS - 1] + ["PLTR"]
+    c = TestClient(app)
+    assert c.get(URL).json()["default"] == default                                    # 编辑框打得开
+    assert c.get(URL, params={"add": "PLTR"}).status_code == 400                     # 存的时候说清楚
+    assert c.get(URL, params={"add": "PLTR", "remove": "AA,AB"}).status_code == 200
 
 
 def _table(files, name, asof, rows, notes=()):
