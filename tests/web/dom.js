@@ -63,7 +63,7 @@ function open(file, fetch, extra = {}) {
     location: { search: "", hash: "" }, history: { replaceState() {} },
     getComputedStyle: () => ({ getPropertyValue: (n) => n }), requestAnimationFrame: (f) => f(),
     navigator: { clipboard: { writeText: async (t) => { clip.push(t); } } },
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     Option: function (text, value) { return Object.assign(new Node_("option"), { text, value }); },
     echarts: { connect() {}, init: (el) => {
       const c = { setOption(o) { c.opt = o; charts[el.id] = c; }, resize() {}, dispose() { delete charts[el.id]; }, off() {}, on() {} };

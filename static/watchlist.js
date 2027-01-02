@@ -364,7 +364,7 @@ function render() {
   const wait = data.computing || [], miss = data.missing || [];
   $("pending").textContent = [
     wait.length ? `正在算：${wait.join("、")}（每只约 10 秒，算好自动出现）` : "",
-    miss.length ? `还没算出来：${miss.join("、")}（可以点「刷新」重跑整表）` : ""].filter(Boolean).join("；");
+    miss.length ? `还没算出来：${miss.join("、")}（过一会儿重新打开页面再试；一直没有，先核对代码）` : ""].filter(Boolean).join("；");
   $("notes").replaceChildren(...data.notes.map((n) => el("li", { text: n })));
 
   const gen = new Date(data.generated_at);
@@ -383,12 +383,38 @@ function render() {
   $("banner").style.display = warns.length ? "" : "none";
 }
 
+// ---- 自己的名单 ----
+// 默认名单在服务器上；这里只记自己加了、删了哪些，默认名单以后改了也跟得上。
+const LIST_KEY = "wl.list";
+const codesOf = (v) => Array.isArray(v) ? v.filter((t) => /^[A-Z.-]{1,10}$/.test(t)) : [];
+function readOwn() {
+  try {
+    const o = JSON.parse(localStorage.getItem(LIST_KEY)) || {};
+    return { add: codesOf(o.add), remove: codesOf(o.remove) };
+  } catch { return { add: [], remove: [] }; }      // 隐私模式，或存的东西坏了
+}
+let own = readOwn();
+// 存不进去（隐私模式）返回 false：这次打开期间照样用，关掉就没了
+function keepOwn(next) {
+  own = next;
+  try {
+    if (own.add.length || own.remove.length) localStorage.setItem(LIST_KEY, JSON.stringify(own));
+    else localStorage.removeItem(LIST_KEY);
+    return true;
+  } catch { return false; }
+}
+function ownQuery({ add, remove }) {
+  const q = [["add", add], ["remove", remove]].filter(([, v]) => v.length)
+    .map(([k, v]) => `${k}=${encodeURIComponent(v.join(","))}`);
+  return q.length ? "?" + q.join("&") : "";
+}
+
 // ---- 数据 ----
 let recheck = null, loads = 0;
 async function load() {
   clearTimeout(recheck);
   const mine = ++loads;                    // 又发了一次更新的：这次的回应作废，不能把刚改的名单盖回去
-  const r = await fetch("/api/pe_rank");
+  const r = await fetch("/api/pe_rank" + ownQuery(own));
   if (mine !== loads) return;
   if (r.status === 404) {
     $("main").style.display = "none";
@@ -459,7 +485,7 @@ async function refresh() {
 }
 
 // ---- 编辑名单 ----
-let saved = [], draft = [];
+let saved = [], draft = [], base = [];       // 存着的、正在改的、服务器默认的
 
 function setEditStatus(msg, kind = "") {
   $("editStatus").textContent = msg;
@@ -475,6 +501,7 @@ function renderChips() {
   const gone = saved.filter((t) => !draft.includes(t)), added = draft.filter((t) => !saved.includes(t));
   setEditStatus([gone.length ? `删掉 ${gone.join("、")}` : "", added.length ? `新加 ${added.join("、")}` : ""]
     .filter(Boolean).join("；") + (gone.length || added.length ? "（还没保存）" : ""));
+  $("resetEdit").disabled = draft.join() === base.join();
 }
 
 function addTyped() {
@@ -484,11 +511,11 @@ function addTyped() {
   renderChips();
 }
 
-async function watchlistApi(opts) {
-  const r = await fetch("/api/pe_rank/watchlist", opts);
+async function watchlistApi(mine) {
+  const r = await fetch("/api/pe_rank/watchlist" + ownQuery(mine));
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(typeof d.detail === "string" ? d.detail : `HTTP ${r.status}`);
-  return d.tickers;
+  return d;
 }
 
 function closeEditor() { $("editor").style.display = "none"; }
@@ -496,7 +523,9 @@ function closeEditor() { $("editor").style.display = "none"; }
 async function openEditor() {
   if ($("editor").style.display !== "none") return closeEditor();
   try {
-    saved = await watchlistApi();
+    const d = await watchlistApi({ add: [], remove: [] });
+    base = d.default;
+    saved = [...base.filter((t) => !own.remove.includes(t)), ...own.add.filter((t) => !base.includes(t))];
   } catch (e) {
     setStatus(`读不到名单：${e.message}`, "err");
     return;
@@ -510,10 +539,13 @@ async function saveEditor() {
   addTyped();                              // 输入框里打了、没点「添加」的也算
   $("saveEdit").disabled = true;
   try {
-    saved = await watchlistApi({ method: "PUT", headers: { "Content-Type": "application/json" },
-                                 body: JSON.stringify({ tickers: draft }) });
+    if (!draft.length) throw new Error("名单不能是空的");
+    const next = { add: draft.filter((t) => !base.includes(t)), remove: base.filter((t) => !draft.includes(t)) };
+    await watchlistApi(next);              // 服务器只检查代码和只数，不存
+    const kept = keepOwn(next);
     closeEditor();
-    setStatus("名单已保存", "ok");
+    if (!kept) setStatus("浏览器不让保存：名单只在这次打开期间有效", "err");
+    else setStatus(ownQuery(own) ? "名单已存在这台设备的浏览器里" : "现在是默认名单", "ok");
     await load().catch((e) => setStatus(e.message, "err"));
   } catch (e) {
     setEditStatus(`没保存：${e.message}`, "err");
@@ -523,6 +555,7 @@ async function saveEditor() {
 }
 
 $("edit").addEventListener("click", openEditor);
+$("resetEdit").addEventListener("click", () => { draft = [...base]; renderChips(); });
 $("cancelEdit").addEventListener("click", closeEditor);
 $("saveEdit").addEventListener("click", saveEditor);
 $("addForm").addEventListener("submit", (e) => { e.preventDefault(); addTyped(); });

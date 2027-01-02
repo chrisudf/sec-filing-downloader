@@ -55,7 +55,7 @@
     font-size: 14px; padding: 8px 16px; cursor: pointer;
   }
   button.ghost:hover { border-color: var(--accent); }
-  button.ghost:disabled { opacity: .5; cursor: wait; }
+  button.ghost:disabled { opacity: .5; cursor: default; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
   .chip { display: inline-flex; align-items: center; background: var(--card2); border: 1px solid var(--border);
           border-radius: 8px; padding-left: 10px; font-size: 13px; font-weight: 600; }
@@ -149,12 +149,13 @@
   <div id="banner" class="banner" style="display:none"></div>
   <div class="card" id="editor" style="display:none">
     <h2>编辑名单</h2>
-    <div class="sub">只管这个页面，不影响扫描器和手机 app。保存后删掉的马上消失；新加的在后台算，每只约 10 秒。</div>
+    <div class="sub">这份名单只存在这台设备的浏览器里，别人看不到，换设备或清除浏览器数据后回到默认名单。新加的票在后台算，每只约 10 秒。</div>
     <div class="chips" id="chips"></div>
     <form class="editrow" id="addForm">
       <input id="addInput" placeholder="加股票代码，可一次多个" autocomplete="off" autocapitalize="characters" spellcheck="false">
       <button class="ghost" type="submit">添加</button>
       <span class="spacer"></span>
+      <button class="ghost" type="button" id="resetEdit">恢复默认</button>
       <button class="ghost" type="button" id="cancelEdit">取消</button>
       <button class="go" type="button" id="saveEdit">保存</button>
     </form>

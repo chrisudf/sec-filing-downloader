@@ -195,31 +195,61 @@ def test_refresh_interrupted_by_a_restart_says_so():
     assert "刷新被中断" in r["text"] and r["off"] is False
 
 
-def test_editing_the_watchlist_saves_the_whole_list():
-    r = run("""
-      const sent = []; let bad = true;
-      const h = open("watchlist.js", async (u, o = {}) => {
-        if (!u.endsWith("/watchlist")) return u === "/api/pe_rank" ? reply({}, 404) : reply({ status: "idle" });
-        if (o.method !== "PUT") return reply({ tickers: ["NVDA", "MSTR", "COIN"] });
-        sent.push(JSON.parse(o.body).tickers);
-        if (bad) { bad = false; return reply({ detail: "股票代码格式不对" }, 400); }
-        return reply({ tickers: sent.at(-1) });
-      });
+LIST_PAGE = """
+      const box = { ...(typeof stored === "undefined" ? {} : stored) }, urls = [];
+      const localStorage = { getItem: (k) => box[k] ?? null, setItem: (k, v) => { box[k] = v; }, removeItem: (k) => { delete box[k]; } };
+      let bad = typeof refuse !== "undefined";
+      const h = open("watchlist.js", async (u) => {
+        urls.push(decodeURIComponent(u));
+        if (u.startsWith("/api/pe_rank/watchlist")) {
+          if (u.includes("?") && bad) { bad = false; return reply({ detail: "股票代码格式不对" }, 400); }
+          return reply({ default: ["NVDA", "MSTR", "COIN"], tickers: [] });
+        }
+        return u.startsWith("/api/pe_rank/status") ? reply({ status: "idle" }) : reply({}, 404);
+      }, { localStorage });
+      const chips = () => h.get("chips").children.map((c) => c.children[0].text);
+      const chip = (t) => h.get("chips").children.find((c) => c.textContent.startsWith(t));
       h.get("editor").style.display = "none";
       await h.get("edit").fire("click");
-      const chip = (t) => h.get("chips").children.find((c) => c.textContent.startsWith(t));
+"""
+
+
+def test_editing_the_watchlist_stays_in_this_browser():
+    r = run(LIST_PAGE + """
       await chip("MSTR").children.at(-1).fire("click");
       await chip("COIN").children.at(-1).fire("click");
       const pending = h.get("editStatus").textContent;
       h.get("addInput").value = "pltr, brk.b nvda";              // 没点「添加」直接保存
       await h.get("saveEdit").fire("click");
-      const failed = [h.get("editor").style.display, h.get("editStatus").textContent];
+      const failed = [h.get("editor").style.display, h.get("editStatus").textContent, box["wl.list"] ?? null];
       await h.get("saveEdit").fire("click");
-      out({ sent, pending, failed, closed: h.get("editor").style.display });""")
+      out({ pending, failed, closed: h.get("editor").style.display, kept: JSON.parse(box["wl.list"]), last: urls.at(-1) });""",
+            refuse=True)
     assert r["pending"] == "删掉 MSTR、COIN（还没保存）"
-    assert r["sent"] == [["NVDA", "PLTR", "BRK-B"]] * 2
-    assert r["failed"] == ["", "没保存：股票代码格式不对"]        # 没存上：编辑框留着，改的不丢
-    assert r["closed"] == "none"
+    assert r["failed"] == ["", "没保存：股票代码格式不对", None]        # 没存上：编辑框留着，改的不丢
+    assert r["closed"] == "none" and r["kept"] == {"add": ["PLTR", "BRK-B"], "remove": ["MSTR", "COIN"]}
+    assert r["last"] == "/api/pe_rank?add=PLTR,BRK-B&remove=MSTR,COIN"
+
+
+def test_going_back_to_the_default_list():
+    r = run(LIST_PAGE + """
+      const before = chips(), off = h.get("resetEdit").disabled;
+      await h.get("resetEdit").fire("click");
+      const after = chips(), offNow = h.get("resetEdit").disabled;
+      await h.get("saveEdit").fire("click");
+      out({ first: urls[0], before, off, after, offNow, left: Object.keys(box), said: h.get("status").textContent, last: urls.at(-1) });""",
+            stored={"wl.list": '{"add":["PLTR","<x>"],"remove":["COIN"]}'})
+    assert r["first"] == "/api/pe_rank?add=PLTR&remove=COIN"             # 存坏的那个不发
+    assert r["before"] == ["NVDA", "MSTR", "PLTR"] and r["off"] is False
+    assert r["after"] == ["NVDA", "MSTR", "COIN"] and r["offNow"] is True
+    assert r["said"] == "现在是默认名单"
+    assert r["left"] == [] and r["last"] == "/api/pe_rank"
+
+
+@pytest.mark.parametrize("junk", ["{", "null", "[]", '{"add":"X"}'])
+def test_a_broken_saved_list_falls_back_to_the_default(junk):
+    r = run(LIST_PAGE + "out({ first: urls[0], list: chips() });", stored={"wl.list": junk})
+    assert r == {"first": "/api/pe_rank", "list": ["NVDA", "MSTR", "COIN"]}
 
 
 def test_new_tickers_show_up_by_themselves():
