@@ -89,7 +89,7 @@ scanner 每次扫描发完邮件后来取手机用户们加的、默认名单以
 | 不含 | `watchlist.toml` 里已有的票 |
 | 上限 | `SCAN_TICKERS_MAX = 200`（`app/mobile/routes/data.py`），必须和 scanner `extras.py` 的 `MAX_EXTRA` 一致 |
 
-scanner 那边取不到名单时沿用上一份的 `extra_results`；细节见 scanner README「手机 app 用户自己加的票」。
+scanner 那边取不到名单时沿用上一份的 `extra_results`；细节见 scanner 的 docs/manual.zh-CN.md「手机 app 用户自己加的票」。
 
 ## 4. ibkr-portfolio 的持仓快照 `U*.json`（sec 只读）
 
@@ -143,7 +143,7 @@ SPY/QQQ 的合成比主表旧时，读的时候也会补上这两个键）。
 另一份整表（或线上的一份估值报告）正在跑时它等前一份跑完（最多 60 分钟，等不到退出码非 0）；带 `--no-wait`（网页的刷新按钮）当场退出。
 `--ondemand` 和 `--tickers` 不等。
 
-定时任务的命令写在 README「部署到 droplet」一节。改上面的文件名或命令时，droplet 上的 crontab 要一起改。
+定时任务的命令写在 [手册](manual.zh-CN.md)「部署到 droplet」一节。改上面的文件名或命令时，droplet 上的 crontab 要一起改。
 
 ## 6. 拷贝到 scanner 的代码
 

@@ -1,5 +1,5 @@
 # droplet 部署：挂到 ibkr-portfolio 那套 Caddy 后面（同一个 docker 网络，Caddy 按服务名反代）。
-# 用法与坑见 README「部署到 droplet」。
+# 用法与坑见 docs/manual.zh-CN.md「部署到 droplet」。
 #
 # 两处必须和 ibkr-portfolio 区分开，否则会互相踩：
 #   - name: 那边的 compose 目录也叫 deploy/，默认项目名同为 "deploy"，
@@ -16,9 +16,9 @@ services:
       - .env                       # SEC_EMAIL=...（gitignore，不进镜像）
                                    # 财报速看的模型 key 也放这里：ANTHROPIC_API_KEY / OPENAI_API_KEY /
                                    # LLM_API_KEY（docs/mobile-api.md「财报速看 · 用哪家模型」）；
-                                   # 定时任务的心跳地址 *_HEARTBEAT_URL（README「定时任务失败要有人知道」）
+                                   # 定时任务的心跳地址 *_HEARTBEAT_URL（docs/manual.zh-CN.md「定时任务失败要有人知道」）
     environment:
-      # 估值报告：使用者在网页上填自己的 API key，不用这里的（README「线上的估值报告」）
+      # 估值报告：使用者在网页上填自己的 API key，不用这里的（docs/manual.zh-CN.md「线上的估值报告」）
       SEC_VALUATION_ONLINE: "1"
       SEC_DISABLE_VALUATION: ${SEC_DISABLE_VALUATION:-0}   # .env 里写 1 就整个关掉
       SEC_MAX_FILES: "10"          # zip 在内存里打，1GB 机器扛不住 60 份
