@@ -835,6 +835,7 @@ def dcf(rev0, g0, gN, margins, wacc, tg, net_cash, shares, years=10):
     tv_pv = tv / (1 + wacc) ** years
     equity = pv + tv_pv + net_cash
     diag = dict(yrN_rev_multiple=round(rev / rev0, 2) if rev0 else None,
+                yrN_rev_multiple_exact=rev / rev0 if rev0 else None,      # 卡线判断用，不取整
                 tv_pv_share=round(tv_pv / (pv + tv_pv), 4) if pv + tv_pv > 0 else None,
                 pv_explicit=round(pv), tv_pv=round(tv_pv))
     return equity / shares, equity, diag
@@ -1436,7 +1437,7 @@ def growth_base_rate_warnings(scen_name, rev0, mult, years=10):
 
     8 倍那条线不看规模：NVDA 从 $362B 起步、十年 5.6 倍（年均 19%）一声不吭地进了「合理」情景，
     而历史上 $50B 以上起步做到 15% 的只有亚马逊、Alphabet、苹果。用户指出后才发现（2027-01-02）。"""
-    if not mult or mult <= 0 or mult > 8:      # >8 倍已经有红旗，不重复
+    if not mult or mult <= 0 or round(mult, 2) > 8:      # >8 倍已经有红旗（按两位小数判），不重复
         return []
     limit = next((lim.get(scen_name) for floor, lim in GROWTH_BASE_RATES if rev0 >= floor), None)
     cagr = mult ** (1 / years) - 1
@@ -2054,7 +2055,7 @@ for name, s in cfg["scenarios"].items():
     # DCF 三道巡航护栏抽成 dcf_diag_warnings（0009）：TV 占比对 pre-FCF 发行人
     # 降级 yellow、pv_explicit<=0 的 None 逃逸补检、OCF 兜底措辞如实反映闸门
     warnings = dcf_diag_warnings(ddiag, dcf_eq, fcf_base, rev0, _cfo_base, _fcf_floor)
-    warnings += growth_base_rate_warnings(name, rev0, ddiag["yrN_rev_multiple"])
+    warnings += growth_base_rate_warnings(name, rev0, ddiag.pop("yrN_rev_multiple_exact"))
     if cfg["adj_ni"] > 0:
         p_ni = blend * cfg["shares"] / cfg["adj_ni"]
         ddiag["blend_p_adjni"] = round(p_ni, 1)

@@ -2229,6 +2229,7 @@ def test_dual_basis_warning_silent_without_both_sides():
     ("base", 10_000, 4.2, True), ("base", 9_999, 4.2, False), ("base", 9_999, 6.5, True),
     ("bull", 5_000, 7.9, False), ("base", 1_999, 7.9, False),
     ("base", 361_807, 9.0, False),      # >8 倍由原来那条报，不重复
+    ("base", 10_000, 1.149999 ** 10, False), ("bull", 10_000, 1.20001 ** 10, True),   # 取两位小数会判反
     ("bear", 361_807, 7.0, False), ("base", 361_807, None, False),
 ])
 def test_growth_limit_depends_on_company_size(scen, rev0, mult, red):

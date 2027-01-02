@@ -719,7 +719,7 @@ if d.get("implied_return"):
     put(ws, "A1", f"{T}：现价买入，长期平均每年赚多少", TITLE, border=False)
     _b = _rows["base"]["cells"]["base"]
     if "base" in _nm:
-        put(ws, "A2", "⚠ 自由现金流太低或为负，下面的回报全靠利润率假设，不要拿来做判断", WARN, border=False)
+        put(ws, "A2", f"⚠ 下面的回报不要拿来做判断：{_nm['base'] or '自由现金流折现这条腿不成立'}", WARN, border=False)
     elif _b["state"] is None:
         put(ws, "A2", f'=IF(ISNUMBER($E$9),"按 ${d["meta"]["price"]:,.2f} 买入，合理情景下平均每年约赚 "&TEXT($E$9,"0.0%")'
                       '&"；你要求 "&TEXT($B$4,"0.0%")&"，"&$F$9,"改价后需重跑")', H2, border=False)

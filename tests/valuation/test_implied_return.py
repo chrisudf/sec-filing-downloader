@@ -104,7 +104,8 @@ def test_page_warns_when_the_dcf_leg_has_no_cash_flow_behind_it(tmp_path):
     out = _run_engine(tmp_path, _std_cfg(), f)
     assert "dcf" not in out["scenarios"]["base"]["blend_methods"]
     ws = workbook(tmp_path)["现价回报"]
-    assert "不要拿来做判断" in ws["A2"].value and ws["F9"].value == ws["C14"].value == "没有依据"
+    assert "不要拿来做判断" in ws["A2"].value and out["implied_return"]["dcf_nm"]["base"] in ws["A2"].value
+    assert ws["F9"].value == ws["C14"].value == "没有依据"
 
 
 @pytest.mark.parametrize("need, bound, ours, word", [
