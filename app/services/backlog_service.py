@@ -55,7 +55,10 @@ def liability_total(rows: list[dict]) -> float | None:
 
 
 def fill(facts: dict, contract: dict) -> dict:
-    """补出来的数并进 facts 的副本；companyfacts 已有的期一律不动。纯函数。"""
+    """补出来的数并进 facts 的副本；companyfacts 已有的期一律不动。纯函数。
+
+    申报原文是申报币种，facts 里的已折成美元（build_facts），补进去之前同样要折。"""
+    fx = facts.get("fx_to_usd") or 1
     rpo = dict(facts.get("rpo_instant") or {})
     known = [date.fromisoformat(e) for e in rpo]
     liab = dict(facts.get("contract_liab_total_instant") or {})
@@ -64,10 +67,10 @@ def fill(facts: dict, contract: dict) -> dict:
         if v is None and any(abs((date.fromisoformat(end) - k).days) <= SCOPE_NEAR_DAYS for k in known):
             v = rpo_single_scope(rows)
         if v is not None:
-            rpo.setdefault(end, v)
+            rpo.setdefault(end, v * fx)
         v = liability_total(rows)
         if v is not None:
-            liab.setdefault(end, v)
+            liab.setdefault(end, v * fx)
     return {**facts, "rpo_instant": rpo, "contract_liab_total_instant": liab}
 
 

@@ -503,7 +503,7 @@ def _backlog_incomplete(facts: dict, ends: list[str]) -> bool:
     if facts.get("bank_format") or (facts.get("taxonomy") or "us-gaap") != "us-gaap":
         return False
     rpo = _nearest_instant(facts.get("rpo_instant") or {}, ends)
-    return None in rpo or _contract_liability(facts, ends)[1][-1] is None
+    return None in rpo or None in _contract_liability(facts, ends)[1]
 
 
 def _backlog(facts: dict, freq: str, ends: list[str], revenue: list,

@@ -3,6 +3,7 @@
 import asyncio
 
 from app.services import backlog_service as bs
+from app.services import financials_service as fs
 from valuation import fetch_segments as seg
 
 S = seg.RPO_START
@@ -95,3 +96,18 @@ def test_endpoint_fills_stopped_total(monkeypatch):
 
 def test_endpoint_skips_filings_when_complete(monkeypatch):
     assert _call(monkeypatch, {}, incomplete=False) == "原样"
+
+
+def test_fill_converts_to_usd():
+    out = bs.fill({"fx_to_usd": 0.5}, {"2026-09-30": [_r(8.0, {S: "x"}, 60)]})
+    assert out["rpo_instant"] == {"2026-09-30": 4.0}
+
+
+def test_incomplete_when_any_liability_period_missing():
+    ends = ["2026-03-31", "2026-06-30", "2026-09-30"]
+    full = {e: 9.0 for e in ends}
+    check = fs._backlog_incomplete
+    assert not check({"rpo_instant": full, "contract_liab_total_instant": full}, ends)
+    gap = {e: 9.0 for e in ends[1:]}                                   # 最新一期有、早的缺
+    assert check({"rpo_instant": full, "contract_liab_total_instant": gap}, ends)
+    assert not check({"bank_format": True}, ends)
