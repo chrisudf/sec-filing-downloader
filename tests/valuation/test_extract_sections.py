@@ -25,7 +25,8 @@ _NEEDED = {"KEYWORDS", "KEYWORDS_RISK", "KEYWORDS_SUBSEQ", "CTX_BEFORE", "CTX_AF
            "_OTHER_INFO_END", "_OTHER_INFO_SPAN", "_INSIDER_PLAN", "_INSIDER_PLAN_LOOSE",
            "_DEAL", "SEGMENT_MAX", "SEGMENT_TABLES", "_SEG_PROFIT", "_SEG_NOT_PROFIT",
            "LEASE_HITS", "_LEASE_FUTURE", "_LEASE_AMOUNT", "FRESH_MIN", "_SUBSEQ_DATED",
-           "INCOME_HITS", "_REV_ROW", "_AMOUNT", "_CUMULATIVE"}
+           "INCOME_HITS", "_REV_ROW", "_AMOUNT", "_CUMULATIVE", "HOLDING_MAX", "HOLDING_SENT",
+           "_HOLD_INVEST", "_HOLD_KIND", "_HOLD_AMOUNT", "_HOLD_LISTED", "_HOLD_NOT"}
 _SEGS = []
 for _n in _TREE.body:
     if isinstance(_n, ast.Assign) and any(
@@ -36,7 +37,8 @@ for _n in _TREE.body:
         _SEGS.append(ast.get_source_segment(_SRC, _n))
     elif isinstance(_n, ast.FunctionDef) and _n.name in (
             "collect_hits", "html_to_text", "other_information", "_is_insider_plan",
-            "segment_tables", "future_leases", "_find", "_fresh", "income_rows"):
+            "segment_tables", "future_leases", "_find", "_fresh", "income_rows",
+            "holding_notes", "newest_periodic"):
         _SEGS.append(ast.get_source_segment(_SRC, _n))
 _NS = {"re": re, "BeautifulSoup": BeautifulSoup}
 exec("\n".join(_SEGS), _NS)
@@ -477,3 +479,72 @@ def test_partly_covered_hit_continues_where_the_last_one_stopped():
 def test_real_distance_keeps_both():
     text = "effective tax rate " + "m" * 3000 + " repurchase " + "n" * 3000
     assert len([h for h in collect_hits(text, 22_500)[0] if h["channel"] == "fact"]) == 2
+
+
+# ---- holding 通道（2026-12-31）：战略持股的附注原句 ----
+holding_notes, newest_periodic = _NS["holding_notes"], _NS["newest_periodic"]
+# TSLA 10-Q 2026-09-30 原文（Note 2 脚注、Note 13）
+TSLA_NOTES = (
+    "Commercial paper 6,623 — 6,623 — 5,617 — 5,617 — SpaceX equity investment (1) 2,865 2,865. "
+    "During the third quarter of 2026, regulatory restrictions on the shares expired, resulting in the "
+    "release of the previously applied discount for lack of marketability and the transfer of the "
+    "investment from Level 2 to Level 1 within the fair value hierarchy. Additionally, the shares remain "
+    "subject to customary sales restrictions in connection with the SpaceX initial public offering that "
+    "expire in December 2026. Upon receiving the applicable regulatory approvals, the Company invested "
+    "$ 2.00 billion in SpaceX common stock (formerly a preferred share investment in xAI) representing an "
+    "ownership interest of less than 1 % in March 2026. We ended the quarter with $ 45.4 billion of cash. ")
+
+
+def test_holding_notes_say_what_the_stake_was_and_that_it_is_listed():
+    got = holding_notes(TSLA_NOTES)
+    assert "formerly a preferred share investment in xAI" in got
+    assert "SpaceX initial public offering" in got and "Level 2 to Level 1" in got
+    assert "45.4 billion" not in got and "Commercial paper" not in got
+
+
+@pytest.mark.parametrize("text", [
+    # 别人投自己、自己的股票、现金流变动、债券、讲自己 IPO 但没有持股
+    "On March 2, 2026, NVIDIA made a $2 billion investment in the Company, through the purchase of common stock.",
+    "In 2026 we invested in growth and completed a $ 3.0 billion repurchase of our common stock.",
+    "Cash used increased by $ 825 million due to purchases of investments in equity securities this year.",
+    "As of June 30, 2026, we had $472.0 million of investments in AFS debt securities and preferred stock pledged.",
+    "The shares sold in the initial public offering began trading on the New York Stock Exchange in June.",
+])
+def test_holding_notes_leave_out_what_is_not_a_stake(text):
+    assert holding_notes(text) == ""
+
+
+def test_adding_to_a_stake_is_not_a_cash_flow_explanation():
+    text = "In Q3 2026, we increased our equity investment in OpenAI by $ 5.0 billion through preferred stock."
+    assert holding_notes(text) == text
+
+
+def test_holding_notes_keep_the_purchases_when_space_runs_out():
+    filler = " ".join(f"The carrying value of equity investments in group {i} was $ {i}.5 billion as of "
+                      f"September 30, 2026 {'and so on ' * 20}." for i in range(1, 30))
+    got = holding_notes(filler + " In Q3 2026, we invested the remaining $ 21.3 billion in Series C Preferred Stock.")
+    assert "21.3 billion" in got and len(got) <= _NS["HOLDING_MAX"] + 3 * 30
+
+
+def test_newest_periodic_ignores_releases_and_older_reports():
+    names = ["TSLA_10-K_2025-12-31.htm", "TSLA_10-Q_2026-09-30.htm", "TSLA_8-K_2027-01-27_ex_a.htm"]
+    assert newest_periodic(names) == "TSLA_10-Q_2026-09-30.htm"
+    assert newest_periodic(["TSM_6-K_2026-09-30.htm"]) is None
+
+
+def test_only_the_newest_report_contributes_holding_notes(tmp_path):
+    """旧 10-K 里「签约投资 xAI」不能再作为一条持股说明送进去：那笔已经换成 SpaceX。"""
+    import json
+    import subprocess
+    import sys
+    old = "In January 2026, the Company agreed to invest approximately $ 2 billion to acquire Series E Preferred Stock of xAI."
+    (tmp_path / "T_10-K_2025-12-31.htm").write_text(f"<p>{old}</p>", encoding="utf-8")
+    (tmp_path / "T_10-Q_2026-09-30.htm").write_text(f"<p>{TSLA_NOTES}</p>", encoding="utf-8")
+    out = tmp_path / "s.json"
+    script = Path(__file__).resolve().parents[2] / "valuation" / "extract_sections.py"
+    r = subprocess.run([sys.executable, str(script), str(out), str(tmp_path / "T_10-K_2025-12-31.htm"),
+                        str(tmp_path / "T_10-Q_2026-09-30.htm")], capture_output=True)
+    assert r.returncode == 0, r.stderr
+    got = {k: [h for h in v if h["channel"] == "holding"]
+           for k, v in json.loads(out.read_text(encoding="utf-8")).items()}
+    assert got["T_10-K_2025-12-31.htm"] == [] and "SpaceX" in got["T_10-Q_2026-09-30.htm"][0]["text"]

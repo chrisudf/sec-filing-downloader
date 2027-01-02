@@ -201,7 +201,8 @@ def test_price_alert_fires_once_then_waits_for_rearm(user):
     q.prices["NVDA"] = 150.0                                   # 到了设的价（含等于）
     assert _tick(q, expo) == 1
     (msg,) = expo.sent
-    assert msg["to"] == TOKEN_A and msg["title"] == "NVDA" and msg["data"] == {"url": "/ticker/NVDA"}
+    assert msg["to"] == TOKEN_A and msg["title"] == "NVDA"
+    assert msg["data"] == {"url": "/ticker/NVDA", "focus": "alerts"}
     assert msg["body"] == "盘中涨到 150.00，到了你设的 150.00" and msg["priority"] == "high"
     by = {a["kind"]: a for a in client.get("/api/m/me/alerts", headers=h).json()["alerts"]}
     assert by["above"]["triggered_at"] == OPEN.timestamp() and by["below"]["triggered_at"] is None
@@ -452,7 +453,8 @@ def test_zone_live_reports_entering_and_breaking_once_a_day(live):
     assert _tick(q, expo) == 0 and sorted(q.asked[0]) == ["AAA", "BBB"]     # 第一次看到：只记位置
     q.prices["AAA"] = 99.5
     assert _tick(q, expo) == 1
-    assert expo.sent[-1]["title"] == "AAA" and expo.sent[-1]["data"] == {"url": "/ticker/AAA"}
+    assert expo.sent[-1]["title"] == "AAA"
+    assert expo.sent[-1]["data"] == {"url": "/ticker/AAA", "focus": "zone"}
     assert expo.sent[-1]["body"] == "盘中进入价值区：现价 99.50，区间 90–100"
     q.prices["AAA"] = 101                                          # 在上沿来回穿：当天不再响
     assert _tick(q, expo) == 0
@@ -517,7 +519,7 @@ def test_zone_live_and_price_alert_on_one_ticker_share_a_notification(live):
     q.prices["AAA"] = 99.5
     assert _tick(q, expo) == 1
     (msg,) = expo.sent
-    assert msg["title"] == "AAA" and msg["data"] == {"url": "/ticker/AAA"}
+    assert msg["title"] == "AAA" and msg["data"] == {"url": "/ticker/AAA", "focus": "zone"}
     assert msg["body"].splitlines() == ["盘中跌到 99.50，到了你设的 99.80",
                                         "盘中进入价值区：现价 99.50，区间 90–100"]
 
@@ -638,3 +640,18 @@ def test_reopening_zone_live_starts_from_now(live):
     client.put("/api/m/me/notify", json={"zone_live": True}, headers=h)     # 本来就开着：不重记
     q.prices["AAA"] = 85
     assert _tick(q, expo) == 1
+
+
+def test_old_outbox_rows_without_focus_still_go_out(tmp_path):
+    """升级那一刻还没发出去的几条没有 focus：照常发，点开停在页面顶部。"""
+    import sqlite3
+    db = tmp_path / "m.db"
+    with store.connect(db) as con:
+        con.execute("INSERT INTO users (name, created) VALUES ('a', 0)")
+    old = sqlite3.connect(db)
+    old.execute("ALTER TABLE alert_outbox DROP COLUMN focus")
+    old.execute("INSERT INTO alert_outbox (user_id, ticker, text, created) VALUES (1, 'AAA', 'x', 1)")
+    old.commit()
+    old.close()
+    (rows,) = store.get_outbox(path=db).values()
+    assert alerts.digest(rows)["data"] == {"url": "/ticker/AAA"}

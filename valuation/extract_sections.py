@@ -204,6 +204,58 @@ def future_leases(text):
     return [s for _, _, s in out]
 
 
+# holding 通道（2026-12-31）：战略持股的附注说明。TSLA 2026-12-17 实跑：10-Q 写明 SpaceX 普通股就是
+# 原来的 xAI 优先股、已经 IPO，摘录里一句都没有，判断层把它写成私募、又把 xAI 当成另一笔待交割的投资。
+# 数值有程序按层级表纠正，文字没有。按句挑：说投资、带金额、且写明是哪类股权的；有这种句子时再收
+# 讲被投公司 IPO / 层级转移的脚注。只看最新一份定期报告——旧报告里的金额和状态会误导。不占 per_file。
+HOLDING_MAX, HOLDING_SENT = 2_500, 900
+_HOLD_INVEST = re.compile(r"\binvest(?:ed|ing|ments?)\b", re.I)
+_HOLD_KIND = re.compile(
+    r"common\s+stock|preferred\s+(?:stock|shares?)|convertible\s+(?:notes?|preferred|debt)|"
+    r"equity\s+(?:method|investments?|interest|stake|securities)|non-?marketable|minority|ownership\s+interest"
+    r"|(?-i:\binvestments?\s+in\s+[A-Z][A-Za-z]*[A-Z.][A-Za-z.]*)", re.I)     # investment in OpenAI / SpaceX
+_HOLD_AMOUNT = re.compile(r"\$\s*[\d,.]*\d\s*(?:billion|million)", re.I)
+_HOLD_LISTED = re.compile(
+    r"initial\s+public\s+offering|\bIPO\b|"
+    r"transfer(?:red)?\b.{0,80}\bLevel\s*(?:1|2|3|I{1,3})\b", re.I)
+# 自己的股票、别人投自己、损益和现金流的变动说明都不是「持有什么」
+_HOLD_NOT = re.compile(
+    r"repurchase|per\s+share|stock-based|compensation|dividend|\bour\s+(?:IPO|initial|common|preferred|Class)|"
+    r"invest(?:ed|ments?)\s+in\s+(?:the\s+Company|us)\b|"
+    r"(?:increased?(?!\s+(?:our|its)\s+(?:\w+\s+)?(?:investment|stake|ownership|interest))|decreased?|offset)\b.{0,80}\b(?:due|driven|by)\b|"
+    r"hypothetical|mostly\s+consisted|debt\s+securities\s+(?:by|and)\b|depositary|unrecognized\s+tax|"
+    r"Company(?:[’']s)?\s+Common\s+Stock|we\s+disposed", re.I)
+
+
+def holding_notes(text):
+    """战略持股的附注句子（按原文顺序拼起来），没有就返回空串。"""
+    sents = [s for s in re.split(r"(?<=[.;])\s+(?=[A-Z“\"(])", text)
+             if _SENT_MIN <= len(s) <= HOLDING_SENT and not _HOLD_NOT.search(s)
+             and len(re.findall(r"\d{1,3}(?:,\d{3})+", s)) <= 6]     # 数字太多的是压平的表格
+    # 先收写明投了什么、或上市/换股状态的，再收只有账面值的
+    ranked = [(0 if re.search(r"\binvested\b|\bformerly\b", s, re.I) else 1, i)
+              for i, s in enumerate(sents)
+              if _HOLD_INVEST.search(s) and _HOLD_KIND.search(s) and _HOLD_AMOUNT.search(s)]
+    if not ranked:
+        return ""
+    have = {i for _, i in ranked}
+    ranked += [(0, i) for i, s in enumerate(sents) if i not in have and _HOLD_LISTED.search(s)
+               and re.search(r"\b(?:shares|investments?)\b", s, re.I)]
+    kept, used = set(), 0
+    for _, i in sorted(ranked):
+        if sents[i] not in {sents[j] for j in kept} and used + len(sents[i]) <= HOLDING_MAX:
+            kept.add(i)
+            used += len(sents[i])
+    return " … ".join(sents[i] for i in sorted(kept))
+
+
+def newest_periodic(names):
+    """文件名里日期最新的那份 10-Q/10-K/20-F（6-K、8-K 不算）；没有返回 None。"""
+    dated = [(m.group(1), n) for n in names
+             if (m := re.search(r"_(?:10-[KQ]|20-F|40-F)(?:/A)?_(\d{4}-\d\d-\d\d)", n))]
+    return max(dated)[1] if dated else None
+
+
 # income 通道（2026-12-26）：外国公司的 6-K 多数不带 XBRL，TTM 要由模型按原文前滚，可按关键词截的摘录
 # 里往往一个营收数都没有（台积电 2026-11 的合并财报 13.5 万字，11 段全没有）。认「营收」后面紧跟一串
 # 金额的那一行，连表头一起取；不靠 <table>，ASML、特斯拉的报表是定位排版的文字，一张表都没有。
@@ -373,6 +425,12 @@ for path in files:
     total += file_total
     out[name] = hits
     texts[name] = text
+
+newest = newest_periodic(out)
+notes = holding_notes(texts[newest]) if newest else ""
+if notes:
+    out[newest].append({"keyword": "Strategic holdings notes", "channel": "holding", "text": notes})
+    total += len(notes)
 
 json.dump(out, open(args[0], "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 if text_out:

@@ -74,7 +74,7 @@ TARGET_AXES = {
 REQUEST_GAP = sec_rate.GAP
 MAX_FILINGS = 48            # 防误选超大范围
 MAX_INSTANCE_BYTES = 30_000_000
-PARSE_VER = 8               # 解析逻辑变更时递增，旧缓存自动失效
+PARSE_VER = 9               # 解析逻辑变更时递增，旧缓存自动失效
 # 集中度披露：带 1 的才是现行 us-gaap concept（无后缀版已弃用、返回零条）
 CONC_TAGS = {"ConcentrationRiskPercentage1", "ConcentrationRiskPercentage"}
 # 只为这批 concept 记 transform 丢弃数：计数要喂零期护栏与前端告警，
@@ -275,6 +275,51 @@ def _fact_items(root, dropped: dict | None = None, count_concepts=None):
             continue
 
 
+RPO_TAG = "RevenueRemainingPerformanceObligation"
+RPO_START = RPO_TAG + "ExpectedTimingOfSatisfactionStartDateAxis"
+CONTRACT_TAGS = {RPO_TAG: "rpo", "ContractWithCustomerLiability": "liab"}
+
+
+def _duration_months(text: str) -> int | None:
+    """XBRL 时长 -> 月数：P5Y -> 60，P6Y1M6D -> 73，P12M -> 12。"""
+    m = re.fullmatch(r"P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)D)?", (text or "").strip())
+    return int(m[1] or 0) * 12 + int(m[2] or 0) + int(m[3] or 0) // 30 if m and any(m.groups()) else None
+
+
+def _contract_facts(root) -> list[dict]:
+    """在手订单（RPO）和预收款的带维度时点事实；companyfacts 会剥掉它们。
+
+    months：同一个起始日下披露过的最长确认期。「未来 12 个月那一块」（PANW）和
+    「全部订单」（AMZN）标法一样，只差这个时长，认不认作总额由使用方判断。"""
+    ctx = {}
+    for c in root.iter(f"{{{XBRLI}}}context"):
+        inst = c.find(f"{{{XBRLI}}}period/{{{XBRLI}}}instant")
+        if inst is None:
+            continue
+        dims = {_local(m.get("dimension", "")): _local((m.text or "").strip())
+                for m in c.iter(f"{{{XBRLDI}}}explicitMember")}
+        for m in c.iter(f"{{{XBRLDI}}}typedMember"):
+            dims[_local(m.get("dimension", ""))] = _local("".join(m.itertext()).strip())
+        ctx[c.get("id")] = (_iso(inst.text or ""), dims)
+    months: dict = {}
+    for el in root.iter():
+        if not isinstance(el.tag, str) or not _local(el.tag).startswith(
+                RPO_TAG + "ExpectedTimingOfSatisfactionPeriod"):
+            continue
+        end, dims = ctx.get(el.get("contextRef"), (None, {}))
+        n = _duration_months(el.text)
+        if n is not None and set(dims) <= {RPO_START, "RangeAxis"}:
+            k = (end, dims.get(RPO_START))
+            months[k] = max(n, months.get(k, 0))
+    out = {}
+    for ln, cref, val in _fact_items(root):
+        if ln in CONTRACT_TAGS and cref in ctx and ctx[cref][1]:
+            end, dims = ctx[cref]
+            out[(ln, cref)] = {"kind": CONTRACT_TAGS[ln], "end": end, "value": val, "dims": dims,
+                               "months": months.get((end, dims.get(RPO_START)))}
+    return list(out.values())
+
+
 def _parse_instance(xml_bytes: bytes) -> dict:
     """单份 instance（普通 XBRL 或 iXBRL XHTML）-> {"periods":
     {(start,end): {"total": v|None, "axes": {axis_key: {member: value}}}},
@@ -418,6 +463,7 @@ def _parse_instance(xml_bytes: bytes) -> dict:
                               "days": c["days"], "value": val,
                               "dims": dict(c["dims"])})
     return {"periods": periods, "concentration": concentration,
+            "contract": _contract_facts(root),
             "dropped_transforms": dropped}
 
 
@@ -449,6 +495,7 @@ def _parse_filing_cached(client: httpx.Client, cik: int, acc: str) -> dict:
             raise SegmentsError("XBRL 文件不完整，读不了", retry=True) from e
         out = {"periods": {f"{s}|{e}": v for (s, e), v in parsed["periods"].items()},
                "concentration": parsed.get("concentration", []),
+               "contract": parsed.get("contract", []),
                "dropped_transforms": parsed.get("dropped_transforms") or {}}
     fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -651,7 +698,8 @@ def _conc_group(entry: dict):
     return (entry["start"], entry["end"], type_m, bench)
 
 
-def _collect_versions(client: httpx.Client, cik: int, picked: list[dict]):
+def _collect_versions(client: httpx.Client, cik: int, picked: list[dict],
+                      contract: dict | None = None):
     """逐申报收集：每期全部成员版本（比较期会被多份申报覆盖）、
     无维度总额（同样留全部版本）、集中度分组。
 
@@ -673,6 +721,10 @@ def _collect_versions(client: httpx.Client, cik: int, picked: list[dict]):
             continue
         for fmt, n in (parsed.get("dropped_transforms") or {}).items():
             dropped_fmt[fmt] = dropped_fmt.get(fmt, 0) + n
+        if contract is not None:    # 只收本期：比较期由它自己那份申报负责
+            rows = [x for x in parsed.get("contract", []) if x["end"] == row["report"]]
+            if rows:
+                contract[row["report"]] = rows
         for entry in parsed.get("concentration", []):
             k = _conc_group(entry)
             if k not in conc_cells or row["filed"] > conc_cells[k][0]:
@@ -916,8 +968,9 @@ def build_segments(ticker: str, email: str, cik: int | None = None,
                         key=lambda r: r["report"], reverse=True)[:MAX_FILINGS]
 
         _sweep_stale_cache()
+        contract: dict = {}
         versions, totals, conc_cells, skipped, dropped_fmt = _collect_versions(
-            client, cik, picked)
+            client, cik, picked, contract)
 
     if not versions and not totals and not conc_cells and (skipped or dropped_fmt):
         # 全军覆没时必须响亮携带真实原因：静默返回空结果会被服务端缓存
@@ -942,7 +995,7 @@ def build_segments(ticker: str, email: str, cik: int | None = None,
     axes, rules = _build_axes(cells, totals)
     _derive_q4(axes, versions, totals, aliases, rules)
     return {"ticker": ticker, "cik": cik, "axes": axes,
-            "concentration": _dedupe_concentration(conc_cells),
+            "concentration": _dedupe_concentration(conc_cells), "contract": contract,
             "skipped": skipped, "dropped_transforms": dropped_fmt}
 
 

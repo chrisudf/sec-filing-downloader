@@ -72,3 +72,6 @@
 | 2026-12-26 · 先扣额度再检查，填错邀请码几次就一小时不能注册 | [mobile](docs/lessons/mobile.md) |
 | 2026-12-26 · 每天都写着「已存」，存的是同一份旧库 | [engineering](docs/lessons/engineering.md) |
 | 2026-12-29 · 数字都对，「超预期 +14.5%」却会误导 | [mobile](docs/lessons/mobile.md) |
+| 2026-12-31 · 数值被程序纠正了，报告文字还是错的 | [valuation](docs/lessons/valuation.md) |
+| 2027-01-01 · 模型说红旗解决了，引擎算出来没有 | [valuation](docs/lessons/valuation.md) |
+| 2027-01-02 · AMZN 的 578B 在手订单：汇总接口没有，不等于公司没披露 | [data](docs/lessons/data.md) |
