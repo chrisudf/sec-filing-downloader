@@ -221,7 +221,7 @@ app 要把本机重新登记一次（再调一次 `PUT /me/devices`）。每台�
 `enable-user 名字`（管理员互相停用不了，要停用管理员只能走这里）。
 
 备份：`python -m app.mobile.store backup 路径` 在线备份一份（服务照跑）并做完整性检查；droplet 上
-每天怎么跑见 README「部署到 droplet」。备份之前先清掉过期的东西：没完成的注册、过期的连错记录
+每天怎么跑见 [手册](manual.zh-CN.md)「部署到 droplet」。备份之前先清掉过期的东西：没完成的注册、过期的连错记录
 （带着来源 IP）、邀请码上已删号的用户名（写成「已删除」）。隐私政策里的「一天左右」靠的就是它。
 
 库文件默认在 `jobs/mobile/mobile.db`（compose 里 `jobs` 是持久卷），可以用环境变量 `MOBILE_DB` 改。
