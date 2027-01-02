@@ -146,6 +146,7 @@ async def features():
 
 
 from app.services import financials_service  # noqa: E402 —— 需在静态挂载前注册路由
+from app.services import backlog_service  # noqa: E402
 from app.services import segments_service  # noqa: E402
 from app.services import pe_rank_service  # noqa: E402
 from app.services import insider_service  # noqa: E402
@@ -162,6 +163,7 @@ if VALUATION_ENABLED:
     app.include_router(valuation_service.router)
 app.include_router(financials_service.router)
 app.include_router(segments_service.router)
+app.include_router(backlog_service.router)
 app.include_router(pe_rank_service.router)
 app.include_router(insider_service.router)
 app.include_router(offering_service.router)

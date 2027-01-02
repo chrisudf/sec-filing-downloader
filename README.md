@@ -21,7 +21,8 @@ Filings and reported financials come straight from SEC EDGAR. Prices and analyst
   Files are named like `NVDA_10-K_2025-01-26.htm`, and each zip includes a `manifest.csv` with the source URLs.
 - **Valuation report.** P/E, 10-year FCFF DCF, sum-of-the-parts and reverse DCF across three scenarios,
   delivered as an Excel file with live formulas. An LLM proposes the assumptions; code does the arithmetic.
-- **Financial charts.** Multi-year financials, segment revenue and customer concentration.
+- **Financial charts.** Multi-year financials, order backlog and deferred revenue, segment revenue, and customer
+  concentration.
 - **Insider trades.** Form 4 transactions plotted on the price line, with open-market buys, private purchases,
   discretionary sales and 10b5-1 sales kept apart.
 - **Watchlist P/E.** Current P/E as a percentile of the last 10, 5 and 3 years, next to this year's and next
@@ -105,6 +106,7 @@ of 2.4%, and NVDA's bear case about 12%. `valuation/trend.py` shows that noise n
 | `GET /api/company/{ticker}` | Name, exchange, latest filing dates |
 | `POST /api/download` | Zip of filings |
 | `GET /api/financials/{ticker}` | Financial chart data |
+| `GET /api/backlog/{ticker}` | Order backlog and deferred revenue, with gaps filled from individual filings |
 | `GET /api/segments/{ticker}` | Segment revenue and customer concentration |
 | `GET /api/insider/{ticker}` | Classified Form 4 trades |
 | `GET /api/offering/{ticker}` | Latest share offering and ATM programme |

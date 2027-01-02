@@ -18,7 +18,7 @@
   `NVDA_10-K_2025-01-26.htm`，zip 里附 `manifest.csv`，写明每份的原始网址。
 - **估值报告**：PE 法、十年 FCFF DCF、分部估值（SOTP）、反向 DCF，三种情景，输出带活公式的 Excel。
   AI 只提假设，算术全部由代码完成。
-- **财务图表**：多年财务数据、分部营收、客户集中度。
+- **财务图表**：多年财务数据、在手订单与预收款、分部营收、客户集中度。
 - **内部人交易**：把 Form 4 的买卖画在股价线上，公开市场买入、私募认购、自主卖出、10b5-1 计划卖出分开标。
 - **Watchlist PE**：当前 PE 在近 10、5、3 年的分位，旁边是本财年和下财年的预期 PE、近 30 天的预期修正。
 - **增发**：从 424B 招股书解析最近一次定价增发和 ATM 计划。
@@ -97,6 +97,7 @@ flowchart LR
 | `GET /api/company/{ticker}` | 公司名、交易所、最新申报日期 |
 | `POST /api/download` | 财报 zip |
 | `GET /api/financials/{ticker}` | 财务图表数据 |
+| `GET /api/backlog/{ticker}` | 在手订单和预收款，缺的期从各期申报里补 |
 | `GET /api/segments/{ticker}` | 分部营收、客户集中度 |
 | `GET /api/insider/{ticker}` | 分好类的 Form 4 交易 |
 | `GET /api/offering/{ticker}` | 最近的增发和 ATM 计划 |
