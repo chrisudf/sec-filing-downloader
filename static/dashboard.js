@@ -1348,13 +1348,15 @@ function renderBacklog(d, labels) {
   if (b.rpo[last] != null) {
     tile(`在手订单 ${labels[last]}`, fmtUSD(b.rpo[last]), yoyNote(b.rpo_yoy[last]));
     if (b.rpo_to_revenue != null)
-      tile("相当于近 12 个月营收", `${b.rpo_to_revenue.toFixed(2)} 倍`, "在手订单 ÷ 营收");
+      tile("相当于近 12 个月营收", b.thin ? fmtPct(b.rpo_to_revenue) : `${b.rpo_to_revenue.toFixed(2)} 倍`, "在手订单 ÷ 营收");
   }
   if (b.deferred[last] != null)
     tile(`${deferredName(b)} ${labels[last]}`, fmtUSD(b.deferred[last]), yoyNote(b.deferred_yoy[last]));
   if (b.revenue_yoy[last] != null)
     tile(`营收同比 ${labels[last]}`, fmtSignPct(b.revenue_yoy[last]), "对照");
-  $("backlogNote").textContent = b.note ? `⚠ ${b.note}` : "";
+  // 「不能代表需求」用醒目的黄底；只是说明少画了什么的用灰底
+  $("backlogNote").className = `conc-banner ${b.thin ? "medium" : "low"}`;
+  $("backlogNote").textContent = b.note ? `${b.thin ? "⚠ " : ""}${b.note}` : "";
   $("backlogNote").style.display = b.note ? "block" : "none";
 
   const opt = baseOpt();

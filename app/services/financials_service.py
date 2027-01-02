@@ -519,19 +519,21 @@ def _backlog(facts: dict, freq: str, ends: list[str], revenue: list) -> dict | N
     if not has_rpo and (liab_rev is None or liab_rev < DEFERRED_MIN):
         return None
     notes = []
+    thin = has_rpo and rpo_rev is not None and rpo_rev < RPO_THIN
     if stopped:
         notes.append(f"在手订单：公司自 {last} 之后不再单独标注总额，这里不画")
     elif not has_rpo:
         notes.append("SEC 数据里没有这家公司的在手订单总额，只画预收款")
-    elif rpo_rev is not None and rpo_rev < RPO_THIN:
-        notes.append(f"在手订单只相当于近 12 个月营收的 {rpo_rev * 100:.1f}%，"
-                     "大部分订单不在这个口径里，不能代表需求")
+    elif thin:
+        # NVDA 10-Q 原文：只含「contracts greater than one year in length」，芯片订单多在一年内
+        notes.append(f"别用它判断需求：在手订单只有近 12 个月营收的 {rpo_rev * 100:.1f}%。会计准则允许"
+                     "公司不披露一年以内的合同，大部分订单很可能没算进来")
     rev_all = facts.get("revenue_annual" if freq == "annual" else "revenue_quarterly") or {}
     return {"rpo": rpo, "deferred": liab, "deferred_basis": basis,
             "rpo_yoy": _yoy(rpo_all, ends, rpo), "deferred_yoy": _yoy(liab_all, ends, liab),
             "revenue_yoy": _yoy(rev_all, ends, revenue),
             "rpo_to_revenue": rpo_rev, "deferred_to_revenue": liab_rev,
-            "note": "；".join(notes) or None}
+            "note": "；".join(notes) or None, "thin": thin}
 
 
 def _reshape(facts: dict, info: dict, freq: str, years: int) -> dict:

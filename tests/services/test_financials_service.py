@@ -742,7 +742,9 @@ def test_backlog_stopped_disclosure_is_not_drawn():
 def test_backlog_ratio_and_thin_note():
     out = _bk({e: 800.0 for e in BQ})
     assert out["rpo_to_revenue"] == 2.0 and out["note"] is None
-    assert "不能代表需求" in _bk({e: 4.0 for e in BQ})["note"]          # NVDA 型：1%
+    assert out["thin"] is False
+    thin = _bk({e: 4.0 for e in BQ})                                    # NVDA 型：1%
+    assert thin["thin"] is True and "别用它判断需求" in thin["note"]
 
 
 def test_backlog_yoy_uses_history_before_window():
