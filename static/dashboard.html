@@ -265,6 +265,15 @@
       <div class="sub" id="segWarn" style="display:none"></div>
       <div class="chart" id="cSegments"><div class="empty" id="segStatus">分部数据加载中…</div></div>
     </div>
+    <div class="chart-card" id="backlogCard" style="display:none">
+      <div class="chart-head">
+        <div><h2>在手订单与预收款</h2><div class="sub">上：期末余额——在手订单=已签约、还没确认的收入（RPO），预收款=已收钱、还没交付。下：同比，<span style="color:var(--s2)">虚线=营收</span>。一两笔大单就能让订单跳升</div></div>
+        <button class="mini" data-csv="backlog">复制 CSV</button>
+      </div>
+      <div class="conc-banner" id="backlogNote" style="display:none"></div>
+      <div class="tiles" id="backlogTiles"></div>
+      <div class="chart" id="cBacklog"></div>
+    </div>
     <div class="chart-card">
       <div class="chart-head">
         <div><h2>客户与供应商集中度</h2><div class="sub">来自 10-K/10-Q 的 XBRL 集中度披露；占比含义以「基准」列为准——占应收款 ≠ 占营收。本卡为全部历史披露，不随上方期间设置变化</div></div>

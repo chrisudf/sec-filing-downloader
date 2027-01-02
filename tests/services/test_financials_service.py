@@ -713,3 +713,68 @@ def test_finance_lease_window_accepts_sixteen_week_quarter():
     f["cfo_quarterly"] = dict.fromkeys(COST_Q, 1e9)
     st = fs._finance_lease_status(f)
     assert st["status"] == "ok" and st["ttm_principal"] == pytest.approx(4e6)
+
+
+# ---- 在手订单与预收款 ----
+BQ = ["2025-06-30", "2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30"]
+
+
+def _bk(rpo=None, rev=100.0, freq="quarterly", **liab):
+    facts = {"rpo_instant": rpo or {}, "revenue_quarterly": {e: rev for e in BQ},
+             **{k + "_instant": v for k, v in liab.items()}}
+    return fs._backlog(facts, freq, BQ, [rev] * 5)
+
+
+def test_backlog_absent_is_none_not_zero():
+    assert _bk() is None
+    assert _bk(contract_liab_current={e: 2.0 for e in BQ}) is None      # 占营收 0.5%，不值得一张卡
+    out = _bk(deferred_revenue_current={e: 8.0 for e in BQ})            # COST 型：只有老标签
+    assert out["rpo"] == [None] * 5 and out["deferred_basis"] == "current"
+    assert "只画预收款" in out["note"]
+
+
+def test_backlog_stopped_disclosure_is_not_drawn():
+    # AMZN 型：总额标签停在 2020-06
+    out = _bk({"2020-03-31": 34.0, "2020-06-30": 41.0}, contract_liab_current={e: 50.0 for e in BQ})
+    assert out["rpo"] == [None] * 5 and "2020-06-30" in out["note"]
+
+
+def test_backlog_ratio_and_thin_note():
+    out = _bk({e: 800.0 for e in BQ})
+    assert out["rpo_to_revenue"] == 2.0 and out["note"] is None
+    assert out["thin"] is False
+    thin = _bk({e: 4.0 for e in BQ})                                    # NVDA 型：1%
+    assert thin["thin"] is True and "别用它判断需求" in thin["note"]
+
+
+def test_backlog_says_when_disclosure_started():
+    out = _bk({BQ[3]: 500.0, BQ[4]: 600.0})                             # MU 型：窗口中途才开始报
+    assert out["rpo"][:3] == [None] * 3 and out["thin"] is False
+    assert fs.period_label(BQ[3]) in out["note"] and "不是 0" in out["note"]
+
+
+def test_backlog_yoy_uses_history_before_window():
+    out = _bk({"2024-06-30": 400.0} | {e: 800.0 for e in BQ})
+    assert out["rpo_yoy"] == [1.0, None, None, None, 0.0]
+
+
+def test_contract_liability_one_basis_for_whole_window():
+    # TSLA 型：总口径标签只含一部分，且季报里不全 → 用 流动+非流动
+    series, vals, basis = fs._contract_liability({
+        "contract_liab_total_instant": {"2025-12-31": 3.9, "2026-06-30": 3.9},
+        "contract_liab_current_instant": {e: 3.0 for e in BQ},
+        "contract_liab_noncurrent_instant": {e: 4.0 for e in BQ}}, BQ)
+    assert vals == [7.0] * 5 and basis == "total"
+    # GOOGL 型：非流动停报 → 整段只用流动，不拿总额去补
+    _, vals, basis = fs._contract_liability({
+        "contract_liab_total_instant": {"2025-12-31": 9.0, "2026-06-30": 9.0},
+        "contract_liab_current_instant": {e: 3.0 for e in BQ},
+        "contract_liab_noncurrent_instant": {"2025-06-30": 1.0}}, BQ)
+    assert vals == [3.0] * 5 and basis == "current"
+    # 最新一期没有数的口径不用
+    assert fs._contract_liability({"contract_liab_current_instant": {BQ[0]: 3.0}}, BQ)[2] is None
+
+
+def test_backlog_bank_format_hidden():
+    facts = {"bank_format": True, "rpo_instant": {e: 9.0 for e in BQ}}
+    assert fs._backlog(facts, "quarterly", BQ, [1.0] * 5) is None
