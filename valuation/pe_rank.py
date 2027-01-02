@@ -5,7 +5,7 @@
   python valuation/pe_rank.py [--tickers A,B] [--watchlist PATH] [--out-dir DIR]
   python valuation/pe_rank.py --ondemand A,B   # 手机加票时现算，并进 pe_rank_ondemand.json
 
-票单是这张表自己的文件（app/core/pe_watchlist.py：网页上改过就读 reports/pe_rank/watchlist.txt，没改过读
+票单是这张表自己的文件（app/core/pe_watchlist.py：有 reports/pe_rank/watchlist.txt 就读它，没有读
 valuation/watchlist.txt）；标了 etf 的跳过（SEC 无 EPS）。watchlist-scanner 的 watchlist.toml 是手机的默认名单，
 里面有而票单没有的票算进「额外的票」，手机上照样有 PE。
 结果写 reports/pe_rank/pe_rank_YYYY-MM-DD.{md,csv,json}（reports/ 已 gitignore），同时打印到终端；

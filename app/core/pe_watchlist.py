@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
-"""网页 Watchlist PE 的票单：单独一个文本文件，和 watchlist-scanner 的 watchlist.toml 互不影响。
+"""网页 Watchlist PE 的票单：服务器上一份默认名单，每个人的增删存在自己的浏览器里。
 
 - 仓库里的 valuation/watchlist.txt 是初始名单。
-- 网页上改过一次以后，用的是 reports/pe_rank/watchlist.txt（线上是 docker 卷，重建容器不丢），
-  仓库里那份就不再读了；要回到初始名单，删掉它即可。
+- 有 reports/pe_rank/watchlist.txt 时用它（线上是 docker 卷，重建容器不丢），仓库里那份不再读；
+  删掉它就回到初始名单。只能在服务器上改，网页不写这个文件。
+- 网页把自己的增删随请求带来（add / remove），只影响这一次的回应，服务器不存。
+- 和 watchlist-scanner 的 watchlist.toml 互不影响。
 
 格式：一行一只，`#` 后面是注释；ETF / 指数在代码后面空一格写 etf（SEC 没有 EPS，不用去取）。
 没写也行：取不到数时会问一次 Yahoo 是不是基金。文件里的顺序就是网页「票单顺序」。
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from app.core import edgar
@@ -19,10 +20,7 @@ from app.core.common import validate_ticker
 ROOT = Path(__file__).resolve().parents[2]
 SEED = ROOT / "valuation" / "watchlist.txt"
 LIVE = ROOT / "reports" / "pe_rank" / "watchlist.txt"
-MAX_TICKERS = 80        # 每只约 13 秒，整表刷新限时 30 分钟（pe_rank_service.TIMEOUT）
-
-HEADER = ("# 网页 Watchlist PE 的票单（网页上「编辑名单」保存的）。一行一只，ETF 在后面写 etf。\n"
-          "# 可以直接改；网页下次保存会整份重写，自己加的注释不保留。\n")
+MAX_TICKERS = 80        # 一个人的名单最多几只（默认的 + 自己加的）；自己加的要现算，每只约 10 秒
 
 
 def path() -> Path:
@@ -49,24 +47,28 @@ def tickers() -> list[str]:
     return [t for t, _ in read()]
 
 
-def save(names: list[str]) -> list[str]:
-    """整份替换，返回存下来的名单。代码不对、空名单、太多都不存。"""
-    clean: list[str] = []
-    for raw in names:
+def codes(text: str) -> list[str]:
+    """逗号分隔的代码 -> 统一写法（大写，BRK.B 写成 BRK-B），去重保序。有一个不对就报错。"""
+    out: list[str] = []
+    for raw in filter(str.strip, text.split(",")):
         try:
-            t = validate_ticker(raw).replace(".", "-")      # BRK.B：SEC 和 Yahoo 都写 BRK-B
+            t = validate_ticker(raw).replace(".", "-")      # SEC 和 Yahoo 都写 BRK-B
         except edgar.EdgarError:
-            raise edgar.EdgarError(400, f"股票代码格式不对：{raw.strip()[:20] or '（空）'}")
-        if t not in clean:
-            clean.append(t)
-    if not clean:
+            raise edgar.EdgarError(400, f"股票代码格式不对：{raw.strip()[:20]}")
+        if t not in out:
+            out.append(t)
+    return out
+
+
+def personal(add: str = "", remove: str = "") -> list[str]:
+    """默认名单去掉 remove、末尾接上 add。同一只两边都有时算加。"""
+    added, gone, default = codes(add), set(codes(remove)), tickers()
+    return [t for t in default if t not in gone or t in added] + [t for t in added if t not in default]
+
+
+def check(names: list[str]) -> list[str]:
+    if not names:
         raise edgar.EdgarError(400, "名单不能是空的")
-    if len(clean) > MAX_TICKERS:
-        raise edgar.EdgarError(400, f"最多 {MAX_TICKERS} 只，现在有 {len(clean)} 只")
-    kinds = dict(read(SEED)) | dict(read())                 # 原来标过 etf 的接着标
-    lines = [t if kinds.get(t, "stock") == "stock" else f"{t} {kinds[t]}" for t in clean]
-    LIVE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = LIVE.with_name(f".{LIVE.name}.{os.getpid()}.tmp")
-    tmp.write_text(HEADER + "\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp, LIVE)
-    return clean
+    if len(names) > MAX_TICKERS:
+        raise edgar.EdgarError(400, f"最多 {MAX_TICKERS} 只，现在有 {len(names)} 只")
+    return names

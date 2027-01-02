@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """Watchlist PE 分位表服务：读 valuation/pe_rank.py 的最近一份结果 + 后台刷新。
 
-GET  /api/pe_rank           -> 最近一份 reports/pe_rank/pe_rank_YYYY-MM-DD.json（没有则 404），按现在的票单
-                               取行、排序；computing / missing = 票单里有、表里还没有的（正在现算 / 还没算出来）
-GET  /api/pe_rank/watchlist -> {tickers}：这张表的票单（app/core/pe_watchlist.py）
-PUT  /api/pe_rank/watchlist -> 整份替换票单，马上生效：删掉的行不再给，新加的在后台现算
+GET  /api/pe_rank           -> 最近一份 reports/pe_rank/pe_rank_YYYY-MM-DD.json（没有则 404），按票单取行、
+                               排序；?add=A,B&remove=C 是这个浏览器自己的增删，服务器不存。computing / missing = 票单里有、表里还没有的（正在现算 / 还没算出来）
+GET  /api/pe_rank/watchlist -> {default, tickers}：默认票单、套上 add / remove 之后的（app/core/pe_watchlist.py）；
+                               代码不对、空名单、太多时 400，网页保存前用它检查
 GET  /api/pe_rank/status    -> {status: idle|running|done|failed, done, total, current, error, note}
 POST /api/pe_rank/refresh   -> 起一次后台重跑（同一时间只允许一次），返回任务状态
 
@@ -24,7 +24,6 @@ import time
 from pathlib import Path
 
 from fastapi import APIRouter
-from pydantic import BaseModel
 
 from app.core import edgar, pe_watchlist
 from app.services import pe_ondemand
@@ -113,7 +112,9 @@ async def _refresh(state: dict, cmd: list[str] | None = None,
 
 
 @router.get("/api/pe_rank")
-async def pe_rank_latest():
+async def pe_rank_latest(add: str = "", remove: str = ""):
+    # 超过上限的不报错、只截断：默认名单以后变长，不能让存过增删的浏览器打不开页面
+    names = pe_watchlist.personal(add, remove)[:pe_watchlist.MAX_TICKERS]
     f = latest_file()
     if f is None:
         raise edgar.EdgarError(404, "还没有结果——点「刷新」生成第一份（约 5 分钟）")
@@ -124,7 +125,7 @@ async def pe_rank_latest():
     # SPY/QQQ：主表里是「ETF/指数：SEC 没有 EPS」，换成成分股合成的那行（valuation/etf_pe.py）
     table = etf_overlay(table, etf_doc(f.parent), add_missing=True)
     others = [_read(p) for p in (latest_extra_file(f.parent), f.parent / pe_ondemand.ONDEMAND_FILE) if p]
-    table, missing = by_watchlist(table, pe_watchlist.tickers(), others)
+    table, missing = by_watchlist(table, names, others)
     # 整表正在刷新时不另起一个进程（容器内存有限）；刷完页面会重读，还缺的那时再算
     if _state.get("status") != "running":
         pe_ondemand.request(missing)
@@ -168,18 +169,10 @@ def by_watchlist(table: dict, names: list[str], others: list[dict | None]) -> tu
     return {**out, "rows": rows, "notes": kept + notes}, missing
 
 
-class WatchlistBody(BaseModel):
-    tickers: list[str]
-
-
 @router.get("/api/pe_rank/watchlist")
-async def pe_watchlist_get():
-    return {"tickers": pe_watchlist.tickers()}
-
-
-@router.put("/api/pe_rank/watchlist")
-async def pe_watchlist_put(body: WatchlistBody):
-    return {"tickers": pe_watchlist.save(body.tickers)}
+async def pe_watchlist_get(add: str = "", remove: str = ""):
+    return {"default": pe_watchlist.tickers(),
+            "tickers": pe_watchlist.check(pe_watchlist.personal(add, remove))}
 
 
 def etf_doc(out_dir: Path | None = None) -> dict | None:

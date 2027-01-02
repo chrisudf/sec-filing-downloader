@@ -370,12 +370,13 @@ TTM PE 或 P/S 和 Yahoo 差 3 倍以上时脚注第一条会提醒：这张表�
 **网页**：首页右上角「📋 Watchlist PE」→ `/watchlist.html`，读最近一份 json；「刷新」在后台
 重跑（约 5 分钟，逐票进度），可按分位/下财年 PE 排序，点票名开财务图表。
 
-**票单**：这张表有自己的名单，和 watchlist-scanner 的 `watchlist.toml` 互不影响。网页右上角「编辑名单」可以增删，
-保存后马上生效：删掉的行立刻消失，新加的在后台现算（每只约 10 秒）。能打开这个页面的人都能改。
+**票单**：这张表有自己的名单，和 watchlist-scanner 的 `watchlist.toml` 互不影响。默认名单在服务器上，大家一样；
+网页右上角「编辑名单」的增删只存在自己的浏览器里（localStorage 的 `wl.list`，只记加了哪些、删了哪些），别人看不到。
+新加的在后台现算，每只约 10 秒，当天算过的直接用。默认名单改了，存过增删的浏览器也会跟着变。
 
-- 初始名单是 `valuation/watchlist.txt`（一行一只，ETF 在后面写 `etf`）。
-- 网页保存过以后，用的是 `reports/pe_rank/watchlist.txt`（线上在 docker 卷里，重新部署不丢），仓库里那份就不再读；
-  要回到初始名单，删掉它。本机和线上各有各的。
+- 仓库里的初始名单是 `valuation/watchlist.txt`（一行一只，ETF 在后面写 `etf`）。
+- 有 `reports/pe_rank/watchlist.txt` 时用它（线上在 docker 卷里，重新部署不丢），仓库里那份不再读；要回到初始名单，
+  删掉它。改默认名单就在服务器上改这个文件，网页不写它。本机和线上各有各的。
 - scanner 名单里有、这里没有的票（手机的默认名单跟着 scanner 走），每日定时任务照样算，只给手机看。
 
 ![Watchlist PE 分位页](watchlist.png)

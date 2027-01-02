@@ -1,5 +1,5 @@
 # 网页 Watchlist PE（/watchlist.html）的初始票单。一行一只，ETF / 指数在后面写 etf。
-# 网页上「编辑名单」保存过以后，用的是 reports/pe_rank/watchlist.txt，这份不再读（见 app/core/pe_watchlist.py）。
+# 有 reports/pe_rank/watchlist.txt 时用那份，这份不再读（见 app/core/pe_watchlist.py）。
 SPY etf
 QQQ etf
 NVDA

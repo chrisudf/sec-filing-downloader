@@ -125,7 +125,7 @@ basic auth 后面，和 IBKR 面板同一层。
 | `reports/pe_rank/pe_rank_YYYY-MM-DD.{json,csv,md}` | `valuation/pe_rank.py`（每日定时）或网页的刷新按钮 | `app/services/pe_rank_service.py`（网页 Watchlist PE）、手机接口的 PE 列 |
 | `reports/pe_rank/pe_rank_extra_YYYY-MM-DD.json` | 每日定时任务：手机默认名单和用户自己加的、网页票单以外的票（最多 80 只） | 手机接口；网页只从里面找刚加进票单的票 |
 | `reports/pe_rank/pe_rank_ondemand.json` | `pe_rank.py --ondemand`（手机或网页加票时现算） | 同上，排在主表和 extra 之后 |
-| `reports/pe_rank/watchlist.txt` | 网页「编辑名单」（也可以手改） | `pe_rank.py`、网页。没有这个文件就读仓库里的 `valuation/watchlist.txt` |
+| `reports/pe_rank/watchlist.txt` | 手工改（网页只读默认名单，个人增删存在浏览器里） | `pe_rank.py`、网页。没有这个文件就读仓库里的 `valuation/watchlist.txt` |
 | `reports/pe_rank/pe_rank_*-manual.*` | `pe_rank.py --tickers` 的部分表 | 没人读，也不覆盖当天整表 |
 | `reports/pe_rank/etf_pe.json` | `valuation/etf_pe.py`（主表写完之后跑） | 网页和手机接口：盖住主表里 SPY/QQQ 的占位行 |
 | `reports/pe_rank/.pe_rank.lock` | `pe_rank.py` 跑整表时锁住，内容为空 | `pe_rank.py` 自己：同一时间只跑一份整表 |
